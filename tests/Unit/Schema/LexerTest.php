@@ -49,6 +49,15 @@ SQL;
         self::assertNull($skipped->token());
     }
 
+    public function testSixDigitVersionRequiresMySql84AndTrailingWhitespace(): void
+    {
+        $sql = '/*!080034 INVISIBLE */';
+        // 8.0 只读五位，第六位仍属于 SQL 正文。
+        self::assertSame('4 INVISIBLE', Lexer::scan($sql, 80046)->source());
+        self::assertSame('INVISIBLE', Lexer::scan($sql, 80413)->source());
+        self::assertSame('0INVISIBLE', Lexer::scan('/*!080400INVISIBLE*/', 80413)->source());
+    }
+
     public static function invalidTokens(): Generator
     {
         yield '启用的注释' => ['/*!80000 ADD x INT', '可执行注释未闭合', 80046];

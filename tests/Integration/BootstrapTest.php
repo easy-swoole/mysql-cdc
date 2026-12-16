@@ -53,6 +53,11 @@ final class BootstrapTest extends MySqlTestCase
         $sql->query('CREATE TABLE u (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY z(a), UNIQUE KEY a(b))');
         $sql->query("CREATE TABLE expr (id INT, v VARCHAR(32) COMMENT 'comma, (text)', KEY fx ((lower(v)), id) INVISIBLE)");
 
+        $hashTables = ['hash_innodb' => 'INNODB', 'hash_myisam' => 'MYISAM'];
+        foreach ($hashTables as $name => $engine) {
+            $sql->query("CREATE TABLE {$name} (a INT, KEY ix (a) USING HASH) ENGINE={$engine}");
+        }
+
         $initial = (new MysqlCdc($this->config))->initialize();
         self::assertSame($mode, $initial->lowerCaseTableNames);
         $changes = ['ALTER TABLE `Mem``Table` ADD extra INT', 'ALTER TABLE n ENGINE=MEMORY', 'ALTER TABLE u ADD extra INT'];
@@ -66,6 +71,14 @@ final class BootstrapTest extends MySqlTestCase
         $schema = SchemaRepository::fromCheckpoint($restored);
         self::assertSame($initial->schemaMetadata, $schema->snapshot($db)['metadata']);
         self::assertSame($mode === 1, $schema->hasTable(strtoupper($db), 'MEM`TABLE'));
+        // 两种引擎都会忽略 USING HASH，恢复后应保留默认算法的语义。
+        foreach ($hashTables as $name => $engine) {
+            $table = $schema->getTable($db, $name);
+            self::assertSame($engine, $table->engine);
+            $index = $table->indexes()['ix'];
+            self::assertSame(IndexType::BTREE, $index->kind, $engine);
+            self::assertFalse($index->explicitAlgorithm, $engine);
+        }
         $memory = $schema->getTable($db, 'Mem`Table');
         self::assertSame('MEMORY', $memory->engine);
         self::assertSame(['id', 'a', 'b'], $memory->getColumnNames());

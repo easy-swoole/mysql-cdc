@@ -17,6 +17,14 @@ final class SchemaCases
             "CREATE TABLE t (a INT /*!80000 COMMENT 'a;b' */, b INT /*!80023INVISIBLE*/)",
             '/* note */ /*!90000 ALTER TABLE t DROP a */',
         ]];
+        yield '本地/六位版本注释' => [[
+            // a 在 8.0 为 4 - id，在 8.4 为 -id。b 的版本号后没有空格，两个版本均为 0 - id。
+            'CREATE TABLE t (id INT, a INT AS (/*!080034 - */ id), b INT AS (/*!080400-*/ id))',
+        ]];
+        yield '本地/排序列名为modify' => [[
+            'CREATE TABLE t (id INT, modify INT, x VARCHAR(10))',
+            'ALTER TABLE t MODIFY x INT, ADD b INT, ORDER BY id, modify',
+        ]];
         yield '本地/分区建表日志' => [[
             'CREATE TABLE p (id INT) START TRANSACTION /*!50100 PARTITION BY HASH (id) PARTITIONS 2 */',
         ]];

@@ -104,6 +104,7 @@ final class DdlParserTest extends TestCase
         foreach ([
             'ALTER TABLE t DROP PARTITION p0, `ADD`, algorithm',
             'ALTER TABLE t ORDER BY id, `DROP`, engine DESC',
+            'ALTER TABLE t ORDER BY id, modify',
         ] as $ddl) {
             self::assertSame([], DdlParser::parse($ddl)->operations);
         }
