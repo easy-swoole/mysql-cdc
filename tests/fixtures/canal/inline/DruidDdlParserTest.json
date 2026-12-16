@@ -1,0 +1,56 @@
+{
+  "testAlterAddConstraintForeignKey": [
+    "alter table retl_mark add constraint fk1 foreign key (a) references p(id)"
+  ],
+  "testAlterAddConstraintCheck": [
+    "alter table retl_mark add constraint ck1 check (a > 0)"
+  ],
+  "testCreate": [
+    "CREATE TABLE retl_mark ( `ID` int(11) )",
+    "CREATE TABLE IF NOT EXISTS retl.retl_mark ( `ID` int(11) )",
+    "CREATE TABLE IF NOT EXISTS `retl_mark` ( `ID` int(11) )",
+    "CREATE TABLE  `retl`.`retl_mark` (\n  `ID` int(10) unsigned NOT NULL )",
+    "CREATE TABLE  `retl`.`retl_mark`(\n  `ID` int(10) unsigned NOT NULL )",
+    "CREATE table `bak591`.`j_order_log_back_201309` like j_order_log",
+    "CREATE DEFINER=sco*erce@% PROCEDURE SC_CPN_CODES_SAVE_ACTION(IN cosmosPassportId CHAR(32), IN orderId CHAR(32), IN codeIds TEXT) BEGIN SET @orderId = orderId; SET @timeNow = NOW(); START TRANSACTION; DELETE FROMsc_ord_couponWHEREORDER_ID= @orderId; SET @i=1; SET @numbers = FN_GET_ELEMENTS_COUNT(codeIds, '|'); WHILE @i <= @numbers DO SET @codeId = FN_FIND_ELEMENT_BYINDEX(codeIds, '|', @i); SET @orderCodeId = UUID32(); INSERT INTOsc_ord_coupon(ID,CREATE_BY,CREATE_TIME,UPDATE_BY,UPDATE_TIME,ORDER_ID,CODE_ID`) VALUES(@orderCodeId, cosmosPassportId, @timeNow, cosmosPassportId, @timeNow, @orderId, @codeId); SET @i = @i + 1; END WHILE; COMMIT; END",
+    "CREATE TABLE performance_schema.cond_instances(`ID` int(10) unsigned NOT NULL ) "
+  ],
+  "testDrop": [
+    "DROP TABLE retl_mark",
+    "DROP TABLE IF EXISTS test.retl_mark;",
+    "DROP TABLE IF EXISTS \n \"test\".`retl_mark`;",
+    "DROP TABLE IF EXISTS \n retl.retl_mark , retl_test",
+    "DROP /*!40005 TEMPORARY */ TABLE IF EXISTS `temp_bond_keys`.`temp_bond_key_id`;"
+  ],
+  "testAlert": [
+    "alter table retl_mark drop index emp_name",
+    "alter table retl.retl_mark drop index emp_name",
+    "alter table \n retl.`retl_mark` drop index emp_name;",
+    "alter table retl.retl_mark drop index emp_name , add index emp_name(id)"
+  ],
+  "testTruncate": [
+    "truncate table retl_mark",
+    "truncate table retl.retl_mark",
+    "truncate \n  retl.`retl_mark` ",
+    "truncate \n  retl.retl_mark , retl_test "
+  ],
+  "testRename": [
+    "rename table retl_mark to retl_mark2",
+    "rename table retl.retl_mark to retl2.retl_mark2",
+    "rename \n table \n `retl`.`retl_mark` to `retl2`.`retl_mark2`;",
+    "rename \n table \n `retl`.`retl_mark` to `retl2`.`retl_mark2` , `retl1`.`retl_mark1` to `retl3`.`retl_mark3`;",
+    "rename table totl_mark to totl_mark2",
+    "rename table totl.retl_mark to totl2.retl_mark2",
+    "rename \n table \n `totl`.`retl_mark` to `totl2`.`retl_mark2`;",
+    "rename \n table \n `totl`.`retl_mark` to `totl2`.`retl_mark2` , `totl1`.`retl_mark1` to `totl3`.`retl_mark3`;"
+  ],
+  "testIndex": [
+    "CREATE UNIQUE INDEX index_1 ON retl_mark(id,x)",
+    "create index idx_qca_cid_mcid on q_contract_account (contract_id,main_contract_id)",
+    "DROP INDEX index_str ON retl_mark"
+  ],
+  "testDb": [
+    "create database db1",
+    "drop database db1"
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "testSimple": [
+    "alter table `test` add column name varchar(32) after c_varchar"
+  ]
+}

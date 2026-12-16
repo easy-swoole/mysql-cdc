@@ -1,0 +1,9 @@
+{
+  "testUseCacheFalseForceRefreshFromDB": [
+    "create table `t_order` (`id` int primary key, `name` varchar(32));",
+    "create table `t_order` (`id` int primary key, `name` varchar(32), `amount` decimal(10,2));"
+  ],
+  "testUseCacheTrueStillHitsTSDB": [
+    "create table `t_user` (`id` int primary key, `name` varchar(32));"
+  ]
+}

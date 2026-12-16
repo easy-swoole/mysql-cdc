@@ -1,0 +1,23 @@
+{
+  "testGTIDReconnects": [
+    "create table test.t ( i int )",
+    "create table test.u ( i int )"
+  ],
+  "testSetNullSchemaIdInProcessQueryEvent": [
+    "create table test.t ( i int )",
+    "create table test.u ( i int )",
+    "DROP TABLE IF EXISTS `xxx_tmp`"
+  ],
+  "testClientReconnectionAfterConnectionDropped": [
+    "create table test.t ( i int )",
+    "create table test.u ( i int )"
+  ],
+  "testMaximumReconnectionAttemptsReached": [
+    "create table test.t ( i int )",
+    "create table test.u ( i int )"
+  ],
+  "testClientReconnectionToDifferentServerAfterConnectionDroppedThrows": [
+    "create table test.t ( i int )",
+    "create table test.u ( i int )"
+  ]
+}

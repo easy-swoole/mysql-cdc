@@ -1,0 +1,15 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Schema\Statement;
+
+/** @param list<TableName> $tables */
+final class DropTable implements DdlStatement
+{
+    public function __construct(
+        public readonly array $tables,
+        public readonly bool $optional = false,
+    ) {
+    }
+}

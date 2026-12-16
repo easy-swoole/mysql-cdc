@@ -1,0 +1,100 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Schema;
+
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Schema\Builder\SchemaApplier;
+use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
+use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
+
+/** 仅管理当前消费位点的内存结构。默认保留库表名大小写。 */
+final class SchemaRepository
+{
+    /** @var array<string,array<string,Table>> */
+    private array $tables = [];
+    private array $collations = [];
+
+    /** 只有源实例 lower_case_table_names=1 时才启用小写存储。 */
+    public function __construct(private readonly bool $lowerCaseTableNames = false)
+    {
+    }
+
+    private function normalize(string $name): string
+    {
+        return $this->lowerCaseTableNames ? strtolower($name) : $name;
+    }
+
+    public static function fromCheckpoint(Checkpoint $checkpoint, bool $lowerCaseTableNames = false): self
+    {
+        $repository = new self($lowerCaseTableNames);
+        $repository->load($checkpoint->database, $checkpoint->tables, $checkpoint->schemaMetadata);
+        return $repository;
+    }
+
+    public function load(string $database, array $tables, array $metadata = []): void
+    {
+        $database = $this->normalize($database);
+        $loaded = [];
+        foreach ($tables as $name => $columns) {
+            $definition = $metadata['tables'][$name] ?? [];
+            $name = $this->normalize((string) $name);
+            if (isset($loaded[$name])) {
+                throw new SchemaException("载入结构时表名冲突：{$database}.{$name}");
+            }
+            $loaded[$name] = new Table(
+                $columns,
+                $definition['collation'] ?? null,
+                $definition['indexes'] ?? null,
+                $definition['implicitIndexes'] ?? [],
+                $definition['rawExpressions'] ?? [],
+                $definition['engine'] ?? 'INNODB',
+            );
+        }
+        $this->tables[$database] = $loaded;
+        $this->collations[$database] = $metadata['collation'] ?? null;
+    }
+
+    public function hasTable(string $database, string $name): bool
+    {
+        return isset($this->tables[$this->normalize($database)][$this->normalize($name)]);
+    }
+
+    public function getTable(string $database, string $name): Table
+    {
+        return $this->tables[$this->normalize($database)][$this->normalize($name)] ?? throw new SchemaException("表不存在：{$database}.{$name}");
+    }
+
+    /**
+     * 一条 DDL 只发布一次。解析失败时不改变已有对象或库表映射。
+     * @param int|null $serverVersion 事件源版本号，如 80413。遇到版本条件时必须提供。
+     * @param string $sqlMode 事件发生时的会话 SQL_MODE，逗号分隔。
+     */
+    public function apply(string $database, string $sql, ?int $serverVersion = null, string $sqlMode = ''): void
+    {
+        $this->applyStatement($database, DdlParser::parse($sql, $serverVersion, $sqlMode));
+    }
+
+    public function applyStatement(string $database, DdlStatement $statement): void
+    {
+        $applier = new SchemaApplier(new SchemaContext($database, $this->lowerCaseTableNames));
+        [$this->tables, $this->collations] = $applier->apply($statement, $this->tables, $this->collations);
+    }
+
+    /** 导出指定库的有序列和索引，供后续与消费位点一起保存。 */
+    public function snapshot(string $database): array
+    {
+        $database = $this->normalize($database);
+        $tables = $this->tables[$database] ?? throw new SchemaException("数据库不存在：{$database}");
+        $columns = $definitions = [];
+        foreach ($tables as $name => $table) {
+            $columns[$name] = $table->getColumns();
+            $definitions[$name] = $table->metadata();
+        }
+        return [
+            'tables' => $columns,
+            'metadata' => ['collation' => $this->collations[$database] ?? 'utf8mb4_0900_ai_ci', 'tables' => $definitions],
+        ];
+    }
+}

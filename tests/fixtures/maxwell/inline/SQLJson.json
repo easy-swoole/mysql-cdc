@@ -1,0 +1,170 @@
+{
+  "bootstrap-js-filters": [
+    "truncate maxwell.bootstrap;",
+    "create table shard_1.bootstrap_js (id int auto_increment primary key, a varchar(255))"
+  ],
+  "bootstrap-json-type": [
+    "truncate maxwell.bootstrap;",
+    "use shard_1;",
+    "create table if not exists bootstrap_json_type ( j json );"
+  ],
+  "bootstrap-multiple-row-with-whereclause": [
+    "truncate table maxwell.bootstrap;",
+    "truncate table shard_1.minimal;"
+  ],
+  "bootstrap-multiple-tables": [
+    "truncate table maxwell.bootstrap;",
+    "DROP TABLE IF EXISTS shard_1.table1;",
+    "DROP TABLE IF EXISTS shard_1.table2;",
+    "DROP TABLE IF EXISTS shard_1.table3;",
+    "CREATE TABLE IF NOT EXISTS shard_1.table1 (id int unsigned auto_increment NOT NULL primary key, txt varchar(255));",
+    "CREATE TABLE IF NOT EXISTS shard_1.table2 (id int unsigned, txt varchar(255));",
+    "CREATE TABLE IF NOT EXISTS shard_1.table3 (id int unsigned auto_increment NOT NULL primary key, txt varchar(255));"
+  ],
+  "bootstrap-no-pk": [
+    "truncate table maxwell.bootstrap;",
+    "DROP TABLE IF EXISTS shard_1.table_no_pk;",
+    "CREATE TABLE IF NOT EXISTS shard_1.table_no_pk(account_id int unsigned, text_field varchar(255));"
+  ],
+  "bootstrap-null-values": [
+    "truncate maxwell.bootstrap;",
+    "create table shard_1.null_bootstraps (id int auto_increment primary key, txt varchar(255) null default null)"
+  ],
+  "bootstrap-reserved-word-pk": [
+    "truncate table maxwell.bootstrap;",
+    "DROP TABLE IF EXISTS shard_1.reserved_pk_test;",
+    "CREATE TABLE shard_1.reserved_pk_test (`domain` varchar(64) not null, `key` varchar(64) not null, `value` text, PRIMARY KEY (`domain`, `key`));"
+  ],
+  "bootstrap-single-row": [
+    "truncate table maxwell.bootstrap;"
+  ],
+  "bootstrap-whitelist": [
+    "truncate maxwell.bootstrap;"
+  ],
+  "bootstrap-with-comment": [
+    "truncate table maxwell.bootstrap;"
+  ],
+  "test_1j": [
+    "CREATE DATABASE `test_db_1`",
+    "CREATE DATABASE if not exists `test_db_1`",
+    "CREATE TABLE `test_db_1`.`test_table` ( id bigint(20) not null auto_increment primary key, textcol mediumtext character set 'utf8' )",
+    "CREATE INDEX `foo` on `test_db_1`.`test_table` (`id`);",
+    "CREATE UNIQUE INDEX `foojj` on `test_db_1`.`test_table` (`id`);",
+    "use test_db_1",
+    "alter table test_table add column `datecol` datetime NULL default null AFTER id",
+    "alter table test_table add column `dummycol` mediumint(10) default 10 AFTER id",
+    "alter table test_table drop column `dummycol`",
+    "/*!40000 ALTER TABLE `test_db_1`.`test_table` ENABLE KEYS */",
+    "DROP DATABASE `test_db_1`;"
+  ],
+  "test_bignum": [
+    "create database long_db;",
+    "use long_db;",
+    "create table test_long(id int(10) unsigned not null auto_increment primary key, long_field BIGINT(20) UNSIGNED);"
+  ],
+  "test_bit": [
+    "create database bit_db;",
+    "use bit_db;",
+    "create table test_bit(id int(10) unsigned not null auto_increment primary key, bit_field bit(64));",
+    "create table test_bit2 (id int(10) unsigned not null auto_increment primary key, bit_field bit(8));",
+    "create table test_bit3 (id int(10) unsigned not null auto_increment primary key, bit_field bit(16));",
+    "create table test_bit4 (id int(10) unsigned not null auto_increment primary key, bit_field bit(24));"
+  ],
+  "test_blob": [
+    "create database blob_db;",
+    "use blob_db;",
+    "create table test_blob(id int(10) unsigned not null auto_increment primary key, blob_field blob);",
+    "create table test_binary(id int(10) auto_increment primary key, binary_field binary(10));",
+    "create table test_varbinary(id int(10) auto_increment primary key, varbinary_field varbinary(10));"
+  ],
+  "test_case_insensitive": [
+    "create database case_db;",
+    "use case_db;",
+    "create table case_db.test_case(ID int(10) unsigned not null auto_increment primary key, BAR_FIELD varchar(255));"
+  ],
+  "test_charsets": [
+    "CREATE DATABASE `test_charsets`",
+    "create table `test_charsets`.`c` ( gbk varchar(255) charset 'gbk', big5 varchar(255) charset 'big5', ujis varchar(255) charset 'ujis' )"
+  ],
+  "test_column_case": [
+    "create database case_columns;",
+    "use case_columns;",
+    "create table case_columns.test_case(ID int(10) unsigned not null auto_increment primary key, bar_FIELD varchar(255));"
+  ],
+  "test_create_like": [
+    "CREATE DATABASE `test_db`",
+    "CREATE TABLE `test_db`.`test_alike` ( id int(11) auto_increment not null primary key, flt float )",
+    "CREATE TABLE `test_db`.`test_alike2` LIKE `test_db`.`test_alike`"
+  ],
+  "test_create_select": [
+    "CREATE DATABASE `test_db_create_select`",
+    "use test_db_create_select",
+    "CREATE TABLE `test_alike` ( id int(11), flt float )",
+    "CREATE TABLE `test_db_create_select`.`test_alike2` select * from test_alike;"
+  ],
+  "test_enum": [
+    "create database enum_db;",
+    "use enum_db;",
+    "create table test_enums(id int(10) unsigned not null auto_increment primary key, enum_field enum('foo', 'bar', 'baz'));"
+  ],
+  "test_gis": [
+    "create database gis_db;",
+    "use gis_db;",
+    "create table test_gis(id int(10) unsigned not null auto_increment primary key, g GEOMETRY NULL);"
+  ],
+  "test_invalid_time": [
+    "create database timedb_invalid",
+    "use timedb_invalid",
+    "create table t ( d datetime );",
+    "CREATE TABLE tt ( t time(6), small_t time(3), dt datetime(6), small_dt datetime(3), ts timestamp(4) NULL, raw_dt datetime, dcol date );"
+  ],
+  "test_javascript_filters": [
+    "use test",
+    "DROP TABLE if exists `test_table`",
+    "CREATE TABLE `test_table` ( id int auto_increment primary key, a text, b text )"
+  ],
+  "test_javascript_filters_rich_values": [
+    "use test",
+    "DROP TABLE if exists `test_table_z`",
+    "CREATE TABLE `test_table_z` ( id int auto_increment primary key, a text, b text )"
+  ],
+  "test_json": [
+    "CREATE DATABASE `test_json`",
+    "create table `test_json`.`json` ( j json, i int )",
+    "use test_json"
+  ],
+  "test_latin1": [
+    "CREATE DATABASE `test_latin1` default charset 'latin1'",
+    "create table `test_latin1`.`latin1` ( textcol text )",
+    "use test_latin1"
+  ],
+  "test_minimal": [
+    "use test",
+    "DROP TABLE if exists `test_table`",
+    "CREATE TABLE `test_table` ( id int auto_increment primary key, a text, b text )",
+    "CREATE TABLE `test_table_2` ( id int auto_increment primary key, i1 int, i2 int, i3 int, i4 int, i5 int, i6 int, i7 int, i8 int, i9 int, i10 int );"
+  ],
+  "test_row_query_log_is_on": [
+    "CREATE DATABASE `test_row_query`;",
+    "CREATE TABLE `test_row_query`.`row_query` ( id int );"
+  ],
+  "test_set": [
+    "create database set_db;",
+    "use set_db;",
+    "create table test_sets(id int(10) unsigned not null auto_increment primary key, set_field set('foo', 'bar', 'baz') NOT NULL);",
+    "alter table test_sets modify column set_field set('foo', 'bar', 'baz') NULL DEFAULT NULL;"
+  ],
+  "test_time": [
+    "create database timedb",
+    "use timedb",
+    "CREATE TABLE tt ( t time(6), small_t time(3), dt datetime(6), small_dt datetime(3), ts timestamp(4) NULL );"
+  ],
+  "test_ucs2": [
+    "CREATE DATABASE `test_ucs2` default charset 'ucs2'",
+    "create table `test_ucs2`.`ucs2` ( textcol text )"
+  ],
+  "test_zero_created_at": [
+    "CREATE DATABASE `cdb`",
+    "create table `cdb`.`ca` ( id int(11) auto_increment not null primary key, datecol datetime NOT NULL default 0, ch varchar(255));"
+  ]
+}

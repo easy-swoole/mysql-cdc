@@ -1,0 +1,293 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Unit\Schema;
+
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
+use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Tests\Support\OrdersSchema;
+use EasySwoole\MysqlCdc\Tests\Support\RejectedDdl;
+use Generator;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\DataProviderExternal;
+use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\TestCase;
+
+#[Group('ddl')]
+final class SchemaRepositoryTest extends TestCase
+{
+    public function testCheckpointRestoresQualifiedNamesIndexesAndDatabaseDefaults(): void
+    {
+        $source = new SchemaRepository();
+        $source->apply('', 'CREATE DATABASE Shop DEFAULT CHARSET latin1');
+        $source->apply('Shop', 'CREATE TABLE Orders (id INT PRIMARY KEY, code VARCHAR(16), KEY ix(code(6))) ENGINE=MEMORY');
+        $snapshot = $source->snapshot('Shop');
+        $checkpoint = new Checkpoint('source', 'Shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata']);
+
+        $exact = SchemaRepository::fromCheckpoint($checkpoint);
+        self::assertSame($snapshot, $exact->snapshot('Shop'));
+        self::assertFalse($exact->hasTable('shop', 'Orders'));
+        self::assertFalse($exact->hasTable('Shop', 'orders'));
+
+        $folded = SchemaRepository::fromCheckpoint($checkpoint, true);
+        self::assertTrue($folded->hasTable('SHOP', 'orders'));
+        self::assertSame($folded->getTable('Shop', 'Orders'), $folded->getTable('shop', 'ORDERS'));
+        self::assertSame(['orders'], array_keys($folded->snapshot('SHOP')['tables']));
+        $folded->apply('SHOP', 'ALTER TABLE Orders RENAME COLUMN code TO value_code');
+        $table = $folded->getTable('shop', 'orders');
+        self::assertSame(['id'], $table->getPrimaryKey());
+        self::assertSame('MEMORY', $table->engine);
+        self::assertSame(['value_code'], $table->indexes()['ix']->columns);
+        self::assertSame([6], $table->indexes()['ix']->prefixes);
+        $folded->apply('shop', 'CREATE TABLE NewTable (v VARCHAR(8))');
+        self::assertSame('latin1', $folded->getTable('SHOP', 'newtable')->getColumn('v')['CHARACTER_SET_NAME']);
+        self::assertSame($snapshot, $exact->snapshot('Shop'));
+    }
+
+    public static function incompleteMetadata(): Generator
+    {
+        yield '旧版只有列' => [[], '旧断点缺少表默认排序规则'];
+        yield '缺少排序规则' => [['indexes' => []], '旧断点缺少表默认排序规则'];
+        yield '缺少索引' => [['collation' => 'latin1_swedish_ci'], '旧断点缺少索引定义'];
+    }
+
+    #[DataProvider('incompleteMetadata')]
+    public function testIncompleteCheckpointCanBeReadButCannotEvolve(array $definition, string $reason): void
+    {
+        $tables = OrdersSchema::create()->snapshot('shop')['tables'];
+        $metadata = $definition ? ['tables' => ['orders' => $definition]] : [];
+        $schema = SchemaRepository::fromCheckpoint(new Checkpoint('source', 'shop', 'binlog.000001', 4, $tables, $metadata));
+        $before = $schema->snapshot('shop');
+        self::assertSame($tables, $before['tables']);
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage($reason);
+        try {
+            $schema->apply('shop', 'ALTER TABLE orders ADD remark VARCHAR(20)');
+        } finally {
+            self::assertSame($before, $schema->snapshot('shop'));
+        }
+    }
+
+    public function testCaseCollisionCannotReplaceAnExistingDatabase(): void
+    {
+        $schema = new SchemaRepository(true);
+        $schema->apply('shop', 'CREATE TABLE existing (id INT PRIMARY KEY)');
+        $before = $schema->snapshot('shop');
+        $columns = $before['tables']['existing'];
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('载入结构时表名冲突：shop.orders');
+        try {
+            $schema->load('SHOP', ['Orders' => $columns, 'orders' => $columns], ['collation' => 'latin1_bin']);
+        } finally {
+            self::assertSame($before, $schema->snapshot('shop'));
+        }
+    }
+
+    public function testCaseSensitiveLookupDistinguishesTablesAndRejectsMissingName(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('db', 'CREATE TABLE Orders (a INT)');
+        $schema->apply('db', 'CREATE TABLE orders (b INT)');
+        $copy = $schema->snapshot('db');
+        $schema->load('db', $copy['tables'], $copy['metadata']);
+        self::assertSame(['a'], $schema->getTable('db', 'Orders')->getColumnNames());
+        self::assertSame(['b'], $schema->getTable('db', 'orders')->getColumnNames());
+        self::assertFalse($schema->hasTable('db', 'ORDERS'));
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('表不存在：db.ORDERS');
+        $schema->getTable('db', 'ORDERS');
+    }
+
+    public function testSnapshotRejectsMissingDatabaseAfterNormalization(): void
+    {
+        $schema = new SchemaRepository(true);
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('数据库不存在：shop');
+        $schema->snapshot('SHOP');
+    }
+
+    public function testFailedCrossDatabaseRenamePreservesBothDatabases(): void
+    {
+        $schema = OrdersSchema::create();
+        $schema->apply('archive', 'CREATE TABLE history (id INT)');
+        $shop = $schema->snapshot('shop');
+        $archive = $schema->snapshot('archive');
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('表不存在：archive.missing');
+        try {
+            $schema->apply('shop', 'RENAME TABLE orders TO archive.moved, archive.missing TO orders');
+        } finally {
+            self::assertSame($shop, $schema->snapshot('shop'));
+            self::assertSame($archive, $schema->snapshot('archive'));
+        }
+    }
+
+    public function testSameStatementResolvesAgainstDifferentTablesWithoutMutation(): void
+    {
+        $stmt = DdlParser::parse("ALTER TABLE t ADD v VARCHAR(12), ADD e ENUM(X'C3A9','z')");
+        $schema = new SchemaRepository();
+        foreach (['utf8mb4' => 'é', 'latin1' => 'Ã©'] as $charset => $first) {
+            $schema->apply($charset, "CREATE TABLE t (id INT) DEFAULT CHARSET={$charset}");
+            $schema->applyStatement($charset, $stmt);
+            $table = $schema->getTable($charset, 't');
+            self::assertSame($charset, $table->columns()[1]->charset);
+            self::assertSame([$first, 'z'], $table->columns()[2]->members());
+        }
+        self::assertNull($stmt->operations[0]->subject->collation);
+        self::assertTrue($stmt->operations[1]->subject->type->members[0]->hexadecimal);
+    }
+
+    public function testFailureDuringPublicationCannotLeakPartialChanges(): void
+    {
+        $r = new SchemaRepository();
+        $r->apply('db', 'CREATE TABLE t (id INT PRIMARY KEY)');
+        $r->apply('db', 'CREATE TABLE occupied (v INT)');
+        $before = $r->getTable('db', 't');
+        $stmt = DdlParser::parse('ALTER TABLE t ADD v INT, RENAME TO occupied');
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('目标表已经存在：db.occupied');
+        try {
+            $r->applyStatement('db', $stmt);
+        } finally {
+            self::assertSame($before, $r->getTable('db', 't'));
+            self::assertSame(['id'], $before->getColumnNames());
+        }
+    }
+
+    public function testOnlyLastAlterRenameIsApplied(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('db', 'CREATE TABLE t (id INT PRIMARY KEY)');
+        $schema->apply('db', 'CREATE TABLE occupied (z INT)');
+        $occupied = $schema->getTable('db', 'occupied');
+        $schema->apply('db', 'ALTER TABLE t RENAME TO occupied, ADD x INT, RENAME TO t');
+        self::assertSame(['id','x'], $schema->getTable('db', 't')->getColumnNames());
+        $schema->apply('db', 'ALTER TABLE t RENAME TO tmp, RENAME TO occupied, RENAME TO archive.done');
+        self::assertFalse($schema->hasTable('db', 'tmp'));
+        self::assertFalse($schema->hasTable('db', 't'));
+        self::assertSame($occupied, $schema->getTable('db', 'occupied'));
+        self::assertSame(['id'], $schema->getTable('archive', 'done')->getPrimaryKey());
+        $schema->apply('db', 'RENAME TABLE archive.done TO tmp, tmp TO t');
+        self::assertSame(['id','x'], $schema->getTable('db', 't')->getColumnNames());
+    }
+
+    public function testConflictingFinalTargetLeavesNoIntermediateTable(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('db', 'CREATE TABLE t (id INT)');
+        $schema->apply('db', 'CREATE TABLE occupied (z INT)');
+        $before = $schema->snapshot('db');
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('目标表已经存在：db.occupied');
+        try {
+            $schema->apply('db', 'ALTER TABLE t ADD v INT, RENAME TO tmp, RENAME TO occupied');
+        } finally {
+            self::assertSame($before, $schema->snapshot('db'));
+        }
+    }
+
+    public function testDatabaseCollationChangesOnlyAffectNewTables(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('', 'CREATE DATABASE shop DEFAULT CHARACTER SET latin1');
+        $schema->apply('shop', 'CREATE TABLE base (name VARCHAR(8))');
+        $schema->apply('shop', 'ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_bin');
+        $schema->apply('shop', 'CREATE TABLE more (name VARCHAR(8))');
+        self::assertSame('latin1_swedish_ci', $schema->getTable('shop', 'base')->collation);
+        self::assertSame('utf8mb4_bin', $schema->getTable('shop', 'more')->collation);
+        $schema->apply('', 'DROP DATABASE shop');
+        self::assertFalse($schema->hasTable('shop', 'base'));
+    }
+
+    public function testVersionAndModeBelongToOneEvent(): void
+    {
+        $r = new SchemaRepository();
+        $r->apply('shop', 'CREATE TABLE t (a INT, b INT /*!80023 INVISIBLE */)', 80022);
+        $r->apply('shop', 'ALTER TABLE t ADD c INT /*!80023 INVISIBLE */', 80023);
+        $r->apply('shop', '/*!90000 ALTER TABLE t DROP a */', 80400);
+        $table = $r->getTable('shop', 't');
+        self::assertSame(['a', 'b', 'c'], $table->getColumnNames());
+        self::assertSame('', $table->getColumn('b')['EXTRA']);
+        self::assertSame('INVISIBLE', $table->getColumn('c')['EXTRA']);
+        $r->apply('shop', 'ALTER TABLE "t" ADD "q" REAL', sqlMode: 'ANSI_QUOTES,REAL_AS_FLOAT');
+        $r->apply('shop', "ALTER TABLE t ADD v ENUM('a\\nb')", sqlMode: 'NO_BACKSLASH_ESCAPES');
+        $r->apply('shop', "ALTER TABLE t ADD d REAL, ADD w ENUM('a\\nb')");
+        $table = $r->getTable('shop', 't');
+        self::assertSame('float', $table->getColumn('q')['COLUMN_TYPE']);
+        self::assertSame('double', $table->getColumn('d')['COLUMN_TYPE']);
+        self::assertSame("enum('a\\\\nb')", $table->getColumn('v')['COLUMN_TYPE']);
+        self::assertSame("enum('a\\nb')", $table->getColumn('w')['COLUMN_TYPE']);
+    }
+
+    public function testLikeAndCrossDatabaseRenamePreserveSource(): void
+    {
+        $schema = OrdersSchema::create();
+        $schema->apply('shop', OrdersSchema::ALTER);
+        $original = $schema->snapshot('shop');
+        $schema->apply('shop', 'CREATE TABLE archive.copy LIKE shop.orders');
+        $schema->apply('shop', 'ALTER TABLE archive.copy DROP title');
+        self::assertSame($original, $schema->snapshot('shop'));
+        $schema->apply('shop', 'RENAME TABLE archive.copy TO shop.temp, shop.temp TO archive.done');
+        self::assertTrue($schema->hasTable('archive', 'done'));
+        self::assertFalse($schema->hasTable('shop', 'temp'));
+    }
+
+    public function testVersionCommentSyntaxIsPreservedThroughApply(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', "CREATE TABLE t (id INT /*!80000 COMMENT 'a;b' */, a INT /*!080023 INVISIBLE */)", 80413);
+        $schema->apply('test', '/* prefix */ /*!90000 ALTER TABLE t DROP a */', 80413);
+        $schema->apply('test', 'ALTER TABLE t ADD b INT /*!80023INVISIBLE*/', 80046);
+        self::assertSame('INVISIBLE', $schema->getTable('test', 't')->getColumn('a')['EXTRA']);
+        self::assertSame('INVISIBLE', $schema->getTable('test', 't')->getColumn('b')['EXTRA']);
+    }
+
+    public function testTablespaceOperationsLeaveTheStructureIntact(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', 'CREATE TABLE t (id INT)');
+        $state = $schema->snapshot('test');
+        foreach (['IMPORT TABLESPACE', 'IMPORT PARTITION p0,p1 TABLESPACE', 'IMPORT PARTITION ALL TABLESPACE'] as $action) {
+            $schema->apply('test', "ALTER TABLE t {$action}");
+            self::assertSame($state, $schema->snapshot('test'));
+        }
+    }
+
+    public function testMultiStatementCommentCannotPublishTheFirstChange(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', 'CREATE TABLE t (id INT, a INT, b INT)');
+        $state = $schema->snapshot('test');
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('每次只能应用一条 DDL');
+        try {
+            $schema->apply('test', '/*!80000 ALTER TABLE t DROP a; ALTER TABLE t DROP b */', 80413);
+        } finally {
+            self::assertSame($state, $schema->snapshot('test'));
+        }
+    }
+
+    #[DataProviderExternal(RejectedDdl::class, 'lexicalErrors')]
+    #[DataProviderExternal(RejectedDdl::class, 'statementErrors')]
+    #[DataProviderExternal(RejectedDdl::class, 'columnAndIndexErrors')]
+    #[DataProviderExternal(RejectedDdl::class, 'missingTables')]
+    public function testFailedStatementLeavesSchemaUntouched(string $ddl, string $reason): void
+    {
+        $schema = OrdersSchema::create();
+        $schema->apply('shop', OrdersSchema::ALTER);
+        $original = $schema->snapshot('shop');
+        $table = $schema->getTable('shop', 'orders');
+
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage($reason);
+        try {
+            $schema->apply('shop', $ddl);
+        } finally {
+            self::assertSame($original, $schema->snapshot('shop'));
+            self::assertSame($table, $schema->getTable('shop', 'orders'));
+        }
+    }
+}

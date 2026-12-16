@@ -1,0 +1,141 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Schema\Builder;
+
+use EasySwoole\MysqlCdc\Schema\Column;
+use EasySwoole\MysqlCdc\Schema\ColumnType;
+use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
+use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\Schema\Statement\ColumnDefinition;
+use EasySwoole\MysqlCdc\Schema\Statement\TypeDefinition;
+
+/** @internal 此处才知道列继承的表排序规则。 */
+final class ColumnResolver
+{
+    public static function resolve(ColumnDefinition $definition, string $tableCollation): Column
+    {
+        $type = $definition->type;
+        $collation = null;
+        if ($type->base->isCharacter()) {
+            $collation = Charset::collation($definition->charset, $definition->collation, $tableCollation);
+            if ($definition->binary && $collation !== 'binary') {
+                $collation = explode('_', $collation)[0] . '_bin';
+            }
+        }
+        $resolved = self::type($type, explode('_', $collation ?? 'binary')[0]);
+        if ($collation === 'binary' && !$resolved->members) {
+            $resolved = self::binary($resolved);
+            $collation = null;
+        }
+        return new Column($definition->name, $resolved, $definition->nullable ?? true, $collation, $definition->attributes);
+    }
+
+    public static function convert(Column $column, string $collation): Column
+    {
+        if ($column->charset === null || $column->charset === 'binary') {
+            return $column;
+        }
+        $type = $column->columnType;
+        if ($collation === 'binary' && !$type->members) {
+            $type = self::binary($type);
+            $collation = null;
+        } elseif (Charset::width(explode('_', $collation)[0]) > Charset::width($column->charset)) {
+            $type = match ($type->base) {
+                Base::TINYTEXT => new ColumnType(Base::TEXT),
+                Base::TEXT => new ColumnType(Base::MEDIUMTEXT),
+                Base::MEDIUMTEXT => new ColumnType(Base::LONGTEXT),
+                default => $type,
+            };
+        }
+        return new Column($column->name, $type, $column->nullable, $collation, $column->attributes);
+    }
+
+    private static function binary(ColumnType $type): ColumnType
+    {
+        $name = str_replace(['char', 'text'], ['binary', 'blob'], $type->base->value);
+        return new ColumnType(Base::from($name), $type->length);
+    }
+
+    public static function type(TypeDefinition $definition, string $charset): ColumnType
+    {
+        $base = $definition->base;
+        $args = $definition->arguments;
+        $width = $args[0] ?? null;
+        $unsigned = $definition->unsigned;
+        $zerofill = $definition->zerofill;
+        $scale = null;
+        $members = [];
+        $type = $base->value;
+        if ($base === Base::ENUM || $base === Base::SET) {
+            $members = self::members($definition->members, $charset);
+        } elseif ($base === Base::DECIMAL) {
+            $width = $width ?: 10;
+            $scale = $args[1] ?? 0;
+        } elseif ($base === Base::FLOAT && count($args) === 1) {
+            $base = $width > 24 ? Base::DOUBLE : Base::FLOAT;
+            $width = null;
+        } elseif (in_array($type, ['float','double'], true) && count($args) === 2) {
+            $scale = $args[1];
+        } elseif ($base->isInteger()) {
+            if ($zerofill) {
+                $width ??= ['tinyint' => 3, 'smallint' => 5, 'mediumint' => 8, 'int' => 10, 'bigint' => 20][$type];
+            } elseif ($base !== Base::TINYINT || $unsigned || $width !== 1) {
+                $width = null;
+            }
+        } elseif (in_array($type, ['text','blob'], true) && $width !== null) {
+            $bytes = $width * Charset::width($charset);
+            $prefix = match (true) {
+                $bytes <= 255 => 'tiny', $bytes <= 65535 => '', $bytes <= 16777215 => 'medium', default => 'long',
+            };
+            $base = Base::from($prefix . $type);
+            $width = null;
+        } elseif (in_array($type, ['char','binary','bit'], true)) {
+            $width ??= 1;
+        } elseif ($base->hasFractionalSeconds()) {
+            $width = $width ?: null;
+        } elseif ($base === Base::YEAR && $width === 4) {
+            $width = null;
+        } elseif (in_array($base, [Base::VARCHAR, Base::VARBINARY], true)) {
+            $width ??= throw new SchemaException("不支持的字段类型或参数：{$type}");
+        } elseif ($width !== null) {
+            throw new SchemaException("不支持的字段类型或参数：{$type}");
+        }
+        return new ColumnType($base, $width, $scale, $unsigned, $zerofill, $members);
+    }
+
+    /** 十六进制 ENUM/SET 成员是目标字符集中的字节，待解析完列属性再解码。 */
+    private static function members(array $members, string $charset): array
+    {
+        $values = [];
+        foreach ($members as $member) {
+            $value = $member->value;
+            if ($member->hexadecimal) {
+                $bytes = hex2bin(strlen($value) % 2 ? '0' . $value : $value);
+                if (in_array($charset, ['utf8mb3','utf8mb4'], true)) {
+                    // 与 MySQL 字典一致，只保留首个非法字节之前的完整字符。
+                    $utf8 = '[\x00-\x7f]|[\xc2-\xdf][\x80-\xbf]'
+                        . '|(?:\xe0[\xa0-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]|\xed[\x80-\x9f])[\x80-\xbf]';
+                    if ($charset === 'utf8mb4') {
+                        $utf8 .= '|(?:\xf0[\x90-\xbf]|[\xf1-\xf3][\x80-\xbf]|\xf4[\x80-\x8f])[\x80-\xbf]{2}';
+                    }
+                    if (!preg_match('/^(?:' . $utf8 . ')*+/', $bytes, $match)) {
+                        throw new SchemaException('无法解码枚举成员');
+                    }
+                    $value = $match[0];
+                } else {
+                    $encoding = match ($charset) {
+                        'sjis' => 'SJIS', 'latin1' => 'Windows-1252', 'ascii' => 'ASCII',
+                        default => throw new SchemaException("不支持十六进制枚举字符集：{$charset}"),
+                    };
+                    if (!function_exists('iconv') || ($value = @iconv($encoding, 'UTF-8', $bytes)) === false) {
+                        throw new SchemaException("无法转换枚举字符集：{$charset}");
+                    }
+                }
+            }
+            $values[] = rtrim($value, ' ');
+        }
+        return $values;
+    }
+}

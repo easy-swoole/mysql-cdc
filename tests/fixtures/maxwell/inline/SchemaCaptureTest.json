@@ -1,0 +1,5 @@
+{
+  "setUp": [
+    "CREATE DATABASE if not exists test"
+  ]
+}

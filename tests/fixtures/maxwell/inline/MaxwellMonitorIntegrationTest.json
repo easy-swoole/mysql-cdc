@@ -1,0 +1,5 @@
+{
+  "testHTTPEndpoint": [
+    "CREATE TABLE `test`.`tingalingaling` ( id int )"
+  ]
+}

@@ -1,0 +1,259 @@
+{
+  "testAlter": [
+    "create table shard_1.testAlter ( id int(11) unsigned default 1, str varchar(255) )",
+    "alter table shard_1.testAlter add column barbar tinyint",
+    "alter table shard_1.testAlter add column thiswillbeutf16 text, engine=`innodb` CHARACTER SET utf16",
+    "alter table shard_1.testAlter rename to shard_1.`freedonia`",
+    "rename table shard_1.`freedonia` to shard_1.ducksoup, shard_1.ducksoup to shard_1.`nananana`",
+    "rename tables shard_1.`nananana` to shard_1.ducksoup, shard_1.ducksoup to shard_1.`freedonia`",
+    "rename tables shard_1.`freedonia` to shard_1.ducksoup, shard_1.ducksoup to shard_1.`nananana`",
+    "alter table shard_1.nananana drop column barbar",
+    "create table shard_2.weird_rename ( str mediumtext )",
+    "alter table shard_2.weird_rename rename to lowball",
+    "create table shard_1.testDrop ( id int(11) )",
+    "drop table shard_1.testDrop",
+    "create table test.c ( v varchar(255) charset ascii )"
+  ],
+  "testAlterDatabase": [
+    "create DATABASE test_db default character set='utf8'",
+    "alter schema test_db collate = 'binary'",
+    "alter schema test_db character set = 'latin2'"
+  ],
+  "testMultiLineSQLWithBlacklists": [
+    "create table foo (\nbegin_field int)"
+  ],
+  "testAlterMultipleColumns": [
+    "create table shard_1.test_foo ( id int )",
+    "alter table shard_1.test_foo add column ( a varchar(255), b varchar(255), primary key (a) )"
+  ],
+  "testDrop": [
+    "create table shard_1.testAlter ( id int(11) unsigned default 1, str varchar(255) )",
+    "drop table if exists lasdkjflaskd.laskdjflaskdj",
+    "drop table shard_1.testAlter"
+  ],
+  "testJSON": [
+    "create table shard_1.testJSON ( j json )"
+  ],
+  "testCreateAndDropDatabase": [
+    "create DATABASE test_db default character set='utf8'",
+    "create DATABASE test_db_1 default char set='utf8'",
+    "create DATABASE if not exists test_db",
+    "create DATABASE test_db_2",
+    "drop DATABASE test_db"
+  ],
+  "testCreateTableLike": [
+    "create TABLE `source_tbl` ( str varchar(255) character set latin1, redrum bigint(20) unsigned ) default charset 'latin1'",
+    "create TABLE `dest_tbl` like `source_tbl`",
+    "create database test_like default charset 'utf8'",
+    "create table `test_like`.`foo` LIKE `shard_1`.`source_tbl`"
+  ],
+  "testCreateIfNotExists": [
+    "create TABLE IF NOT EXISTS `duplicateTable` (id int(11) unsigned primary KEY)",
+    "create TABLE IF NOT EXISTS `duplicateTable` ( str varchar(255) )"
+  ],
+  "testConstraintCheck": [
+    "create TABLE `t` (id int, CHECK(LENGTH(c) is not null and 'lfjd()))()' is not null), c varchar(255))",
+    "create TABLE `t2` (id int, CHECK(LENGTH(c) is not null), c varchar(255))",
+    "create table t1 (a int, b int, check (a>b))"
+  ],
+  "testDatabaseCharset": [
+    "create DATABASE test_latin1 character set='latin1'",
+    "create TABLE `test_latin1`.`latin1_table` ( id int(11) unsigned, str varchar(255) )",
+    "create TABLE `test_latin1`.`utf8_table` ( id int(11) unsigned, str_utf8 varchar(255), str_latin1 varchar(255) character set latin1) charset 'utf8'",
+    "alter DATABASE test_latin1 character set='latin2'"
+  ],
+  "testConvertCharset": [
+    "CREATE TABLE t ( a varchar(255) character set latin1, b varchar(255) character set latin2, c blob, d varbinary(255), e varchar(255) binary)",
+    "ALTER TABLE t convert to character set 'utf8'"
+  ],
+  "testModifyAndMoveColumn": [
+    "CREATE TABLE t ( a varchar(255), b int)",
+    "ALTER TABLE t modify column a varchar(255) after b"
+  ],
+  "testDropColumnIfExists": [
+    "CREATE TABLE t ( a varchar(255), b int)",
+    "ALTER TABLE t drop column if exists aa",
+    "ALTER TABLE t drop column if exists b, drop column if exists nothere"
+  ],
+  "testAddQualifiedColumn": [
+    "create TABLE `foo` (id int(11) unsigned primary KEY)",
+    "alter table foo add column foo.a varchar(255)",
+    "alter table foo add column shard_1.foo.b varchar(255)",
+    "alter table foo drop column shard_1.foo.b"
+  ],
+  "testPKs": [
+    "create TABLE `test_pks` ( id int(11) unsigned primary KEY, str varchar(255) )",
+    "create TABLE `test_pks_2` ( id int(11) unsigned, str varchar(255), primary key(id, str) )",
+    "create TABLE `test_pks_3` ( id int(11) unsigned primary KEY, str varchar(255) )",
+    "create TABLE `test_pks_4` ( id int(11) unsigned primary KEY, str varchar(255) )",
+    "alter TABLE `test_pks_3` drop primary key, add primary key(str)",
+    "alter TABLE `test_pks_4` drop primary key",
+    "alter TABLE `test_pks` change id renamed_id int(11) unsigned",
+    "alter TABLE `test_pks` drop column renamed_id"
+  ],
+  "testIntX": [
+    "create TABLE `test_int1` ( id int1 )",
+    "create TABLE `test_int2` ( id INT2 )",
+    "create TABLE `test_int3` ( id int3 )",
+    "create TABLE `test_int4` ( id int4 )",
+    "create TABLE `test_int8` ( id int8 )"
+  ],
+  "testSerial": [
+    "create TABLE `test_int1` ( id serial )"
+  ],
+  "testYearWithLength": [
+    "create TABLE `test_year` ( id year(4) )"
+  ],
+  "testTimeWithLength": [
+    "create TABLE `test_time` ( id time(3) )"
+  ],
+  "testDatetimeWithLength": [
+    "create TABLE `test_datetime` ( id datetime(3) )",
+    "alter TABLE `test_datetime` add column ts timestamp(6)"
+  ],
+  "testTimestampWithLength": [
+    "create TABLE `test_year` ( id timestamp(3) )"
+  ],
+  "testBooleans": [
+    "create TABLE `test_boolean` ( b1 bool, b2 boolean )"
+  ],
+  "testReals": [
+    "create TABLE `test_reals` ( r1 REAL, b2 REAL (2,2) )"
+  ],
+  "testNumericNames": [
+    "create TABLE shard_1.20151214_foo ( r1 REAL, b2 REAL (2,2) )",
+    "create TABLE shard_1.20151214 ( r1 REAL, b2 REAL (2,2) )"
+  ],
+  "testLongStringColumns": [
+    "create TABLE t1( a long varchar character set 'utf8' )",
+    "create TABLE t2( a long varbinary )",
+    "create TABLE t3( a long binary character set 'latin1' default NULL )",
+    "create table t4( a long )"
+  ],
+  "testCompatibilityColumnTypes": [
+    "create TABLE t1( a FIXED )",
+    "create TABLE t2( a float4 )",
+    "create TABLE t3( a float8 )",
+    "create table t4( a middleint )",
+    "create table t5( a numeric )"
+  ],
+  "testASCIICharset": [
+    "create TABLE t1( a varchar(255) ASCII, b enum('a', 'b') ASCII )"
+  ],
+  "testDoubleQuotedTables": [
+    "create DATABASE \"tt_db\"",
+    "create table \"tt_db\".\"tt_tt\" ( \"id\" int )",
+    "create table \"tt_db\".\"`weird_quote`\" ( \"id\" int )"
+  ],
+  "testNationChar": [
+    "create table t1 ( a CHAR(10) CHARACTER SET utf8, b NATIONAL CHARACTER(10), c NCHAR(10), d VARCHAR(10) CHARACTER SET utf8, e NATIONAL VARCHAR(10), f NVARCHAR(10), g NCHAR VARCHAR(10), h NATIONAL CHARACTER VARYING(10), i NATIONAL CHAR VARYING(10), j CHARACTER, k CHARACTER VARYING(10)) default character set=latin1"
+  ],
+  "testUnicodeKeywork": [
+    "create table t1 ( a CHAR(10) UNICODE, d VARCHAR(10) UNICODE, h CHARACTER VARYING(10) UNICODE, j CHARACTER UNICODE, k TEXT(20) UNICODE ) default character set=latin1"
+  ],
+  "testAutosizingColumns": [
+    "create table t1 ( a text(1), b text(256), c text(65536), d text(16777216), e blob(1), f blob(256), g blob(65536), h blob(16777216), i text, j blob)"
+  ],
+  "testCaseSensitiveDatabases": [
+    "create TABLE taaaayble( a long varchar character set 'utf8' )",
+    "create TABLE TAAAAYBLE( a long varbinary )",
+    "drop table taaaayble"
+  ],
+  "testAutoConvertToByte": [
+    "create table t1 ( a char(1) byte, b varchar(255) byte, c tinytext byte, d text byte, e mediumtext byte, f longtext byte, g character varying(255) byte, h long byte, i text(234344) byte)"
+  ],
+  "testGeneratedColumns": [
+    "create table t (a INT GENERATED ALWAYS AS (0) VIRTUAL UNIQUE NOT NULL, b int AS (a + 0) STORED PRIMARY KEY)"
+  ],
+  "testRenameColumn": [
+    "CREATE TABLE foo ( i int )",
+    "ALTER TABLE foo rename column i to j",
+    "CREATE TABLE foo_pk ( id int(11) unsigned primary KEY )",
+    "ALTER TABLE foo_pk rename column id to new_id"
+  ],
+  "testTableCreate": [
+    "create table TestTableCreate1 ( account_id int, text_field text )"
+  ],
+  "testNonLatinTableCreate": [
+    "create table 測試表格 ( 測試欄位一 int, 測試欄位二 text )"
+  ],
+  "testTableCreateFilter": [
+    "create table TestTableCreate2 ( account_id int, text_field text )"
+  ],
+  "testNonLatinTableCreateFilter": [
+    "create table 測試表格二 ( 測試欄位一 int, 測試欄位二 text )"
+  ],
+  "testTableRenameFilter": [
+    "create table TestTableCreate3 ( account_id int, text_field text )",
+    "rename table TestTableCreate3 to TestTableCreate4"
+  ],
+  "testNonLatinTableRenameFilter": [
+    "create table 測試表格三 ( 測試欄位一 int, 測試欄位二 text )",
+    "rename table 測試表格三 to 測試表格四"
+  ],
+  "testDatabaseCreate": [
+    "create database TestDatabaseCreate1",
+    "alter database TestDatabaseCreate1 character set latin2"
+  ],
+  "testNonLatinDatabaseCreate": [
+    "create database 測試資料庫一",
+    "alter database 測試資料庫一 character set latin2"
+  ],
+  "testDatabaseFilter": [
+    "create database TestDatabaseCreate2"
+  ],
+  "testNonLatinDatabaseFilter": [
+    "create database 測試資料庫二"
+  ],
+  "testDatabaseChangeWithTableFilter": [
+    "create database TestDatabaseCreate3",
+    "create table `TestDatabaseCreate3`.`chicken` ( id int )",
+    "create table `TestDatabaseCreate3`.`burger` ( id int )"
+  ],
+  "testNonLatinDatabaseChangeWithTableFilter": [
+    "create database 測試資料庫三",
+    "create table `測試資料庫三`.`表格一` ( 中文欄位 int )",
+    "create table `測試資料庫三`.`表格二` ( 中文欄位 int )"
+  ],
+  "testHandleReferencingRenamedColumn": [
+    "create table t ( a int, b varchar(255))",
+    "alter table t change column a a int after b_gets_renamed, change column b b_gets_renamed varchar(255)",
+    "create table tt ( a int, b smallint )",
+    "alter table tt add column c int after a_gets_renamed, change column a a_gets_renamed int"
+  ],
+  "testImplicitDatabaseInAlter": [
+    "create database ohgod",
+    "USE ohgod",
+    "ALTER DATABASE CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci"
+  ],
+  "testAlterIgnoreMaria": [
+    "create table foo ( colA int, colB int)",
+    "ALTER IGNORE TABLE foo ADD CONSTRAINT table_name_pk PRIMARY KEY IF NOT EXISTS (colA, colB)"
+  ],
+  "testAlterTableIfExists": [
+    "CREATE TABLE test_table (id INT, name VARCHAR(50))",
+    "ALTER TABLE test_table IF EXISTS ADD COLUMN email VARCHAR(100)",
+    "ALTER TABLE nonexistent_table IF EXISTS ADD COLUMN email VARCHAR(100)",
+    "ALTER TABLE test_table IF EXISTS DROP COLUMN name",
+    "ALTER TABLE test_table IF EXISTS MODIFY COLUMN id BIGINT"
+  ],
+  "testConstraintIfExists": [
+    "CREATE TABLE test_constraints (id INT, email VARCHAR(100))",
+    "ALTER TABLE test_constraints ADD CONSTRAINT IF NOT EXISTS uk_email UNIQUE (email)",
+    "ALTER TABLE test_constraints DROP CONSTRAINT IF EXISTS uk_nonexistent",
+    "ALTER TABLE test_constraints ADD CONSTRAINT IF NOT EXISTS pk_id PRIMARY KEY (id)"
+  ],
+  "testComplexAlterIfExists": [
+    "CREATE TABLE multi_test (id INT, old_col VARCHAR(50))",
+    "ALTER TABLE multi_test IF EXISTS ADD COLUMN IF NOT EXISTS new_col INT, DROP COLUMN IF EXISTS old_col, ADD INDEX IF NOT EXISTS idx_new (new_col)"
+  ],
+  "testIndexIfExists": [
+    "CREATE TABLE index_test (id INT, name VARCHAR(50), email VARCHAR(100))",
+    "ALTER TABLE index_test ADD INDEX IF NOT EXISTS idx_email (email)",
+    "ALTER TABLE index_test DROP INDEX IF EXISTS idx_nonexistent"
+  ],
+  "testUniqueKeyIfNotExists": [
+    "CREATE TABLE unique_test (id INT, email VARCHAR(100))",
+    "ALTER TABLE unique_test ADD UNIQUE KEY IF NOT EXISTS uk_email (email)"
+  ]
+}

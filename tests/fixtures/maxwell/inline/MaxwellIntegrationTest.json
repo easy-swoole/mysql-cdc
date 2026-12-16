@@ -1,0 +1,40 @@
+{
+  "testCaseSensitivePrimaryKeyStrings": [
+    "create table pksen (Id int, primary key(ID))"
+  ],
+  "testPrimaryKeyWithSetType": [
+    "create table pksen (Id set('android','iphone','ipad'), primary key(ID))"
+  ],
+  "testThreadId": [
+    "CREATE database if not exists foo",
+    "CREATE table if not exists foo.bars ( id int(11) auto_increment not null, something text, primary key (id) )"
+  ],
+  "testWildCardMatchesNull": [
+    "CREATE DATABASE nodatabase",
+    "CREATE TABLE nodatabase.noseeum (i int)",
+    "CREATE TABLE nodatabase.oicu (i int)"
+  ],
+  "testDDLTableBlacklist": [
+    "drop database if exists nodatabase"
+  ],
+  "testDDLDatabaseBlacklist": [
+    "drop database if exists nodatabase",
+    "ALTER table minimal drop primary key, drop column text_field, add primary key(id)",
+    "ALTER table minimal add column new_text_field varchar(255)"
+  ],
+  "testMyISAMCommit": [
+    "CREATE TABLE myisam_test ( id int ) engine=myisam"
+  ],
+  "testSystemBlacklist": [
+    "create table mysql.ha_health_check ( id int )",
+    "create table mysql.rds_heartbeat2 ( id int )",
+    "create table if not exists minimal ( account_id int, text_field text )"
+  ],
+  "testLowerCasingSensitivity": [
+    "CREATE TABLE `test`.`TOOTOOTWEE` ( id int )"
+  ],
+  "testJavascriptFiltersInjectRichValues": [
+    "CREATE database if not exists `foo`",
+    "CREATE TABLE if not exists `foo`.`ordered_output` ( id int, account_id int, user_id int )"
+  ]
+}

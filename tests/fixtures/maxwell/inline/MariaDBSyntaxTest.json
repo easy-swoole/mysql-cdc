@@ -1,0 +1,15 @@
+{
+  "testMariaDBIfExistsBasic": [
+    "ALTER TABLE test_table IF EXISTS ADD COLUMN new_col INT",
+    "ALTER TABLE test_table IF EXISTS DROP COLUMN old_col",
+    "ALTER TABLE test_table IF EXISTS MODIFY COLUMN id BIGINT"
+  ],
+  "testMariaDBIndexIfExists": [
+    "ALTER TABLE test_table ADD INDEX IF NOT EXISTS idx_name (name)",
+    "ALTER TABLE test_table DROP INDEX IF EXISTS idx_nonexistent"
+  ],
+  "testMariaDBConstraintIfExists": [
+    "ALTER TABLE test_table ADD CONSTRAINT IF NOT EXISTS uk_email UNIQUE (email)",
+    "ALTER TABLE test_table DROP CONSTRAINT IF EXISTS uk_nonexistent"
+  ]
+}

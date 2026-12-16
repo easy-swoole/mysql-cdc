@@ -1,0 +1,33 @@
+{
+  "class": [
+    "CREATE TABLE shard_1.latin1 (id int(11), str1 varchar(255), str2 varchar(255) character set 'utf8') charset = 'latin1'",
+    "CREATE TABLE shard_1.enums (id int(11), enum_col enum('foo', 'bar', 'baz'))",
+    "CREATE TABLE shard_1.pks (id int(11), col2 varchar(255), col3 datetime, PRIMARY KEY(col2, col3, id))",
+    "CREATE TABLE shard_1.pks_case (id int(11), Col2 varchar(255), COL3 datetime, PRIMARY KEY(col2, col3))",
+    "CREATE TABLE shard_1.signed (badcol int(10) unsigned, CaseCol char)"
+  ],
+  "setUp": [
+    "CREATE TABLE shard_1.time_with_length (id int (11), dt2 datetime(3), ts2 timestamp(6), t2 time(6))",
+    "CREATE TABLE shard_1.without_col_length (badcol datetime(3))"
+  ],
+  "testUpgradeSchemaStore": [
+    "alter table `maxwell`.`schemas` drop column deleted, drop column base_schema_id, drop column deltas, drop column version, drop column position_sha",
+    "alter table maxwell.positions drop primary key, drop column client_id, add primary key (server_id)",
+    "alter table maxwell.positions drop column gtid_set",
+    "alter table maxwell.schemas drop column gtid_set",
+    "alter table `columns` modify id int unsigned NOT NULL AUTO_INCREMENT, modify schema_id int unsigned, modify table_id int unsigned",
+    "alter table `tables` modify id int unsigned NOT NULL AUTO_INCREMENT, modify schema_id int unsigned, modify database_id int unsigned",
+    "alter table `databases` modify id int unsigned NOT NULL AUTO_INCREMENT, modify schema_id int unsigned",
+    "alter table `schemas` modify id int unsigned NOT NULL AUTO_INCREMENT",
+    "alter table `bootstrap` modify id int unsigned NOT NULL AUTO_INCREMENT"
+  ],
+  "testUpgradeAddColumnLength": [
+    "alter table `maxwell`.`columns` drop column column_length"
+  ],
+  "testTableWithSameNameInTwoDBs": [
+    "create database dd1",
+    "create database dd2",
+    "create TABLE dd1.t1( i int )",
+    "create TABLE dd2.t1( i int )"
+  ]
+}

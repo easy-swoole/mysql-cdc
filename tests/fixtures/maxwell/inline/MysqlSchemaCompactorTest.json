@@ -1,0 +1,12 @@
+{
+  "setupCompactor": [
+    "drop database if exists foo",
+    "create database foo",
+    "create table foo.bar ( i int )",
+    "alter table foo.bar add column j int",
+    "alter table foo.bar drop column j",
+    "alter table foo.bar add column k int",
+    "alter table foo.bar drop column k",
+    "alter table foo.bar add column m int"
+  ]
+}

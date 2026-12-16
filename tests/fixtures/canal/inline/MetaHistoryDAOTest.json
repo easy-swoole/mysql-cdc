@@ -1,0 +1,5 @@
+{
+  "testSimple": [
+    "drop table testTable"
+  ]
+}

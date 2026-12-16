@@ -1,0 +1,5 @@
+{
+  "testSchemaIdRestore": [
+    "CREATE TABLE shard_1.new (id int(11))"
+  ]
+}

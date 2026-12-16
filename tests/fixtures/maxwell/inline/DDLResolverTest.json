@@ -1,0 +1,31 @@
+{
+  "setUp": [
+    "create database already_there"
+  ],
+  "testDatabaseCreateResolveCharset": [
+    "CREATE DATABASE `foofoo`"
+  ],
+  "testDatabaseCreateResolveIfNotExists2": [
+    "CREATE DATABASE if not exists already_there",
+    "CREATE DATABASE if not exists not_there"
+  ],
+  "testDatabaseDropResolveIfExists2": [
+    "DROP DATABASE if exists not_totally_there"
+  ],
+  "testCreateTableResolveIfNotExists": [
+    "create table test.table_already_there ( id int )",
+    "CREATE TABLE if not exists `table_already_there` ( id int(10) )"
+  ],
+  "testCreateTableResolveCharset": [
+    "create database test_enc character set 'latin2'",
+    "CREATE TABLE `test_enc`.`te` ( c varchar, d varchar character set 'utf8' )"
+  ],
+  "testCreateTableResolveLike": [
+    "alter database `test` character set 'utf8'",
+    "create table `test`.`test_alike` ( ii int, aa char, PRIMARY KEY (ii))",
+    "CREATE TABLE alike_2 like `test`.`test_alike`"
+  ],
+  "testDropTableResolve": [
+    "drop table if exists `flkj`.`lakjsdflaj`"
+  ]
+}

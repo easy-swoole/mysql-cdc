@@ -1,0 +1,286 @@
+{
+  "testBootstrapOnSeparateServer": [
+    "create database test_other",
+    "create table test_other.other ( id int )"
+  ],
+  "testColumnType-1": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col bool)"
+  ],
+  "testColumnType-2": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col bool)"
+  ],
+  "testColumnType-3": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col boolean)"
+  ],
+  "testColumnType-4": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col boolean)"
+  ],
+  "testColumnType-5": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col tinyint)"
+  ],
+  "testColumnType-6": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col tinyint)"
+  ],
+  "testColumnType-7": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col tinyint unsigned)"
+  ],
+  "testColumnType-8": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col tinyint unsigned)"
+  ],
+  "testColumnType-9": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col tinyint(1))"
+  ],
+  "testColumnType-10": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col smallint)"
+  ],
+  "testColumnType-11": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col smallint)"
+  ],
+  "testColumnType-12": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col smallint unsigned)"
+  ],
+  "testColumnType-13": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col smallint unsigned)"
+  ],
+  "testColumnType-14": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col mediumint)"
+  ],
+  "testColumnType-15": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col mediumint)"
+  ],
+  "testColumnType-16": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col mediumint unsigned)"
+  ],
+  "testColumnType-17": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col mediumint unsigned)"
+  ],
+  "testColumnType-18": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col int)"
+  ],
+  "testColumnType-19": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col int)"
+  ],
+  "testColumnType-20": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col int unsigned)"
+  ],
+  "testColumnType-21": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col bigint)"
+  ],
+  "testColumnType-22": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col bigint)"
+  ],
+  "testColumnType-23": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col bigint unsigned)"
+  ],
+  "testColumnType-24": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime)"
+  ],
+  "testColumnType-25": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col tinytext)"
+  ],
+  "testColumnType-26": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col text)"
+  ],
+  "testColumnType-27": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col mediumtext)"
+  ],
+  "testColumnType-28": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col longtext)"
+  ],
+  "testColumnType-29": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col varchar(10))"
+  ],
+  "testColumnType-30": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col char)"
+  ],
+  "testColumnType-31": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col date)"
+  ],
+  "testColumnType-32": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime)"
+  ],
+  "testColumnType-33": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime)"
+  ],
+  "testColumnType-34": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp)"
+  ],
+  "testColumnType-35": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col enum('a', 'b'))"
+  ],
+  "testColumnType-36": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col bit(8))"
+  ],
+  "testColumnType-37": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col bit(8))"
+  ],
+  "testColumnType-38": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col date)"
+  ],
+  "testColumnType-39": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime)"
+  ],
+  "testColumnType-40": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp)"
+  ],
+  "testColumnType-41": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col date)"
+  ],
+  "testColumnType-42": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col time(3))"
+  ],
+  "testColumnType-43": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col time(6))"
+  ],
+  "testColumnType-44": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col time(3))"
+  ],
+  "testColumnType-45": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp(6))"
+  ],
+  "testColumnType-46": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp(6))"
+  ],
+  "testColumnType-47": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp(6))"
+  ],
+  "testColumnType-48": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp(3))"
+  ],
+  "testColumnType-49": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp(3))"
+  ],
+  "testColumnType-50": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp(3))"
+  ],
+  "testColumnType-51": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col timestamp(3))"
+  ],
+  "testColumnType-52": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime(6))"
+  ],
+  "testColumnType-53": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime(6))"
+  ],
+  "testColumnType-54": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime(3))"
+  ],
+  "testColumnType-55": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col datetime(3))"
+  ],
+  "testColumnType-56": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col set('a', 'b'))"
+  ],
+  "testColumnType-57": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col tinyblob)"
+  ],
+  "testColumnType-58": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col blob)"
+  ],
+  "testColumnType-59": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col mediumblob)"
+  ],
+  "testColumnType-60": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col longblob)"
+  ],
+  "testColumnType-61": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col binary(6))"
+  ],
+  "testColumnType-62": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col binary(6))"
+  ],
+  "testColumnType-63": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col binary(10))"
+  ],
+  "testColumnType-64": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col varbinary(10))"
+  ],
+  "testColumnType-65": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col real)"
+  ],
+  "testColumnType-66": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col float)"
+  ],
+  "testColumnType-67": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col double)"
+  ],
+  "testColumnType-68": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col numeric(20,10))"
+  ],
+  "testColumnType-69": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col decimal(20,10))"
+  ],
+  "testColumnType-70": [
+    "DROP TABLE IF EXISTS shard_1.column_test",
+    "CREATE TABLE IF NOT EXISTS shard_1.column_test (col year)"
+  ]
+}
