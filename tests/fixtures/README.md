@@ -2,7 +2,9 @@
 
 ## Binlog 事件
 
-[binlog](binlog/) 下的三个文件来自本地临时 MySQL 容器的复制连接。每行一个十六进制事件，保留公共头和完整尾部，不含网络包头、OK 字节或磁盘文件魔数。只包含测试库 `cdc_test` 的合成数据。
+[binlog](binlog/) 下的样本来自本地临时 MySQL 容器的复制连接。每行一个十六进制事件，保留公共头和完整尾部，不含网络包头、OK 字节或磁盘文件魔数。只包含测试库 `cdc_test` 的合成数据。
+
+以下三组记录完整复制流。
 
 | 文件 | 版本 | 校验 | GTID |
 |---|---|---|---|
@@ -14,6 +16,12 @@
 
 - [EventTest](../Unit/EventTest.php) 参考 [Canal QueryLogEventTest](https://github.com/alibaba/canal/blob/89ce385dd94a8d48bf5916ed914b8be67da2e172/dbsync/src/test/java/com/taobao/tddl/dbsync/binlog/event/QueryLogEventTest.java) 的标准状态变量、中文表名和截断边界。私有协议扩展不在支持范围。
 - [ReplicationTest](../Integration/ReplicationTest.php) 参考 [Maxwell BinlogConnectorReplicatorTest](https://github.com/zendesk/maxwell/blob/ee01abdf6463f1eeb887df60e72166bf6d6ede2c/src/test/java/com/zendesk/maxwell/replication/BinlogConnectorReplicatorTest.java) 的跨表事务场景。读到第一张表的写入事件后释放生成器，按文件位点重新打开流，核对事务标识、语句、表映射和 XID。此用例不测试自动重连、GTID 定位或事务级投递。
+
+## 行事件字段
+
+`fields80-minimal.hex` 和 `fields84-full.hex` 分别采自 MySQL 8.0.46（MINIMAL）和 8.4.13（FULL）。两者均使用 CRC32 和完整行镜像，文件名中的模式指 `binlog_row_metadata`。每份只截取三对 TABLE_MAP 与行事件，对应插入、将 `b` 从 4000000000 更新为 2、删除。
+
+[离线测试](../Unit/RowDecoderTest.php) 包含 23 列测试表的建表语句和预期值，覆盖生成列和不可见列，分别在提供和省略表结构时检查行镜像。[真实写入测试](../Integration/RowDecoderTest.php) 参考 [Maxwell ColumnDefTest](https://github.com/zendesk/maxwell/blob/ee01abdf6463f1eeb887df60e72166bf6d6ede2c/src/test/java/com/zendesk/maxwell/schema/columndef/ColumnDefTest.java) 的整数范围与多字节字符场景，以及 [Canal JsonConversion_Json_ValueTest](https://github.com/alibaba/canal/blob/89ce385dd94a8d48bf5916ed914b8be67da2e172/dbsync/src/test/java/com/taobao/tddl/dbsync/binlog/JsonConversion_Json_ValueTest.java) 的转义键和嵌套数组场景。运行时从隔离实例采集结构并读取真实复制流。
 
 ## DDL 回归用例
 

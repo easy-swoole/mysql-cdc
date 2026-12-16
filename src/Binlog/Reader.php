@@ -7,13 +7,16 @@ namespace EasySwoole\MysqlCdc\Binlog;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\Mysqli\Protocol\Codec;
 
-/** @internal 读取事件体内的小端字段。独立的子块不能越过自己的长度边界。 */
+/** @internal 按指定字节序读取事件字段。独立的子块不能越过自己的长度边界。 */
 final class Reader
 {
-    private int $offset = 0;
-
-    public function __construct(private readonly string $bytes)
+    public function __construct(private readonly string $bytes, private int $offset = 0)
     {
+    }
+
+    public function position(): int
+    {
+        return $this->offset;
     }
 
     public function remaining(): int
@@ -42,6 +45,34 @@ final class Reader
     public function uint16(): int
     {
         return Codec::int2($this->bytes, $this->offset);
+    }
+
+    public function uint24(): int
+    {
+        return Codec::int3($this->bytes, $this->offset);
+    }
+
+    /** 长度前缀和枚举成员编号均使用小端整数。 */
+    public function unsigned(int $bytes): int
+    {
+        return match ($bytes) {
+            1 => $this->uint8(),
+            2 => $this->uint16(),
+            3 => $this->uint24(),
+            4 => $this->uint32(),
+            default => throw new BinlogException("不支持的长度前缀：{$bytes}"),
+        };
+    }
+
+    /** DECIMAL 数字段和时间字段使用大端编码。 */
+    public function bigEndian(int $bytes): int
+    {
+        $data = $this->take($bytes);
+        $value = 0;
+        for ($i = 0; $i < $bytes; ++$i) {
+            $value = ($value << 8) | ord($data[$i]);
+        }
+        return $value;
     }
 
     public function uint32(): int

@@ -1,0 +1,155 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Unit;
+
+use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\EventDecoder;
+use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\RowDecoder;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use Generator;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+
+final class RowDecoderTest extends TestCase
+{
+    private const DDL = "CREATE TABLE fields(
+        a INT PRIMARY KEY, y YEAR, b INT UNSIGNED, c TINYINT, d DECIMAL(20,5), e FLOAT, f DOUBLE, g BIT(9),
+        h BINARY(5), i CHAR(100), j VARBINARY(50), k ENUM('yes','no'), l SET('x','y','z'), m TEXT, n JSON,
+        o DATETIME(3), p TIME(6), q TIMESTAMP(3), r DATE, s POINT, t INT AS (a+1), u INT AS (a+2) STORED,
+        v INT INVISIBLE) DEFAULT CHARSET utf8mb4";
+
+    #[TestWith(['fields80-minimal', false])]
+    #[TestWith(['fields80-minimal', true])]
+    #[TestWith(['fields84-full', false])]
+    #[TestWith(['fields84-full', true])]
+    public function testRealRowImagesWithAndWithoutSchema(string $file, bool $supplySchema): void
+    {
+        $table = null;
+        if ($supplySchema) {
+            $repo = new SchemaRepository();
+            $repo->apply('cdc_test', self::DDL);
+            $table = $repo->getTable('cdc_test', 'fields');
+        }
+        $names = $supplySchema || $file === 'fields84-full';
+        $before = [
+            -2, 2024, 4000000000, -8, '-1234.56789', 1.5, 1.75, 257,
+            "\x01\0\0\0\0", 'abc', "\x11\0", $names ? 'no' : 2, $names ? 'x,z' : 5, '中文',
+            '{"a":12,"b":true,"d":123.450}', '2024-01-02 03:04:05.112', '-00:00:00.001000',
+            '2024-01-02 03:04:05.876', '2024-11-02', hex2bin('000000000101000000000000000000f03f0000000000000040'),
+            -1, 0, 9,
+        ];
+        $after = $before;
+        $after[2] = 2;
+        $decoder = new EventDecoder(Checksum::CRC32);
+        $images = [];
+        foreach (file(__DIR__ . "/../fixtures/binlog/{$file}.hex", FILE_IGNORE_NEW_LINES) as $line) {
+            $event = $decoder->decode(hex2bin($line));
+            if ($event->type === EventType::TABLE_MAP) {
+                $rows = new RowDecoder($event->data, $table);
+                continue;
+            }
+            foreach ($rows->decode($event) as $row) {
+                $images[] = [$row->before, $row->after];
+            }
+        }
+        self::assertSame([[null, $before], [$before, $after], [$after, null]], $images);
+    }
+
+    private static function event(EventType $type, string $body): Event
+    {
+        $raw = pack('VCVVVv', 123, $type->value, 12, 19 + strlen($body), 456, 1) . $body;
+        return (new EventDecoder(Checksum::NONE))->decode($raw);
+    }
+
+    private static function map(string $types, string $metadata = '', string $optional = ''): Event
+    {
+        return self::event(EventType::TABLE_MAP, pack('Vvv', 1, 0, 1) . "\x01d\0\x01t\0"
+            . chr(strlen($types)) . $types . chr(strlen($metadata)) . $metadata
+            . str_repeat("\xff", intdiv(strlen($types) + 7, 8)) . $optional);
+    }
+
+    private static function rows(string $bytes, int $columns = 1, int $id = 1, EventType $type = EventType::WRITE_ROWS): Event
+    {
+        return self::event($type, pack('VvvvC', $id, 0, 1, 2, $columns) . $bytes);
+    }
+
+    public function testSparseUpdateUsesPresentColumnOrdinalForNulls(): void
+    {
+        $map = self::map(str_repeat("\x01", 10), '', "\x01\x02\x00\x00");
+        $rows = self::rows(
+            // 前镜像仅有第 0、2、9 列，后镜像只有第 1、9 列。两行的 NULL 位不同。
+            "\x05\x02\x02\x02" . "\x02\xff\x09\x01\x0a" . "\x01\x04\x05\x02\x06",
+            10, 1, EventType::UPDATE_ROWS,
+        );
+        $changes = iterator_to_array((new RowDecoder($map->data))->decode($rows));
+        self::assertCount(2, $changes);
+        self::assertSame([0 => -1, 2 => null, 9 => 9], $changes[0]->before);
+        self::assertSame([1 => null, 9 => 10], $changes[0]->after);
+        self::assertSame([0 => null, 2 => 4, 9 => 5], $changes[1]->before);
+        self::assertSame([1 => 6, 9 => null], $changes[1]->after);
+    }
+
+    public function testSignednessMayComeFromHistoricalTable(): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('d', 'CREATE TABLE t (n INT UNSIGNED)');
+        $map = self::map("\x03");
+        $rows = self::rows("\x01\x00\xff\xff\xff\xff");
+        $decoder = new RowDecoder($map->data, $repo->getTable('d', 't'));
+        self::assertSame([4294967295], $decoder->decode($rows)->current()->after);
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('缺少整数符号');
+        (new RowDecoder($map->data))->decode($rows)->current();
+    }
+
+    public static function mismatchedSchema(): Generator
+    {
+        yield '列数' => ['x INT, y INT', '列数'];
+        yield '列名' => ['other INT', '名称'];
+        yield '列类型' => ['x SMALLINT', '类型'];
+        yield '符号位' => ['x INT UNSIGNED', '符号'];
+    }
+
+    #[DataProvider('mismatchedSchema')]
+    public function testMismatchedSchemaIsRejected(string $definition, string $reason): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('d', "CREATE TABLE t ({$definition})");
+        $map = self::map("\x03", '', "\x01\x01\0\x04\x02\x01x");
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage($reason);
+        new RowDecoder($map->data, $repo->getTable('d', 't'));
+    }
+
+    public static function corruptValues(): Generator
+    {
+        yield '未知类型' => ["\x80", '', '', "\x01\x00x"];
+        yield '类型元数据截断' => ["\xf6", "\x08", '', "\x01\x00x"];
+        yield '错误精度' => ["\x13", "\x07", '', "\x01\x00x"];
+        yield '元数据尾部' => ["\x0a", "\x00", '', "\x01\x00x"];
+        yield '可选元数据截断' => ["\x03", '', "\x01\x02a", "\x01\x00x"];
+        yield '符号位图截断' => ["\x03", '', "\x01\x00", "\x01\x00x"];
+        yield '错误的表 ID' => ["\x0a", '', '', "\x01\x00\0\0\0", 2];
+        yield '列位图为空' => ["\x0a", '', '', "\x00\x00"];
+        yield '缺少行值' => ["\x0a", '', '', "\x01\x00\x00"];
+        yield '长度超出声明' => ["\x0f", "\x01\x00", '', "\x01\x00\x02ab"];
+        yield '非法定点数组' => ["\xf6", "\x02\x00", '', "\x01\x00\xff"];
+        yield 'JSON 空值偏移' => ["\xf5", "\x04", '', "\x01\0" . pack('V', 8) . "\x02\x01\0\x07\0\x0c\0\0"];
+        yield 'JSON 非法标量' => ["\xf5", "\x04", '', "\x01\0" . pack('V', 2) . "\x04\x03"];
+        yield 'JSON 截断' => ["\xf5", "\x04", '', "\x01\0" . pack('V', 3) . "\x0c\x04x"];
+    }
+
+    #[DataProvider('corruptValues')]
+    public function testMalformedRowIsRejected(string $types, string $meta, string $optional, string $bytes, int $id = 1): void
+    {
+        $this->expectException(BinlogException::class);
+        $decoder = new RowDecoder(self::map($types, $meta, $optional)->data);
+        iterator_to_array($decoder->decode(self::rows($bytes, 1, $id)));
+    }
+}

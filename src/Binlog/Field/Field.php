@@ -1,0 +1,95 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Binlog\Field;
+
+use EasySwoole\MysqlCdc\Binlog\Reader;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
+
+/** @internal 单列在行镜像中的编码，由同一个 TABLE_MAP 下的所有行复用。 */
+final class Field
+{
+    /** @param list<string> $members */
+    public function __construct(
+        public readonly FieldType $type,
+        private readonly int $size,
+        private readonly int $scale,
+        private readonly ?bool $unsigned,
+        private readonly bool $binary,
+        private readonly array $members,
+    ) {
+    }
+
+    public function read(Reader $input): int|float|string
+    {
+        return match ($this->type) {
+            FieldType::TINY, FieldType::SHORT, FieldType::INT24, FieldType::LONG, FieldType::LONGLONG
+                => $this->integer($input),
+            FieldType::FLOAT => unpack('g', $input->take(4))[1],
+            FieldType::DOUBLE => unpack('e', $input->take(8))[1],
+            FieldType::NEWDECIMAL => Decimal::decode($input, $this->size, $this->scale),
+            FieldType::YEAR => ($year = $input->uint8()) ? $year + 1900 : 0,
+            FieldType::DATE => Temporal::date($input),
+            FieldType::TIME2, FieldType::DATETIME2, FieldType::TIMESTAMP2
+                => Temporal::decode($input, $this->type, $this->scale),
+            FieldType::STRING, FieldType::VARCHAR => $this->string($input),
+            FieldType::BIT => self::mask(strrev($input->take(intdiv($this->size + 7, 8)))),
+            FieldType::ENUM => $this->enum($input->unsigned($this->size)),
+            FieldType::SET => $this->set($input->take($this->size)),
+            FieldType::BLOB, FieldType::GEOMETRY => $input->take($input->unsigned($this->size)),
+            FieldType::JSON => BinaryJson::decode($input->take($input->unsigned($this->size))),
+        };
+    }
+
+    private function integer(Reader $input): int|string
+    {
+        if ($this->unsigned === null) {
+            throw new BinlogException('缺少整数符号信息，请提供对应位点的表结构');
+        }
+        if ($this->size === 8) {
+            return $this->unsigned ? $input->uint64() : unpack('P', $input->take(8))[1];
+        }
+        $value = $input->unsigned($this->size);
+        $sign = 1 << ($this->size * 8 - 1);
+        return !$this->unsigned && $value >= $sign ? $value - 2 * $sign : $value;
+    }
+
+    private function string(Reader $input): string
+    {
+        $length = $input->unsigned($this->size > 255 ? 2 : 1);
+        if ($length > $this->size) {
+            throw new BinlogException('字符串长度超过 TABLE_MAP 声明的字节数');
+        }
+        $value = $input->take($length);
+        // MySQL 写入 STRING 前会移除填充字节。只有定长 BINARY 需要补回末尾的零。
+        return $this->type === FieldType::STRING && $this->binary ? str_pad($value, $this->size, "\0") : $value;
+    }
+
+    private static function mask(string $littleEndian): int|string
+    {
+        return (new Reader(str_pad($littleEndian, 8, "\0")))->uint64();
+    }
+
+    private function enum(int $index): int|string
+    {
+        if (!$this->members) {
+            return $index;
+        }
+        return $index === 0 ? '' : ($this->members[$index - 1] ?? throw new BinlogException('ENUM 编号越界'));
+    }
+
+    private function set(string $bytes): int|string
+    {
+        if (!$this->members) {
+            return self::mask($bytes);
+        }
+        $selected = [];
+        for ($i = 0; $i < $this->size * 8; ++$i) {
+            if (ord($bytes[intdiv($i, 8)]) & (1 << ($i % 8))) {
+                $selected[] = $this->members[$i] ?? throw new BinlogException('SET 成员位越界');
+            }
+        }
+        return implode(',', $selected);
+    }
+}

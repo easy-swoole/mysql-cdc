@@ -1,6 +1,6 @@
 # easyswoole/mysql-cdc
 
-基于 Swoole 协程读取 MySQL binlog。当前支持首次订阅快照、断点恢复、基础事件解码和独立的内存表结构仓库。事件流尚未自动应用 DDL，也未实现行值解码、事务分发、下游确认及消费位点推进。
+基于 Swoole 协程读取 MySQL binlog。当前支持首次订阅快照、断点恢复、基础事件解码、按列序号读取行值和独立的内存表结构仓库。事件流尚未自动应用 DDL，也未实现事务分发、下游确认及消费位点推进。
 
 ## 运行
 
@@ -69,6 +69,48 @@ foreach (file('tests/fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES) 
     echo $event->type->name, PHP_EOL;
 }
 ```
+
+## 行事件与字段值
+
+每次收到 `TABLE_MAP` 时创建一个 `RowDecoder`。它只展开一次列元数据，`decode()` 按行生成 `RowChange`。下面的离线样本仅包含一张表的三对表映射和行事件，可在项目根目录运行。
+
+```php
+<?php
+
+use EasySwoole\MysqlCdc\Binlog\{Checksum, EventDecoder, EventType, RowDecoder};
+
+require __DIR__ . '/vendor/autoload.php';
+
+$decoder = new EventDecoder(Checksum::CRC32);
+foreach (file('tests/fixtures/binlog/fields80-minimal.hex', FILE_IGNORE_NEW_LINES) as $hex) {
+    $event = $decoder->decode(hex2bin($hex));
+    if ($event->type === EventType::TABLE_MAP) {
+        $rows = new RowDecoder($event->data);
+        continue;
+    }
+    foreach ($rows->decode($event) as $row) {
+        // 样本的第 3 列为 INT UNSIGNED，更新时由 4000000000 改为 2。
+        var_dump($row->before[2] ?? null, $row->after[2] ?? null);
+    }
+}
+```
+
+`before` 和 `after` 分别是修改前后的行，INSERT 的 `before` 和 DELETE 的 `after` 为 `null`。数组键是从 0 开始的列序号。对于非空镜像，用 `array_key_exists($i, $image)` 区分缺列和 SQL NULL。未出现在位图中的列没有对应的键，出现且为 SQL NULL 的列保留键和值 `null`。
+
+| MySQL 字段 | PHP 值 |
+|---|---|
+| 整数、YEAR、BIT | `int`，超过 PHP 整数上限时为十进制字符串 |
+| DECIMAL | 保留小数位和末尾零的字符串 |
+| FLOAT、DOUBLE | `float` |
+| DATE、DATETIME、TIME、TIMESTAMP | 保留零日期和声明精度的字符串。TIMESTAMP 使用 UTC |
+| 字符、文本及二进制 | 原始字节串，不自动转码。BINARY 补齐尾部零 |
+| ENUM、SET | 有成员定义时为成员名或逗号分隔的成员名，否则为编号或位掩码。位掩码溢出时为十进制字符串 |
+| JSON | JSON 文本，保留大整数和定点数。JSON null 是字符串 `'null'` |
+| 空间类型 | 含 SRID 和 WKB 的原始字节串 |
+
+使用 `$cdc->events()` 时，一条语句可能涉及多张表。按 `tableId` 保存和替换解码器，在语句结束（行事件 `flags & 1`）、轮转或重开流时清空映射。只将对应的 v2 `WRITE_ROWS`、`UPDATE_ROWS`、`DELETE_ROWS` 交给解码器。目前不解码局部 JSON 更新、压缩事务或旧版行事件。
+
+如果已知事件位点的 `Schema\Table`，可用 `new RowDecoder($map, $table)` 补充符号和成员定义。`binlog_row_metadata=FULL` 时可直接读取 ENUM、SET 成员。解码器会检查可见的列数、类型、整数符号等信息，缺少整数符号且无法从表结构确定时抛出 `BinlogException`。`MINIMAL` 下无法识别同类型列的重排，请勿用当前表结构解释历史事件。
 
 ## 启动和恢复
 
@@ -183,6 +225,8 @@ composer test
 composer test:unit
 # 离线检查事件解码和真实复制流重放
 vendor/bin/phpunit --testsuite unit --filter 'EventTest|BinlogStreamTest'
+# 离线验证字段值、空值位图和异常输入
+vendor/bin/phpunit tests/Unit/RowDecoderTest.php
 # 只运行内存表结构的离线测试
 vendor/bin/phpunit --testsuite unit --group ddl
 
@@ -195,6 +239,8 @@ vendor/bin/phpunit tests/Unit/Schema/DdlRegressionTest.php --filter '本地/'
 
 # 验证复制流、跨表事务中断重读及建表后多次改列，需指定隔离实例
 vendor/bin/phpunit tests/Integration/ReplicationTest.php
+# 在隔离实例逐组写入字段，核对插入、更新和删除的行镜像
+vendor/bin/phpunit tests/Integration/RowDecoderTest.php
 # 只运行结构对照，连接下方说明中的隔离 MySQL
 vendor/bin/phpunit --testsuite integration --group ddl
 # 单独验证首次采集、SQLite 重载和改表后的索引类型
