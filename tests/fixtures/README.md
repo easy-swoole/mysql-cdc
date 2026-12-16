@@ -43,13 +43,13 @@
 
 ## 真实数据库核对
 
-[SchemaMysqlTest](../Integration/SchemaMysqlTest.php) 为每组创建随机库，每步查询 `information_schema`，逐列核对名称、序号、类型、可空性、键标记、字符集、排序规则、EXTRA、生成表达式，并核对存储引擎、索引类型、成员和前缀。对有索引的表，另从 `SHOW CREATE TABLE` 核对显式保留的 `USING BTREE` 和 `USING HASH`，再重建仓库并加载快照。数据库预期由服务器独立给出。每列还会经过 `Column::fromArray()` 导入再导出，验证数据字典转换。专门的 CASE 用例分别检查保留的 SQL 原文和服务器规范化表达式，其余用例继续逐字对比表达式。
+[SchemaMysqlTest](../Integration/SchemaMysqlTest.php) 为每组创建随机库，每步查询 `information_schema`，逐列核对名称、序号、类型、可空性、键标记、字符集、排序规则、EXTRA、生成表达式，并核对存储引擎、索引类型、成员和前缀。对有索引的表，另从 `SHOW CREATE TABLE` 核对显式保留的 `USING BTREE` 和 `USING HASH`，再重建仓库并加载快照。数据库预期由服务器独立给出。每列还会经过 `SnapshotCodec::decodeColumn()` 导入再导出，验证数据字典转换。专门的 CASE 用例分别检查保留的 SQL 原文和服务器规范化表达式，其余用例继续逐字对比表达式。
 
 - [mysql8.txt](mysql8.txt) 列出额外验证的 1,001 个单库样例。上游语料中有依赖固定库名、目录或其他引擎的语句，不能直接全部提交到同一个服务器。增加清单项前要检查实际操作范围和前置条件。
 - 另外覆盖 Canal 非空配对脚本及 6 个独立脚本、Maxwell 6 个建表文件、23 个单库集成方法和 2 组大小写样例。部分限定库名换成当前随机库。`create.sql` 和新增单库清单使用 `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`，以兼容历史时间戳默认值。
 - 本地组合包含 178 组 FIRST/AFTER 变更、列名互换和后续列名引用，另测同条 ALTER 多次改名、引擎切换与索引算法、外键隐式索引替换、函数索引、混合分区操作、版本注释、会话模式、生成列和字符集转换。
 - 另有 117 组索引变更组合，覆盖 10 种原列声明在 DROP、RENAME、CHANGE 后复用列名的位置变化，以及复合索引成员的增加、删除和重命名。每组都要求 MySQL 实际执行成功。
-- Docker MySQL 8.0.46 与 8.4.13 各跑 1,520 组 DDL 对照，每版本 4,344 个步骤，含前置 DDL 和本地组合。大小写敏感实例会核实 3 个预期的找不到表错误。运行方式见 [项目测试说明](../../README.md#测试)。
+- Docker MySQL 8.0.46 与 8.4.13 各跑 1,520 组 DDL 对照，每版本 4,344 个步骤，含前置 DDL 和本地组合。每组都读取实例的 `lower_case_table_names`。模式 0 会核实 3 个预期的找不到表错误，模式 1 按源库转换库表名，包括西里尔字母和带点大写 I。运行方式见 [项目测试说明](../../README.md#测试)。
 - 离线集合中的 MariaDB 条件子句按样例回归。未使用 MariaDB 或 PolarDB-X 服务器做结构对照。回归通过不能单独证明生产环境的 binlog 行解码或断点恢复正确。
 
 ## Canal

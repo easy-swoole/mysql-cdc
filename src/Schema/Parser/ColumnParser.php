@@ -16,7 +16,7 @@ final class ColumnParser
     {
         $name = $s->qualifiedName();
         $serial = $s->starts('SERIAL');
-        $national = $s->take('NATIONAL') || $s->starts('NCHAR') || $s->starts('NVARCHAR');
+        $national = $s->take('NATIONAL') || $s->isWord('NCHAR', 'NVARCHAR');
         $type = TypeParser::parse($s);
         $generated = null;
         $expression = '';
@@ -26,7 +26,7 @@ final class ColumnParser
         $notSecondary = $primary = $binary = $invisible = $generatedDefault = false;
         $charset = $national ? 'utf8mb3' : null;
         $collation = $update = null;
-        while ($s->peek() !== null && !in_array(strtoupper($s->peek()), [',', 'FIRST', 'AFTER'], true)) {
+        while ($s->peek() !== null && $s->peek() !== ',' && !$s->isWord('FIRST', 'AFTER')) {
             if ($s->take('NOT')) {
                 if ($s->take('SECONDARY')) {
                     $notSecondary = true;
@@ -60,20 +60,19 @@ final class ColumnParser
                 $charset = 'binary';
             } elseif ($s->take('BINARY')) {
                 $binary = true;
-            } elseif ($s->take('CHARACTER') || $s->take('CHAR')) {
+            } elseif ($s->takeAny('CHARACTER', 'CHAR')) {
                 $s->expect('SET');
                 $charset = $s->value();
             } elseif ($s->take('CHARSET')) {
                 $charset = $s->value();
             } elseif ($s->take('COLLATE')) {
                 $collation = $s->value();
-            } elseif ($s->take('SRID') || $s->take('STORAGE') || $s->take('COLUMN_FORMAT')
-                || $s->take('ENGINE_ATTRIBUTE') || $s->take('SECONDARY_ENGINE_ATTRIBUTE')) {
+            } elseif ($s->takeAny('SRID', 'STORAGE', 'COLUMN_FORMAT', 'ENGINE_ATTRIBUTE', 'SECONDARY_ENGINE_ATTRIBUTE')) {
                 $s->take('=');
                 $s->value();
             } elseif ($s->take('COMMENT')) {
                 $s->value();
-            } elseif ($s->starts('GENERATED') || $s->starts('AS')) {
+            } elseif ($s->isWord('GENERATED', 'AS')) {
                 if ($s->take('GENERATED')) {
                     $s->expect('ALWAYS');
                 }
@@ -93,8 +92,8 @@ final class ColumnParser
                 $generatedDefault = self::defaultValue($s);
             } elseif ($s->take('ON')) {
                 $s->expect('UPDATE');
-                if (!in_array(strtoupper($s->peek() ?? ''), ['CURRENT_TIMESTAMP','LOCALTIME','LOCALTIMESTAMP','NOW'], true)) {
-                    throw new SchemaException('不支持的 ON UPDATE 表达式');
+                if (!$s->isWord('CURRENT_TIMESTAMP', 'LOCALTIME', 'LOCALTIMESTAMP', 'NOW')) {
+                    throw $s->error('不支持的 ON UPDATE 表达式');
                 }
                 $update = self::timestamp($s);
             } elseif ($s->take('INVISIBLE')) {
@@ -102,7 +101,7 @@ final class ColumnParser
             } elseif ($s->take('VISIBLE')) {
                 $invisible = false;
             } else {
-                throw new SchemaException("字段 {$name} 不支持的属性：" . $s->peek());
+                throw $s->error("字段 {$name} 不支持的属性：" . $s->peek());
             }
         }
         $first = $s->take('FIRST');
@@ -131,14 +130,14 @@ final class ColumnParser
     public static function defaultValue(TokenStream $s): bool
     {
         if ($s->peek() === '(') {
-            $s->group();
+            $s->skipGroup();
             return true;
         }
-        if (in_array(strtoupper($s->peek() ?? ''), ['CURRENT_TIMESTAMP','LOCALTIME','LOCALTIMESTAMP','NOW'], true)) {
+        if ($s->isWord('CURRENT_TIMESTAMP', 'LOCALTIME', 'LOCALTIMESTAMP', 'NOW')) {
             self::timestamp($s);
             return true;
         }
-        if ($s->take('NULL') || $s->take('TRUE') || $s->take('FALSE')) {
+        if ($s->takeAny('NULL', 'TRUE', 'FALSE')) {
             return false;
         }
         if (!$s->take('-')) {
@@ -153,7 +152,7 @@ final class ColumnParser
         } else {
             $token = $s->read();
             if (!in_array($token->type, [TokenType::NUMBER, TokenType::HEX, TokenType::BIT], true)) {
-                throw new SchemaException("暂不支持的默认值：{$token->raw}");
+                throw new SchemaException("暂不支持的默认值：{$token->raw}", sqlOffset: $token->offset);
             }
         }
         return false;

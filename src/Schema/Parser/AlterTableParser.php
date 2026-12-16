@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Schema\Parser;
 
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
-use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
 use EasySwoole\MysqlCdc\Schema\Statement\CharsetOption;
@@ -20,15 +19,13 @@ final class AlterTableParser
         $operations = [];
         // Maxwell 语料中的 MariaDB 锁等待选项不改变表定义。
         if ($s->take('WAIT')) {
-            if (!preg_match('/^[0-9]+$/D', $s->next())) {
-                throw new SchemaException('非法 WAIT 秒数');
-            }
+            $s->uint(message: '非法 WAIT 秒数');
         } else {
             $s->take('NOWAIT');
         }
         do {
             if ($s->peek() === null) {
-                throw new SchemaException('缺少 ALTER TABLE 子句');
+                throw $s->error('缺少 ALTER TABLE 子句');
             }
             if (PartitionParser::maintenance($s)) {
                 break;
@@ -37,10 +34,8 @@ final class AlterTableParser
                 $s->expect('BY');
                 do {
                     $s->qualifiedName();
-                    if (!$s->take('ASC')) {
-                        $s->take('DESC');
-                    }
-                } while ($s->take(','));
+                    $s->takeAny('ASC', 'DESC');
+                } while ($s->takeNameSeparator());
                 break;
             }
             $clause = $s->clause(true);
@@ -75,6 +70,9 @@ final class AlterTableParser
         if ($s->peek() !== null) {
             PartitionParser::maintenance($s);
         }
+        if ($s->take(',')) {
+            throw $s->error('不支持的 DDL 片段：' . ($s->peek() ?? ','));
+        }
         return new AlterTable($table, $operations, $optional);
     }
 
@@ -98,16 +96,14 @@ final class AlterTableParser
             $s->expect('KEY');
             return new AlterOperation(Op::DROP_INDEX, 'PRIMARY');
         }
-        if ($s->take('INDEX') || $s->take('KEY')) {
+        if ($s->takeAny('INDEX', 'KEY')) {
             $optional = $s->ifExists();
             return new AlterOperation(Op::DROP_INDEX, $s->identifier(), optional: $optional);
         }
         $s->take('COLUMN');
         $optional = $s->ifExists();
         $column = $s->qualifiedName();
-        if (!$s->take('CASCADE')) {
-            $s->take('RESTRICT');
-        }
+        $s->takeAny('CASCADE', 'RESTRICT');
         return new AlterOperation(Op::DROP_COLUMN, $column, optional: $optional);
     }
 
@@ -115,13 +111,11 @@ final class AlterTableParser
     {
         if ($s->take('COLUMN')) {
             $op = Op::RENAME_COLUMN;
-        } elseif ($s->take('INDEX') || $s->take('KEY')) {
+        } elseif ($s->takeAny('INDEX', 'KEY')) {
             $op = Op::RENAME_INDEX;
         } else {
-            if (!$s->take('TO')) {
-                $s->take('AS');
-            }
-            return new AlterOperation(Op::RENAME_TABLE, DdlParser::name($s));
+            $s->takeAny('TO', 'AS');
+            return new AlterOperation(Op::RENAME_TABLE, $s->tableName());
         }
         $from = $s->identifier();
         $s->expect('TO');
@@ -130,7 +124,7 @@ final class AlterTableParser
 
     private static function alter(TokenStream $s): ?AlterOperation
     {
-        if ($s->take('CHECK') || $s->take('CONSTRAINT')) {
+        if ($s->takeAny('CHECK', 'CONSTRAINT')) {
             $s->identifier();
             $s->take('NOT');
             $s->expect('ENFORCED');
@@ -146,7 +140,7 @@ final class AlterTableParser
         $s->take('COLUMN');
         $column = $s->identifier();
         if ($s->take('SET')) {
-            if ($s->starts('VISIBLE') || $s->starts('INVISIBLE')) {
+            if ($s->isWord('VISIBLE', 'INVISIBLE')) {
                 return new AlterOperation(Op::SET_INVISIBLE, $column, flag: strcasecmp($s->next(), 'INVISIBLE') === 0);
             }
             $s->expect('DEFAULT');

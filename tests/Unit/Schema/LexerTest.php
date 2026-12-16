@@ -63,4 +63,19 @@ SQL;
         $this->expectExceptionMessage($reason);
         Lexer::scan($sql, $version);
     }
+
+    public function testKeywordChecksDoNotConsumeQuotedNamesOrUnmatchedWords(): void
+    {
+        $s = Lexer::scan("`ADD` 'ADD' add 0 42");
+        self::assertFalse($s->takeAny('ADD', 'DROP'));
+        self::assertSame('ADD', $s->identifier());
+        self::assertFalse($s->isWord('ADD'));
+        self::assertSame('ADD', $s->value());
+        self::assertTrue($s->isWord('ADD', 'DROP'));
+        self::assertFalse($s->takeAny('DROP', 'RENAME'));
+        self::assertTrue($s->takeAny('DROP', 'ADD'));
+        self::assertSame(0, $s->uint());
+        self::assertSame(42, $s->uint(positive: true));
+        $s->finish();
+    }
 }

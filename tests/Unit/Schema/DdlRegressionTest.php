@@ -42,7 +42,7 @@ final class DdlRegressionTest extends TestCase
     {
         self::assertCount(count($statements), $steps);
         $schema = new SchemaRepository();
-        $schema->load('test', []);
+        $schema->apply('', 'CREATE DATABASE test');
         foreach ($statements as $i => $ddl) {
             $schema = $this->applyAndReload($schema, $ddl);
             $actual = self::definition($schema->snapshot('test'));
@@ -59,7 +59,7 @@ final class DdlRegressionTest extends TestCase
     public function testCanalFinalSchema(array $statements, array $reference): void
     {
         $expected = new SchemaRepository();
-        $expected->load('test', []);
+        $expected->apply('', 'CREATE DATABASE test');
         foreach ($reference as $ddl) {
             $expected->apply('test', $ddl);
         }
@@ -74,7 +74,7 @@ final class DdlRegressionTest extends TestCase
         $version = $case['serverVersion'] ?? null;
         $mode = $case['sqlMode'] ?? '';
         $database = $case['database'] ?? 'test';
-        $schema->load($database, []);
+        $schema->apply('', "CREATE DATABASE `{$database}`");
         foreach ($case['setup'] ?? [] as $ddl) {
             $schema->apply($database, $ddl, $version, $mode);
         }

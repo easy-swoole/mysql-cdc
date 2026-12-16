@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
+use EasySwoole\MysqlCdc\Schema\Parser\IndexParser;
+use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\Mysqli\Protocol\Connection;
 use RuntimeException;
@@ -24,10 +27,14 @@ final class Bootstrap
             if ($config->getServerId() === (int) $source['source_id']) {
                 throw new \InvalidArgumentException('复制客户端 serverId 不能与源库相同');
             }
+            $lowerCaseTableNames = (int) $source['lower_case_table_names'];
             $checkpoint = $store->load();
             if ($checkpoint !== null) {
                 if ($checkpoint->serverUuid !== $source['uuid'] || $checkpoint->database !== $source['db_name']) {
                     throw new RuntimeException('断点所属的 MySQL 实例或数据库与当前订阅不一致');
+                }
+                if ($checkpoint->lowerCaseTableNames !== $lowerCaseTableNames) {
+                    throw new RuntimeException('源库 lower_case_table_names 与断点不一致');
                 }
                 self::checkPosition($connection, $checkpoint);
                 return $checkpoint;
@@ -35,14 +42,20 @@ final class Bootstrap
 
             $sql = version_compare($source['version'], '8.4', '>=')
                 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
-            // 避免全局读锁。采集期间有写入或轮转时，拒绝保存无法确认的起点。
+            // 专用采集连接使用固定引号和转义规则，避免受源库默认 SQL_MODE 影响。
+            $connection->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
+            [$major, $minor, $patch] = explode('.', $source['version']);
+            $version = (int) $major * 10000 + (int) $minor * 100 + (int) $patch;
+            // 采集期间有写入或轮转时，拒绝保存无法确认的起点。
             $before = self::position($connection, $sql);
-            [$tables, $metadata] = self::tables($connection);
+            [$tables, $metadata] = self::tables($connection, $version);
             if ($before !== self::position($connection, $sql)) {
                 throw new RuntimeException('采集表结构期间 binlog 位点发生变化，请重新初始化');
             }
             [$file, $position] = $before;
-            $checkpoint = new Checkpoint($source['uuid'], $source['db_name'], $file, $position, $tables, $metadata);
+            $checkpoint = new Checkpoint(
+                $source['uuid'], $source['db_name'], $file, $position, $tables, $metadata, $lowerCaseTableNames,
+            );
             $store->initialize($checkpoint);
             return $checkpoint;
         } finally {
@@ -54,6 +67,7 @@ final class Bootstrap
     {
         $source = $connection->query('SELECT VERSION() AS version, DATABASE() AS db_name,
             @@server_uuid AS uuid, @@server_id AS source_id, @@global.log_bin AS enabled,
+            @@global.lower_case_table_names AS lower_case_table_names,
             @@global.binlog_format AS log_format, @@global.binlog_row_image AS row_image,
             @@global.binlog_row_value_options AS row_options,
             @@global.binlog_transaction_compression AS compression')[0];
@@ -86,9 +100,9 @@ final class Bootstrap
         return [$row['File'], (int) $row['Position']];
     }
 
-    private static function tables(Connection $connection): array
+    private static function tables(Connection $connection, int $version): array
     {
-        $rows = $connection->query("SELECT t.TABLE_COLLATION, c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION,
+        $rows = $connection->query("SELECT t.TABLE_COLLATION, t.ENGINE, c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION,
                 c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.CHARACTER_SET_NAME,
                 c.COLLATION_NAME, c.EXTRA, c.GENERATION_EXPRESSION
             FROM information_schema.COLUMNS c
@@ -102,23 +116,59 @@ final class Bootstrap
         ];
         foreach ($rows as $row) {
             $name = $row['TABLE_NAME'];
-            $metadata['tables'][$name] ??= ['collation' => $row['TABLE_COLLATION'], 'indexes' => []];
-            unset($row['TABLE_NAME'], $row['TABLE_COLLATION']);
+            if (!isset($tables[$name])) {
+                $metadata['tables'][$name] = ['collation' => $row['TABLE_COLLATION'], 'indexes' => []];
+                $engine = strtoupper($row['ENGINE']);
+                if ($engine !== 'INNODB') {
+                    $metadata['tables'][$name]['engine'] = $engine;
+                }
+            }
+            unset($row['TABLE_NAME'], $row['TABLE_COLLATION'], $row['ENGINE']);
             $tables[$name][] = $row;
         }
         // COLUMN_KEY 无法表示联合主键顺序，也不能区分部分唯一索引与显式主键。
-        $indexes = $connection->query('SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART
+        $indexes = $connection->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART
             FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
             ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX');
+        $byTable = [];
         foreach ($indexes as $index) {
             $table = $index['TABLE_NAME'];
             $name = $index['INDEX_NAME'];
-            $metadata['tables'][$table]['indexes'][$name]['unique'] = !(bool) $index['NON_UNIQUE'];
-            $metadata['tables'][$table]['indexes'][$name]['columns'][] = $index['COLUMN_NAME'];
+            $byTable[$table][$name] ??= [
+                'unique' => !(bool) $index['NON_UNIQUE'],
+                'type' => $index['INDEX_TYPE'],
+            ];
+            $byTable[$table][$name]['columns'][] = $index['COLUMN_NAME'];
             if ($index['SUB_PART'] !== null) {
-                $metadata['tables'][$table]['indexes'][$name]['prefixes'][$index['SEQ_IN_INDEX'] - 1] = (int) $index['SUB_PART'];
+                $byTable[$table][$name]['prefixes'][$index['SEQ_IN_INDEX'] - 1] = (int) $index['SUB_PART'];
             }
         }
+        foreach ($byTable as $table => $definitions) {
+            $metadata['tables'][$table]['indexes'] = self::orderedIndexes($connection, (string) $table, $definitions, $version);
+        }
         return [$tables, $metadata];
+    }
+
+    /** STATISTICS 不区分默认和显式算法，也没有多个唯一键的声明顺序。 */
+    private static function orderedIndexes(Connection $connection, string $table, array $indexes, int $version): array
+    {
+        $quoted = str_replace('`', '``', $table);
+        $ddl = $connection->query("SHOW CREATE TABLE `{$quoted}`")[0]['Create Table'];
+        $ordered = [];
+        foreach (IndexParser::fromShowCreate($ddl, $version) as $name => $declaration) {
+            $index = $indexes[$name] ?? throw new RuntimeException("数据字典缺少索引：{$table}.{$name}");
+            if ($declaration->explicitAlgorithm && in_array($declaration->kind, [IndexType::BTREE, IndexType::HASH], true)) {
+                if ($declaration->kind->name !== $index['type']) {
+                    throw new RuntimeException("索引算法与数据字典不一致：{$table}.{$name}");
+                }
+                $index['explicitAlgorithm'] = true;
+            }
+            $ordered[$name] = SnapshotCodec::decodeIndex($index)->toArray();
+            unset($indexes[$name]);
+        }
+        if ($indexes) {
+            throw new RuntimeException("建表语句缺少索引：{$table}." . array_key_first($indexes));
+        }
+        return $ordered;
     }
 }

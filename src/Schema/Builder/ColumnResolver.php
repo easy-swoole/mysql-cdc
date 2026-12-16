@@ -54,8 +54,16 @@ final class ColumnResolver
 
     private static function binary(ColumnType $type): ColumnType
     {
-        $name = str_replace(['char', 'text'], ['binary', 'blob'], $type->base->value);
-        return new ColumnType(Base::from($name), $type->length);
+        $base = match ($type->base) {
+            Base::CHAR => Base::BINARY,
+            Base::VARCHAR => Base::VARBINARY,
+            Base::TINYTEXT => Base::TINYBLOB,
+            Base::TEXT => Base::BLOB,
+            Base::MEDIUMTEXT => Base::MEDIUMBLOB,
+            Base::LONGTEXT => Base::LONGBLOB,
+            default => $type->base,
+        };
+        return new ColumnType($base, $type->length);
     }
 
     public static function type(TypeDefinition $definition, string $charset): ColumnType
@@ -76,22 +84,25 @@ final class ColumnResolver
         } elseif ($base === Base::FLOAT && count($args) === 1) {
             $base = $width > 24 ? Base::DOUBLE : Base::FLOAT;
             $width = null;
-        } elseif (in_array($type, ['float','double'], true) && count($args) === 2) {
+        } elseif ($base->isFloatingPoint() && count($args) === 2) {
             $scale = $args[1];
         } elseif ($base->isInteger()) {
             if ($zerofill) {
-                $width ??= ['tinyint' => 3, 'smallint' => 5, 'mediumint' => 8, 'int' => 10, 'bigint' => 20][$type];
+                $width ??= match ($base) {
+                    Base::TINYINT => 3, Base::SMALLINT => 5, Base::MEDIUMINT => 8,
+                    Base::INT => 10, Base::BIGINT => 20,
+                };
             } elseif ($base !== Base::TINYINT || $unsigned || $width !== 1) {
                 $width = null;
             }
-        } elseif (in_array($type, ['text','blob'], true) && $width !== null) {
+        } elseif (($base === Base::TEXT || $base === Base::BLOB) && $width !== null) {
             $bytes = $width * Charset::width($charset);
             $prefix = match (true) {
                 $bytes <= 255 => 'tiny', $bytes <= 65535 => '', $bytes <= 16777215 => 'medium', default => 'long',
             };
             $base = Base::from($prefix . $type);
             $width = null;
-        } elseif (in_array($type, ['char','binary','bit'], true)) {
+        } elseif (in_array($base, [Base::CHAR, Base::BINARY, Base::BIT], true)) {
             $width ??= 1;
         } elseif ($base->hasFractionalSeconds()) {
             $width = $width ?: null;

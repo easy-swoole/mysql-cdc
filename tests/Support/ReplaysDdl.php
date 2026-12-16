@@ -12,7 +12,7 @@ trait ReplaysDdl
     private function replayWithReload(array $statements): SchemaRepository
     {
         $schema = new SchemaRepository();
-        $schema->load('test', []);
+        $schema->apply('', 'CREATE DATABASE test');
         foreach ($statements as $ddl) {
             $schema = $this->applyAndReload($schema, $ddl);
         }

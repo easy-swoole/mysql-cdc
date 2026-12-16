@@ -23,37 +23,37 @@ final class SchemaRepository
 
     private function normalize(string $name): string
     {
-        return $this->lowerCaseTableNames ? strtolower($name) : $name;
+        return $this->lowerCaseTableNames ? IdentifierCase::lower($name) : $name;
     }
 
-    public static function fromCheckpoint(Checkpoint $checkpoint, bool $lowerCaseTableNames = false): self
+    public static function fromCheckpoint(Checkpoint $checkpoint): self
     {
-        $repository = new self($lowerCaseTableNames);
+        $mode = $checkpoint->lowerCaseTableNames;
+        if ($mode !== 0 && $mode !== 1) {
+            throw new SchemaException("暂不支持 lower_case_table_names={$mode} 的库表名规则");
+        }
+        $repository = new self($mode === 1);
         $repository->load($checkpoint->database, $checkpoint->tables, $checkpoint->schemaMetadata);
         return $repository;
     }
 
-    public function load(string $database, array $tables, array $metadata = []): void
+    public function load(string $database, array $tables, array $metadata): void
     {
         $database = $this->normalize($database);
+        if (!isset($metadata['collation'])) {
+            throw new SchemaException("快照缺少库默认排序规则：{$database}");
+        }
         $loaded = [];
         foreach ($tables as $name => $columns) {
-            $definition = $metadata['tables'][$name] ?? [];
+            $definition = $metadata['tables'][$name] ?? throw new SchemaException("快照缺少表定义：{$database}.{$name}");
             $name = $this->normalize((string) $name);
             if (isset($loaded[$name])) {
                 throw new SchemaException("载入结构时表名冲突：{$database}.{$name}");
             }
-            $loaded[$name] = new Table(
-                $columns,
-                $definition['collation'] ?? null,
-                $definition['indexes'] ?? null,
-                $definition['implicitIndexes'] ?? [],
-                $definition['rawExpressions'] ?? [],
-                $definition['engine'] ?? 'INNODB',
-            );
+            $loaded[$name] = SnapshotCodec::decodeTable($columns, $definition);
         }
         $this->tables[$database] = $loaded;
-        $this->collations[$database] = $metadata['collation'] ?? null;
+        $this->collations[$database] = $metadata['collation'];
     }
 
     public function hasTable(string $database, string $name): bool
@@ -87,14 +87,6 @@ final class SchemaRepository
     {
         $database = $this->normalize($database);
         $tables = $this->tables[$database] ?? throw new SchemaException("数据库不存在：{$database}");
-        $columns = $definitions = [];
-        foreach ($tables as $name => $table) {
-            $columns[$name] = $table->getColumns();
-            $definitions[$name] = $table->metadata();
-        }
-        return [
-            'tables' => $columns,
-            'metadata' => ['collation' => $this->collations[$database] ?? 'utf8mb4_0900_ai_ci', 'tables' => $definitions],
-        ];
+        return SnapshotCodec::encode($tables, $this->collations[$database] ?? 'utf8mb4_0900_ai_ci');
     }
 }

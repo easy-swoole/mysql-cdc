@@ -21,7 +21,7 @@ final class ColumnType
         public readonly bool $zerofill = false,
         public readonly array $members = [],
     ) {
-        $this->precision = in_array($base, [ColumnTypeEnum::DECIMAL, ColumnTypeEnum::FLOAT, ColumnTypeEnum::DOUBLE], true)
+        $this->precision = ($base === ColumnTypeEnum::DECIMAL || $base->isFloatingPoint())
             ? $length : null;
         $this->fsp = $base->hasFractionalSeconds()
             ? ($length ?? 0) : null;
@@ -39,12 +39,12 @@ final class ColumnType
 
     public function isTemporal(): bool
     {
-        return $this->fsp !== null || in_array($this->base->value, ['year', 'date'], true);
+        return $this->base->isTemporal();
     }
 
     public function isBinary(): bool
     {
-        return in_array($this->base->value, ['binary', 'varbinary', 'tinyblob', 'blob', 'mediumblob', 'longblob'], true);
+        return $this->base->isBinary();
     }
 
     public function isCharacter(): bool

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit\Schema;
 
+use EasySwoole\MysqlCdc\Schema\Builder\IndexBinder;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
@@ -124,5 +125,13 @@ final class IndexResolverTest extends TestCase
         self::assertSame([5], $index->prefixes);
         $schema->apply('test', 'ALTER TABLE t MODIFY code VARCHAR(5)');
         self::assertSame([], $schema->getTable('test', 't')->indexes()['ix_code']->prefixes);
+    }
+
+    public function testOriginalKeyLengthsIncludeFractionalAndPackedBytes(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('db', 'CREATE TABLE t (a BIT(9), b DECIMAL(12,4), c TIMESTAMP(3), d DATETIME(6), e VARCHAR(16))');
+        $columns = $schema->getTable('db', 't')->columns();
+        self::assertSame([2, 6, 6, 8, 16], array_map(IndexBinder::keyLength(...), $columns));
     }
 }

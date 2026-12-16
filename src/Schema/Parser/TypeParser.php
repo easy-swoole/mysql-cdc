@@ -13,6 +13,7 @@ final class TypeParser
 {
     public static function parse(TokenStream $s): TypeDefinition
     {
+        $offset = $s->sqlOffset();
         $name = strtolower($s->identifier());
         if ($name === 'long') {
             $name = $s->take('VARBINARY') ? 'mediumblob' : 'mediumtext';
@@ -40,15 +41,11 @@ final class TypeParser
                 if ($type === 'enum' || $type === 'set') {
                     $member = $group->read();
                     if ($member->type !== TokenType::HEX && $member->type !== TokenType::STRING) {
-                        throw new SchemaException('非法 ENUM 或 SET 成员');
+                        throw new SchemaException('非法 ENUM 或 SET 成员', sqlOffset: $member->offset);
                     }
                     $members[] = new MemberLiteral($member->value, $member->type === TokenType::HEX);
                 } else {
-                    $n = $group->next();
-                    if (!preg_match('/^[0-9]+$/D', $n)) {
-                        throw new SchemaException("非法类型参数：{$n}");
-                    }
-                    $args[] = (int) $n;
+                    $args[] = $group->uint(message: '非法类型参数：' . $group->peek());
                 }
             } while ($group->take(','));
             $group->finish();
@@ -56,10 +53,10 @@ final class TypeParser
         if (in_array($name, ['bool', 'boolean'], true)) {
             $args = [1];
         }
-        $base = ColumnTypeEnum::tryFrom($type) ?? throw new SchemaException("不支持的字段类型或参数：{$name}");
+        $base = ColumnTypeEnum::tryFrom($type) ?? throw new SchemaException("不支持的字段类型或参数：{$name}", sqlOffset: $offset);
         $unsigned = $name === 'serial';
         $zerofill = false;
-        while ($base->isNumeric() && in_array(strtoupper($s->peek() ?? ''), ['SIGNED','UNSIGNED','ZEROFILL'], true)) {
+        while ($base->isNumeric() && $s->isWord('SIGNED', 'UNSIGNED', 'ZEROFILL')) {
             $modifier = strtoupper($s->next());
             $unsigned = $unsigned || $modifier === 'UNSIGNED';
             $zerofill = $zerofill || $modifier === 'ZEROFILL';

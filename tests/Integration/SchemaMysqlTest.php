@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
-use EasySwoole\MysqlCdc\Schema\Column;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Tests\Support\SchemaCases;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
@@ -32,7 +32,7 @@ final class SchemaMysqlTest extends MySqlTestCase
                     $sql->query("SET SESSION sql_mode = '{$mode}'");
                 }
                 $caseTest = str_starts_with($this->dataName(), '大小写/');
-                $lowerCase = $caseTest && (int) $sql->query('SELECT @@lower_case_table_names AS setting')[0]['setting'] === 1;
+                $lowerCase = (int) $sql->query('SELECT @@lower_case_table_names AS setting')[0]['setting'] === 1;
                 $version = null;
                 if (str_contains(implode("\n", $statements), '/*!')) {
                     [$major, $minor, $patch] = explode('.', $sql->query('SELECT VERSION() AS v')[0]['v']);
@@ -113,7 +113,7 @@ final class SchemaMysqlTest extends MySqlTestCase
             }
             unset($row['TABLE_NAME'], $row['TABLE_COLLATION'], $row['ENGINE']);
             // 同时校验实际数据字典导入再导出，独立于 SQL 解析生成的快照。
-            self::assertSame(self::canonicalSchema($row), self::canonicalSchema(Column::fromArray($row)->toArray()), $ddl);
+            self::assertSame(self::canonicalSchema($row), self::canonicalSchema(SnapshotCodec::decodeColumn($row)->toArray()), $ddl);
             $columns[$name][] = $row;
         }
         foreach ($sql->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART

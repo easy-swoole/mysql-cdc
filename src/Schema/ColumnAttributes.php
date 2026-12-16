@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Schema;
 
 use EasySwoole\MysqlCdc\Schema\Enum\GeneratedType;
 
-/** 只在与数据字典交换数据时读写 EXTRA。 */
+/** 已解析的列属性，可按数据字典格式导出 EXTRA。 */
 final class ColumnAttributes
 {
     public function __construct(
@@ -40,22 +40,5 @@ final class ColumnAttributes
             $this->notSecondary ? 'NOT SECONDARY' : '',
             $this->invisible ? 'INVISIBLE' : '',
         ]));
-    }
-
-    public static function fromArray(array $row, bool $normalized = true): self
-    {
-        $extra = $row['EXTRA'];
-        $generated = match (true) {
-            str_contains($extra, 'VIRTUAL GENERATED') => GeneratedType::VIRTUAL,
-            str_contains($extra, 'STORED GENERATED') => GeneratedType::STORED,
-            default => null,
-        };
-        preg_match('/on update (\S+)/i', $extra, $matches);
-        return new self(
-            $generated, $row['GENERATION_EXPRESSION'] ?? '', $normalized,
-            str_contains($extra, 'DEFAULT_GENERATED'), $matches[1] ?? null,
-            str_contains($extra, 'auto_increment'), str_contains($extra, 'NOT SECONDARY'),
-            str_contains($extra, 'INVISIBLE'),
-        );
     }
 }

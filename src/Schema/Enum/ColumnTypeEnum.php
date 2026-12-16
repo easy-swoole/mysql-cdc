@@ -47,9 +47,8 @@ enum ColumnTypeEnum: string
     public function isCharacter(): bool
     {
         return match ($this) {
-            self::CHAR, self::VARCHAR, self::TINYTEXT, self::TEXT, self::MEDIUMTEXT, self::LONGTEXT,
-            self::ENUM, self::SET => true,
-            default => false,
+            self::CHAR, self::VARCHAR, self::ENUM, self::SET => true,
+            default => $this->isText(),
         };
     }
 
@@ -60,7 +59,51 @@ enum ColumnTypeEnum: string
 
     public function isNumeric(): bool
     {
-        return $this->isInteger() || in_array($this, [self::DECIMAL, self::FLOAT, self::DOUBLE], true);
+        return $this->isInteger() || $this === self::DECIMAL || $this->isFloatingPoint();
+    }
+
+    public function isFloatingPoint(): bool
+    {
+        return $this === self::FLOAT || $this === self::DOUBLE;
+    }
+
+    public function isTemporal(): bool
+    {
+        return $this === self::DATE || $this === self::YEAR || $this->hasFractionalSeconds();
+    }
+
+    public function isStringWithLength(): bool
+    {
+        return in_array($this, [self::CHAR, self::VARCHAR, self::BINARY, self::VARBINARY], true);
+    }
+
+    public function isBinary(): bool
+    {
+        return $this === self::BINARY || $this === self::VARBINARY || $this->isBlob();
+    }
+
+    public function isText(): bool
+    {
+        return in_array($this, [self::TINYTEXT, self::TEXT, self::MEDIUMTEXT, self::LONGTEXT], true);
+    }
+
+    public function isBlob(): bool
+    {
+        return in_array($this, [self::TINYBLOB, self::BLOB, self::MEDIUMBLOB, self::LONGBLOB], true);
+    }
+
+    public function isBlobOrText(): bool
+    {
+        return $this->isBlob() || $this->isText();
+    }
+
+    public function isSpatial(): bool
+    {
+        return match ($this) {
+            self::GEOMETRY, self::POINT, self::LINESTRING, self::POLYGON,
+            self::MULTIPOINT, self::MULTILINESTRING, self::MULTIPOLYGON, self::GEOMCOLLECTION => true,
+            default => false,
+        };
     }
 
     public function hasFractionalSeconds(): bool

@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Parser;
 
-use EasySwoole\MysqlCdc\Schema\SchemaException;
-
 /**
  * @internal 分区表达式不参与列映射。只在已知语法位置消费括号，不能吞掉后续列操作。
  * 本类仅处理结构，交换或清空分区导致的数据变化由事件消费方处理。
@@ -17,12 +15,12 @@ final class PartitionParser
         $s->expect('PARTITION');
         self::method($s);
         if ($s->take('PARTITIONS')) {
-            self::number($s);
+            $s->uint(positive: true, message: '非法分区数量');
         }
         if ($s->take('SUBPARTITION')) {
             self::method($s);
             if ($s->take('SUBPARTITIONS')) {
-                self::number($s);
+                $s->uint(positive: true, message: '非法分区数量');
             }
         }
         if ($s->peek() === '(') {
@@ -33,27 +31,20 @@ final class PartitionParser
     private static function method(TokenStream $s): void
     {
         $s->expect('BY');
-        if ($s->take('RANGE') || $s->take('LIST')) {
+        if ($s->takeAny('RANGE', 'LIST')) {
             $s->take('COLUMNS');
         } else {
             $s->take('LINEAR');
             if ($s->take('KEY')) {
                 if ($s->take('ALGORITHM')) {
                     $s->expect('=');
-                    self::number($s);
+                    $s->uint(positive: true, message: '非法分区数量');
                 }
             } else {
                 $s->expect('HASH');
             }
         }
-        $s->group();
-    }
-
-    private static function number(TokenStream $s): void
-    {
-        if (!preg_match('/^[1-9][0-9]*$/D', $s->next())) {
-            throw new SchemaException('非法分区数量');
-        }
+        $s->skipGroup();
     }
 
     private static function definitions(TokenStream $s): void
@@ -74,25 +65,25 @@ final class PartitionParser
         $op = strtoupper($s->peek() ?? '');
         if ($s->starts('PARTITION', 'BY')) {
             self::layout($s);
-        } elseif ($s->take('DISCARD') || $s->take('IMPORT')) {
+        } elseif ($s->takeAny('DISCARD', 'IMPORT')) {
             if ($s->take('PARTITION')) {
                 do {
                     $s->identifier();
-                } while ($s->take(','));
+                } while ($s->takeNameSeparator());
             }
             $s->expect('TABLESPACE');
         } elseif ($s->take('REMOVE')) {
             $s->expect('PARTITIONING');
         } elseif ($s->take('COALESCE')) {
             $s->expect('PARTITION');
-            self::number($s);
+            $s->uint(positive: true, message: '非法分区数量');
         } elseif ($s->take('EXCHANGE')) {
             $s->expect('PARTITION');
             $s->identifier();
             $s->expect('WITH');
             $s->expect('TABLE');
             $s->qualifiedName();
-            if ($s->take('WITH') || $s->take('WITHOUT')) {
+            if ($s->takeAny('WITH', 'WITHOUT')) {
                 $s->expect('VALIDATION');
             }
         } elseif ($s->starts('ADD', 'PARTITION')) {
@@ -100,18 +91,18 @@ final class PartitionParser
             $s->next();
             $s->ifExists(true);
             if ($s->take('PARTITIONS')) {
-                self::number($s);
+                $s->uint(positive: true, message: '非法分区数量');
             } else {
                 self::definitions($s);
             }
-        } elseif (in_array($op, ['DROP','REORGANIZE','ANALYZE','CHECK','OPTIMIZE','REPAIR','REBUILD','TRUNCATE'], true)
+        } elseif ($s->isWord('DROP', 'REORGANIZE', 'ANALYZE', 'CHECK', 'OPTIMIZE', 'REPAIR', 'REBUILD', 'TRUNCATE')
             && $s->starts($op, 'PARTITION')) {
             $s->next();
             $s->next();
             $s->ifExists();
             do {
                 $s->identifier();
-            } while ($s->take(','));
+            } while ($s->takeNameSeparator());
             if ($op === 'REORGANIZE') {
                 $s->expect('INTO');
                 self::definitions($s);

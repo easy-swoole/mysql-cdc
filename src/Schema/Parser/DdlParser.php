@@ -6,7 +6,6 @@ namespace EasySwoole\MysqlCdc\Schema\Parser;
 
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
-use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
@@ -17,7 +16,6 @@ use EasySwoole\MysqlCdc\Schema\Statement\DropDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\DropTable;
 use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
 use EasySwoole\MysqlCdc\Schema\Statement\SkippedStatement;
-use EasySwoole\MysqlCdc\Schema\Statement\TableName;
 use EasySwoole\MysqlCdc\Schema\Statement\TableOptions;
 use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
 
@@ -34,22 +32,15 @@ final class DdlParser
             $s->take('RENAME') => self::rename($s),
             $s->take('DROP') => self::drop($s),
             $s->take('TRUNCATE') => self::truncate($s),
-            default => throw new SchemaException('不支持的 DDL：' . $s->peek()),
+            default => throw $s->error('不支持的 DDL：' . $s->peek()),
         };
         $s->finish();
         return $statement;
     }
 
-    public static function name(TokenStream $s): TableName
-    {
-        $s->take('.');
-        $name = $s->identifier();
-        return $s->take('.') ? new TableName($name, $s->identifier()) : new TableName(null, $name);
-    }
-
     private static function create(TokenStream $s): DdlStatement
     {
-        if ($s->take('DATABASE') || $s->take('SCHEMA')) {
+        if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $optional = $s->ifExists(true);
             return new CreateDatabase($s->identifier(), SchemaOptions::database($s), $optional);
         }
@@ -57,16 +48,16 @@ final class DdlParser
             return self::createIndex($s);
         }
         $optional = $s->ifExists(true);
-        $table = self::name($s);
+        $table = $s->tableName();
         if ($s->starts('AS', 'SELECT') || $s->starts('SELECT')) {
-            throw new SchemaException('查询建表缺少显式列定义，需使用 binlog 中的完整建表语句');
+            throw $s->error('查询建表缺少显式列定义，需使用 binlog 中的完整建表语句');
         }
         if ($s->take('LIKE')) {
-            return new CreateTable($table, [], new TableOptions(), $optional, self::name($s));
+            return new CreateTable($table, [], new TableOptions(), $optional, $s->tableName());
         }
         $body = $s->group();
         if ($body->take('LIKE')) {
-            $like = self::name($body);
+            $like = $body->tableName();
             $body->finish();
             return new CreateTable($table, [], new TableOptions(), $optional, $like);
         }
@@ -79,8 +70,8 @@ final class DdlParser
 
     private static function createIndex(TokenStream $s): AlterTable
     {
-        if (!in_array(strtoupper($s->peek() ?? ''), ['INDEX', 'UNIQUE', 'SPATIAL', 'FULLTEXT'], true)) {
-            throw new SchemaException('不支持的 CREATE 对象：' . $s->peek());
+        if (!$s->isWord('INDEX', 'UNIQUE', 'SPATIAL', 'FULLTEXT')) {
+            throw $s->error('不支持的 CREATE 对象：' . $s->peek());
         }
         $unique = $s->take('UNIQUE');
         $kind = match (true) {
@@ -92,25 +83,25 @@ final class DdlParser
         $name = $s->identifier();
         $algorithm = IndexParser::algorithm($s);
         $s->expect('ON');
-        $table = self::name($s);
+        $table = $s->tableName();
         $index = IndexParser::parse($s, $name, $unique, $kind, $algorithm);
         return new AlterTable($table, [new AlterOperation(AlterOperationType::ADD_INDEX, $index)]);
     }
 
     private static function alter(TokenStream $s): DdlStatement
     {
-        if ($s->take('DATABASE') || $s->take('SCHEMA')) {
+        if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $database = SchemaOptions::startsDatabaseOption($s) ? null : $s->identifier();
             if ($s->peek() === null) {
-                throw new SchemaException("无法修改数据库默认字符集：{$database}");
+                throw $s->error("无法修改数据库默认字符集：{$database}");
             }
             return new AlterDatabase($database, SchemaOptions::database($s));
         }
         $s->take('IGNORE');
         if (!$s->take('TABLE')) {
-            throw new SchemaException('不支持的 ALTER 对象：' . $s->peek());
+            throw $s->error('不支持的 ALTER 对象：' . $s->peek());
         }
-        return AlterTableParser::parse($s, self::name($s));
+        return AlterTableParser::parse($s, $s->tableName());
     }
 
     private static function rename(TokenStream $s): RenameTable
@@ -120,43 +111,41 @@ final class DdlParser
         }
         $pairs = [];
         do {
-            $source = self::name($s);
+            $source = $s->tableName();
             $s->expect('TO');
-            $pairs[] = [$source, self::name($s)];
+            $pairs[] = [$source, $s->tableName()];
         } while ($s->take(','));
         return new RenameTable($pairs);
     }
 
     private static function drop(TokenStream $s): DdlStatement
     {
-        if ($s->take('DATABASE') || $s->take('SCHEMA')) {
+        if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $optional = $s->ifExists();
             return new DropDatabase($s->identifier(), $optional);
         }
         if ($s->take('INDEX')) {
             $index = $s->identifier();
             $s->expect('ON');
-            $table = self::name($s);
+            $table = $s->tableName();
             IndexParser::options($s);
             return new AlterTable($table, [new AlterOperation(AlterOperationType::DROP_INDEX, $index)]);
         }
         if (!$s->take('TABLE')) {
-            throw new SchemaException('不支持的 DROP 对象：' . $s->peek());
+            throw $s->error('不支持的 DROP 对象：' . $s->peek());
         }
         $optional = $s->ifExists();
         $tables = [];
         do {
-            $tables[] = self::name($s);
+            $tables[] = $s->tableName();
         } while ($s->take(','));
-        if (!$s->take('RESTRICT')) {
-            $s->take('CASCADE');
-        }
+        $s->takeAny('RESTRICT', 'CASCADE');
         return new DropTable($tables, $optional);
     }
 
     private static function truncate(TokenStream $s): TruncateTable
     {
         $s->take('TABLE');
-        return new TruncateTable(self::name($s));
+        return new TruncateTable($s->tableName());
     }
 }

@@ -31,9 +31,8 @@ final class TableEditor
         ?string $engine = null,
     ) {
         $this->engine = $engine ?? $source?->engine ?? 'INNODB';
-        $this->collation = $databaseDefault;
+        $this->collation = $source?->collation ?? $databaseDefault;
         if ($source !== null) {
-            $this->collation = $source->collation ?? throw new SchemaException('旧断点缺少表默认排序规则，无法安全演进');
             foreach ($source->columns() as $column) {
                 $slot = new ColumnSlot($column, $column);
                 $this->slots[] = $slot;

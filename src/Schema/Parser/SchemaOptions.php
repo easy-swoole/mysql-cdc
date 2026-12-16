@@ -13,7 +13,7 @@ final class SchemaOptions
 {
     public static function startsDatabaseOption(TokenStream $s): bool
     {
-        return in_array(strtoupper($s->peek() ?? ''), ['DEFAULT', 'CHARACTER', 'CHAR', 'CHARSET', 'COLLATE', 'READ'], true);
+        return $s->isWord('DEFAULT', 'CHARACTER', 'CHAR', 'CHARSET', 'COLLATE', 'READ');
     }
 
     public static function database(TokenStream $s): CharsetOption
@@ -21,6 +21,7 @@ final class SchemaOptions
         $charset = $collation = null;
         while ($s->peek() !== null) {
             $s->take('DEFAULT');
+            $offset = $s->sqlOffset();
             $option = strtoupper($s->identifier());
             if ($option === 'READ') {
                 $s->expect('ONLY');
@@ -33,7 +34,7 @@ final class SchemaOptions
                 case 'CHARSET': $charset = $s->value(); break;
                 case 'COLLATE': $collation = $s->value(); break;
                 case 'READ': case 'ENCRYPTION': $s->value(); break;
-                default: throw new SchemaException("不支持的数据库选项：{$option}");
+                default: throw new SchemaException("不支持的数据库选项：{$option}", sqlOffset: $offset);
             }
         }
         return new CharsetOption($charset, $collation);
@@ -44,12 +45,13 @@ final class SchemaOptions
         $charset = $collation = $engine = null;
         while ($s->peek() !== null && ($create || $s->peek() !== ',')) {
             if ($create && $s->take(',') && $s->peek() === null) {
-                throw new SchemaException('缺少表选项');
+                throw $s->error('缺少表选项');
             }
             if ($create && $s->starts('PARTITION', 'BY')) {
                 break;
             }
             $s->take('DEFAULT');
+            $offset = $s->sqlOffset();
             $option = strtoupper($s->identifier());
             if ($option === 'CHARACTER' || $option === 'CHAR') {
                 $s->expect('SET');
@@ -66,7 +68,7 @@ final class SchemaOptions
                     $s->value();
                     break;
                 case 'UNION':
-                    $s->group();
+                    $s->skipGroup();
                     break;
                 case 'ENABLE':
                 case 'DISABLE':
@@ -74,7 +76,7 @@ final class SchemaOptions
                     break;
                 case 'START':
                     if (!$create) {
-                        throw new SchemaException('START TRANSACTION 只用于建表日志');
+                        throw new SchemaException('START TRANSACTION 只用于建表日志', sqlOffset: $offset);
                     }
                     // ROW 模式下 CREATE TABLE ... SELECT 的 Query 事件。
                     $s->expect('TRANSACTION');
@@ -84,7 +86,7 @@ final class SchemaOptions
                 case 'SECONDARY_LOAD':
                 case 'SECONDARY_UNLOAD':
                     if ($s->take('PARTITION')) {
-                        $s->group();
+                        $s->skipGroup();
                     }
                     if ($s->take('GUIDED')) {
                         $s->value();
@@ -103,7 +105,7 @@ final class SchemaOptions
                 case 'AUTOEXTEND_SIZE': case 'BLOCK_FORMAT': case 'AUTO_REFRESH_SOURCE':
                     $s->value();
                     break;
-                default: throw new SchemaException("不支持的表选项：{$option}");
+                default: throw new SchemaException("不支持的表选项：{$option}", sqlOffset: $offset);
             }
         }
         return new TableOptions($charset, $collation, $engine);

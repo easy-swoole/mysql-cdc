@@ -10,6 +10,8 @@ use PDO;
 /** 一个 SQLite 文件对应一个订阅。首次快照以一行原子写入，禁止覆盖已有断点。 */
 final class CheckpointStore
 {
+    private const SCHEMA_VERSION = 2;
+
     private PDO $db;
 
     public function __construct(string $path)
@@ -34,16 +36,19 @@ final class CheckpointStore
         if ($row === false) {
             return null;
         }
-        // 旧快照直接保存表名到有序列的映射，不用当前源库的索引替代历史索引。
         $schema = json_decode($row['schema_json'], true, 512, JSON_THROW_ON_ERROR);
-        $versioned = ($schema['version'] ?? null) === 2;
+        if (($schema['version'] ?? null) !== self::SCHEMA_VERSION
+            || !isset($schema['tables'], $schema['metadata'], $schema['lowerCaseTableNames'])) {
+            throw new \RuntimeException('断点结构不完整或格式不支持');
+        }
         return new Checkpoint(
             $row['server_uuid'],
             $row['db_name'],
             $row['binlog_file'],
             (int) $row['binlog_position'],
-            $versioned ? $schema['tables'] : $schema,
-            $versioned ? $schema['metadata'] : [],
+            $schema['tables'],
+            $schema['metadata'],
+            $schema['lowerCaseTableNames'],
         );
     }
 
@@ -58,7 +63,8 @@ final class CheckpointStore
             $checkpoint->file,
             $checkpoint->position,
             json_encode([
-                'version' => 2,
+                'version' => self::SCHEMA_VERSION,
+                'lowerCaseTableNames' => $checkpoint->lowerCaseTableNames,
                 'tables' => $checkpoint->tables,
                 'metadata' => $checkpoint->schemaMetadata,
             ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),

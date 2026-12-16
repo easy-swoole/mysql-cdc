@@ -24,26 +24,27 @@ final class Lexer
     {
         $lexer = new self($sql, $version, $sqlMode);
         $tokens = $lexer->tokens();
+        $endOffset = strlen($sql);
         if ($tokens && end($tokens)->raw === ';') {
-            array_pop($tokens);
+            $endOffset = array_pop($tokens)->offset;
         }
         foreach ($tokens as $token) {
             if ($token->raw === ';') {
-                throw new SchemaException('每次只能应用一条 DDL');
+                throw new SchemaException('每次只能应用一条 DDL', sqlOffset: $token->offset);
             }
         }
-        return new TokenStream($tokens, $lexer->modes, $lexer->skipped);
+        return new TokenStream($tokens, $lexer->modes, $lexer->skipped, $endOffset);
     }
 
     /** @return list<Token> */
-    private function tokens(bool $conditional = false): array
+    private function tokens(?int $commentStart = null): array
     {
         $tokens = [];
         $space = '';
         $sql = $this->sql;
         while ($this->offset < strlen($sql)) {
             $start = $this->offset;
-            if ($conditional && substr($sql, $start, 2) === '*/') {
+            if ($commentStart !== null && substr($sql, $start, 2) === '*/') {
                 $this->offset += 2;
                 return $tokens;
             }
@@ -54,12 +55,12 @@ final class Lexer
             }
             if (substr($sql, $start, 3) === '/*!') {
                 $this->offset += 3;
-                if ($this->enabled()) {
-                    array_push($tokens, ...$this->tokens(true));
+                if ($this->enabled($start)) {
+                    array_push($tokens, ...$this->tokens($start));
                 } else {
                     $end = strpos($sql, '*/', $this->offset);
                     if ($end === false) {
-                        throw new SchemaException('可执行注释未闭合');
+                        throw new SchemaException('可执行注释未闭合', sqlOffset: $start);
                     }
                     $this->offset = $end + 2;
                     $this->skipped = true;
@@ -88,27 +89,27 @@ final class Lexer
                 $kind = TokenType::SYMBOL;
                 $value = substr($sql, $start, 2) === '->' ? (substr($sql, $start, 3) === '->>' ? '->>' : '->') : $char;
                 $this->offset += strlen($value);
-                if ($conditional && $char === ';') {
-                    throw new SchemaException('每次只能应用一条 DDL');
+                if ($commentStart !== null && $char === ';') {
+                    throw new SchemaException('每次只能应用一条 DDL', sqlOffset: $start);
                 }
             }
             $tokens[] = new Token($kind, substr($sql, $start, $this->offset - $start), $value, $start, $space);
             $space = '';
         }
-        if ($conditional) {
-            throw new SchemaException('可执行注释未闭合');
+        if ($commentStart !== null) {
+            throw new SchemaException('可执行注释未闭合', sqlOffset: $commentStart);
         }
         return $tokens;
     }
 
-    private function enabled(): bool
+    private function enabled(int $commentStart): bool
     {
         $pattern = $this->version >= 80400 ? '/\G(?:\d{6}(?=\s)|\d{5})/' : '/\G\d{5}/';
         if (!preg_match($pattern, $this->sql, $m, 0, $this->offset)) {
             return true;
         }
         if ($this->version === null) {
-            throw new SchemaException('版本条件注释缺少源 MySQL 版本');
+            throw new SchemaException('版本条件注释缺少源 MySQL 版本', sqlOffset: $commentStart);
         }
         $this->offset += strlen($m[0]);
         return $this->version >= (int) $m[0];
@@ -136,6 +137,6 @@ final class Lexer
             }
             $value .= $c;
         }
-        throw new SchemaException("DDL 引号未闭合，字节位置 {$start}");
+        throw new SchemaException("DDL 引号未闭合，字节位置 {$start}", sqlOffset: $start);
     }
 }

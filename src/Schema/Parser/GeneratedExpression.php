@@ -60,6 +60,7 @@ final class GeneratedExpression
         if ($s->take('NULL')) {
             return 'NULL';
         }
+        $offset = $s->sqlOffset();
         $name = $s->identifier();
         if ($s->peek() !== '(') {
             $column = '`' . str_replace('`', '``', $name) . '`';
@@ -73,7 +74,7 @@ final class GeneratedExpression
         $function = strtolower($name);
         if (!in_array($function, ['length','char_length','md5','upper','lower','concat','abs','coalesce','ifnull','year','month','dayofmonth',
             'round','json_extract','json_unquote'], true)) {
-            throw new SchemaException("不支持的生成列函数：{$name}");
+            throw new SchemaException("不支持的生成列函数：{$name}", sqlOffset: $offset);
         }
         $args = $s->group();
         $values = [];

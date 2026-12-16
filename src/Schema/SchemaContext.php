@@ -15,6 +15,6 @@ final class SchemaContext
 
     public function normalize(string $name): string
     {
-        return $this->lowerCaseTableNames ? strtolower($name) : $name;
+        return $this->lowerCaseTableNames ? IdentifierCase::lower($name) : $name;
     }
 }

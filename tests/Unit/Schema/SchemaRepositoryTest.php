@@ -25,14 +25,16 @@ final class SchemaRepositoryTest extends TestCase
         $source->apply('', 'CREATE DATABASE Shop DEFAULT CHARSET latin1');
         $source->apply('Shop', 'CREATE TABLE Orders (id INT PRIMARY KEY, code VARCHAR(16), KEY ix(code(6))) ENGINE=MEMORY');
         $snapshot = $source->snapshot('Shop');
-        $checkpoint = new Checkpoint('source', 'Shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata']);
+        $checkpoint = new Checkpoint('source', 'Shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata'], 0);
 
         $exact = SchemaRepository::fromCheckpoint($checkpoint);
         self::assertSame($snapshot, $exact->snapshot('Shop'));
         self::assertFalse($exact->hasTable('shop', 'Orders'));
         self::assertFalse($exact->hasTable('Shop', 'orders'));
 
-        $folded = SchemaRepository::fromCheckpoint($checkpoint, true);
+        $folded = SchemaRepository::fromCheckpoint(new Checkpoint(
+            'source', 'Shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata'], 1,
+        ));
         self::assertTrue($folded->hasTable('SHOP', 'orders'));
         self::assertSame($folded->getTable('Shop', 'Orders'), $folded->getTable('shop', 'ORDERS'));
         self::assertSame(['orders'], array_keys($folded->snapshot('SHOP')['tables']));
@@ -47,25 +49,46 @@ final class SchemaRepositoryTest extends TestCase
         self::assertSame($snapshot, $exact->snapshot('Shop'));
     }
 
+    public function testCheckpointRestoresMySqlNonAsciiNameRules(): void
+    {
+        $checkpoint = new Checkpoint('source', 'ДБ', 'log', 4, [], ['collation' => 'latin1_bin', 'tables' => []], 1);
+        $schema = SchemaRepository::fromCheckpoint($checkpoint);
+        $schema->apply('ДБ', 'CREATE TABLE `İДОЛЕН_ΣẞȺK` (ID INT)');
+        self::assertSame(['iдолен_σẞȺk'], array_keys($schema->snapshot('дб')['tables']));
+        self::assertSame(['ID'], $schema->getTable('дб', 'İдолен_σẞȺk')->getColumnNames());
+        $schema->apply('дб', 'RENAME TABLE `iдолен_σẞȺk` TO `ＴЕСТ`');
+        self::assertTrue($schema->hasTable('ДБ', 'ｔест'));
+    }
+
+    public function testModeTwoCannotBeSilentlyTreatedAsZeroOrOne(): void
+    {
+        $checkpoint = new Checkpoint('source', 'shop', 'log', 4, [], ['collation' => 'latin1_bin', 'tables' => []], 2);
+        $this->expectException(SchemaException::class);
+        $this->expectExceptionMessage('lower_case_table_names=2');
+        SchemaRepository::fromCheckpoint($checkpoint);
+    }
+
     public static function incompleteMetadata(): Generator
     {
-        yield '旧版只有列' => [[], '旧断点缺少表默认排序规则'];
-        yield '缺少排序规则' => [['indexes' => []], '旧断点缺少表默认排序规则'];
-        yield '缺少索引' => [['collation' => 'latin1_swedish_ci'], '旧断点缺少索引定义'];
+        yield '缺少库排序规则' => [[], '快照缺少库默认排序规则'];
+        yield '缺少表定义' => [['collation' => 'latin1_bin', 'tables' => []], '快照缺少表定义'];
+        yield '缺少表排序规则' => [
+            ['collation' => 'latin1_bin', 'tables' => ['orders' => ['indexes' => []]]], '快照缺少表默认排序规则',
+        ];
+        yield '缺少索引' => [
+            ['collation' => 'latin1_bin', 'tables' => ['orders' => ['collation' => 'latin1_bin']]], '快照缺少索引定义',
+        ];
     }
 
     #[DataProvider('incompleteMetadata')]
-    public function testIncompleteCheckpointCanBeReadButCannotEvolve(array $definition, string $reason): void
+    public function testIncompleteSnapshotCannotReplaceExistingSchema(array $metadata, string $reason): void
     {
-        $tables = OrdersSchema::create()->snapshot('shop')['tables'];
-        $metadata = $definition ? ['tables' => ['orders' => $definition]] : [];
-        $schema = SchemaRepository::fromCheckpoint(new Checkpoint('source', 'shop', 'binlog.000001', 4, $tables, $metadata));
+        $schema = OrdersSchema::create();
         $before = $schema->snapshot('shop');
-        self::assertSame($tables, $before['tables']);
         $this->expectException(SchemaException::class);
         $this->expectExceptionMessage($reason);
         try {
-            $schema->apply('shop', 'ALTER TABLE orders ADD remark VARCHAR(20)');
+            $schema->load('shop', $before['tables'], $metadata);
         } finally {
             self::assertSame($before, $schema->snapshot('shop'));
         }
@@ -77,10 +100,14 @@ final class SchemaRepositoryTest extends TestCase
         $schema->apply('shop', 'CREATE TABLE existing (id INT PRIMARY KEY)');
         $before = $schema->snapshot('shop');
         $columns = $before['tables']['existing'];
+        $definition = $before['metadata']['tables']['existing'];
         $this->expectException(SchemaException::class);
         $this->expectExceptionMessage('载入结构时表名冲突：shop.orders');
         try {
-            $schema->load('SHOP', ['Orders' => $columns, 'orders' => $columns], ['collation' => 'latin1_bin']);
+            $schema->load('SHOP', ['Orders' => $columns, 'orders' => $columns], [
+                'collation' => 'latin1_bin',
+                'tables' => ['Orders' => $definition, 'orders' => $definition],
+            ]);
         } finally {
             self::assertSame($before, $schema->snapshot('shop'));
         }
@@ -134,7 +161,7 @@ final class SchemaRepositoryTest extends TestCase
             $schema->applyStatement($charset, $stmt);
             $table = $schema->getTable($charset, 't');
             self::assertSame($charset, $table->columns()[1]->charset);
-            self::assertSame([$first, 'z'], $table->columns()[2]->members());
+            self::assertSame([$first, 'z'], $table->columns()[2]->columnType->members);
         }
         self::assertNull($stmt->operations[0]->subject->collation);
         self::assertTrue($stmt->operations[1]->subject->type->members[0]->hexadecimal);
@@ -208,8 +235,12 @@ final class SchemaRepositoryTest extends TestCase
         $r->apply('shop', 'CREATE TABLE t (a INT, b INT /*!80023 INVISIBLE */)', 80022);
         $r->apply('shop', 'ALTER TABLE t ADD c INT /*!80023 INVISIBLE */', 80023);
         $r->apply('shop', '/*!90000 ALTER TABLE t DROP a */', 80400);
+        $r->apply('shop', "ALTER TABLE t ADD f INT /*!80000 COMMENT 'a;b' */ /*!080023 INVISIBLE */", 80413);
+        $r->apply('shop', 'ALTER TABLE t ADD g INT /*!80023INVISIBLE*/', 80046);
         $table = $r->getTable('shop', 't');
-        self::assertSame(['a', 'b', 'c'], $table->getColumnNames());
+        self::assertSame(['a', 'b', 'c', 'f', 'g'], $table->getColumnNames());
+        self::assertSame('INVISIBLE', $table->getColumn('f')['EXTRA']);
+        self::assertSame('INVISIBLE', $table->getColumn('g')['EXTRA']);
         self::assertSame('', $table->getColumn('b')['EXTRA']);
         self::assertSame('INVISIBLE', $table->getColumn('c')['EXTRA']);
         $r->apply('shop', 'ALTER TABLE "t" ADD "q" REAL', sqlMode: 'ANSI_QUOTES,REAL_AS_FLOAT');
@@ -233,16 +264,6 @@ final class SchemaRepositoryTest extends TestCase
         $schema->apply('shop', 'RENAME TABLE archive.copy TO shop.temp, shop.temp TO archive.done');
         self::assertTrue($schema->hasTable('archive', 'done'));
         self::assertFalse($schema->hasTable('shop', 'temp'));
-    }
-
-    public function testVersionCommentSyntaxIsPreservedThroughApply(): void
-    {
-        $schema = new SchemaRepository();
-        $schema->apply('test', "CREATE TABLE t (id INT /*!80000 COMMENT 'a;b' */, a INT /*!080023 INVISIBLE */)", 80413);
-        $schema->apply('test', '/* prefix */ /*!90000 ALTER TABLE t DROP a */', 80413);
-        $schema->apply('test', 'ALTER TABLE t ADD b INT /*!80023INVISIBLE*/', 80046);
-        self::assertSame('INVISIBLE', $schema->getTable('test', 't')->getColumn('a')['EXTRA']);
-        self::assertSame('INVISIBLE', $schema->getTable('test', 't')->getColumn('b')['EXTRA']);
     }
 
     public function testTablespaceOperationsLeaveTheStructureIntact(): void

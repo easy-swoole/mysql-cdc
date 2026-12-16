@@ -16,6 +16,8 @@ use EasySwoole\MysqlCdc\Schema\Statement\SkippedStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\TableName;
 use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
 use EasySwoole\MysqlCdc\Tests\Support\RejectedDdl;
+use Generator;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\DataProviderExternal;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -97,11 +99,62 @@ final class DdlParserTest extends TestCase
         }
     }
 
+    public function testNamesInPartitionAndOrderListsRemainIdentifiers(): void
+    {
+        foreach ([
+            'ALTER TABLE t DROP PARTITION p0, `ADD`, algorithm',
+            'ALTER TABLE t ORDER BY id, `DROP`, engine DESC',
+        ] as $ddl) {
+            self::assertSame([], DdlParser::parse($ddl)->operations);
+        }
+    }
+
     #[DataProviderExternal(RejectedDdl::class, 'statementErrors')]
     public function testRejectsUnsupportedStatementBeforeLookingUpTables(string $ddl, string $reason): void
     {
         $this->expectException(SchemaException::class);
         $this->expectExceptionMessage($reason);
         DdlParser::parse($ddl);
+    }
+
+    public static function invalidSqlOffsets(): Generator
+    {
+        // 用左右两段拼接 SQL，错误位置始终是前半段的原始字节数。
+        yield '未闭合引号' => ["CREATE TABLE 订单 (a ENUM(", "'a)", 'DDL 引号未闭合'];
+        yield '多条语句' => ['DROP TABLE t', '; DROP TABLE u', '每次只能应用一条 DDL'];
+        yield '缺少版本' => ['/* 前缀 */ ', '/*!80023 ALTER TABLE t DROP x */', '版本条件注释缺少源 MySQL 版本'];
+        yield '未知类型' => ['CREATE TABLE t (a INT, b ', 'UNKNOWN)', '不支持的字段类型或参数：unknown'];
+        yield '类型参数含小数' => ['ALTER TABLE 订单 ADD a INT, ADD b DECIMAL(12, ', '1.5)', '非法类型参数：1.5'];
+        yield '索引前缀为零' => ['ALTER TABLE t ADD KEY ix (a, b(', '0))', '非法索引前缀长度'];
+        yield '指数' => ['ALTER TABLE t COALESCE PARTITION ', '1e3', '非法分区数量'];
+        yield '带引号数字' => ['ALTER TABLE t WAIT ', "'2' ADD x INT", '非法 WAIT 秒数'];
+        yield '语句末尾' => ['ALTER TABLE 订单 ADD a INT, ', '', '缺少 ALTER TABLE 子句'];
+        yield '分号' => ['ALTER TABLE t ADD x ', ';', 'DDL 意外结束'];
+        yield '分组末尾' => ['CREATE TABLE t (a DECIMAL(10,', '))', 'DDL 意外结束'];
+        yield '子句末尾' => ['ALTER TABLE t ADD a INT AFTER', ', ADD x INT', 'DDL 意外结束'];
+        yield '表选项' => ['CREATE TABLE t (a INT) ', 'UNKNOWN=1', '不支持的表选项：UNKNOWN'];
+        yield '分区列表' => ['ALTER TABLE t DROP PARTITION p0, ', 'ADD x INT', '不支持的 DDL 片段：ADD'];
+        yield '注释中的错误' => ['ALTER TABLE t ADD a INT /*!80023 ', 'BOGUS */', '字段 a 不支持的属性：BOGUS', 80413];
+    }
+
+    #[DataProvider('invalidSqlOffsets')]
+    public function testErrorOffsetReferencesOriginalSql(string $prefix, string $tail, string $reason, ?int $version = null): void
+    {
+        try {
+            DdlParser::parse($prefix . $tail, $version);
+            self::fail('预期解析失败');
+        } catch (SchemaException $error) {
+            self::assertStringStartsWith($reason, $error->getMessage());
+            self::assertSame(strlen($prefix), $error->sqlOffset);
+        }
+    }
+
+    public function testExceptionRetainsStandardConstructorArguments(): void
+    {
+        $cause = new \RuntimeException('原始错误');
+        $error = new SchemaException('结构错误', 12, $cause);
+        self::assertSame(12, $error->getCode());
+        self::assertSame($cause, $error->getPrevious());
+        self::assertNull($error->sqlOffset);
     }
 }

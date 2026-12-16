@@ -28,9 +28,9 @@ final class TableDefinitionParser
         if ($s->peek() === '(') {
             return self::definitions($s->group());
         }
-        if (!$column && in_array(strtoupper($s->peek() ?? ''), [
+        if (!$column && $s->isWord(
             'PRIMARY', 'UNIQUE', 'KEY', 'INDEX', 'CHECK', 'FOREIGN', 'CONSTRAINT', 'FULLTEXT', 'SPATIAL',
-        ], true)) {
+        )) {
             $index = IndexParser::definition($s);
             return $index === null ? [] : [$index];
         }

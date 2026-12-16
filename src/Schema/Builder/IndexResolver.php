@@ -144,18 +144,18 @@ final class IndexResolver
         $previous = $this->indexes;
         $this->indexes = [];
         foreach ($previous as $key => $index) {
-            $bound = $index->bind($targets, $replaced);
+            $bound = IndexBinder::bind($index, $targets, $replaced);
             if ($bound !== null) {
                 $name = $this->indexNames[strtolower((string) $key)] ?? (string) $key;
                 $this->install($name, $bound, $index->implicit);
             }
         }
         foreach ($this->additions as [$name, $index]) {
-            $this->install($name, $index->bind($final));
+            $this->install($name, IndexBinder::bind($index, $final));
         }
         foreach ($this->foreignKeys as [$name, $columns]) {
             if (!$this->covered($columns)) {
-                $this->install($name, (new Index(false, $columns))->bind($final), true);
+                $this->install($name, IndexBinder::bind(new Index(false, $columns), $final), true);
             }
         }
         foreach ($this->indexes as $key => $index) {

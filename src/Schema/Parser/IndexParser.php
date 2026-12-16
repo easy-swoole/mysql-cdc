@@ -13,13 +13,34 @@ use EasySwoole\MysqlCdc\Schema\Statement\IndexDefinition;
 /** @internal 索引快照与 information_schema.STATISTICS 一致，函数键的 COLUMN_NAME 为 NULL。 */
 final class IndexParser
 {
+    /**
+     * 只读取 SHOW CREATE TABLE 的索引声明，跳过列定义、约束和表选项。
+     * @return \Generator<string, IndexDefinition>
+     */
+    public static function fromShowCreate(string $ddl, int $version): \Generator
+    {
+        $s = Lexer::scan($ddl, $version);
+        $s->expect('CREATE');
+        $s->expect('TABLE');
+        $s->qualifiedName();
+        $body = $s->group();
+        do {
+            $clause = $body->clause();
+            if ($clause->isWord('PRIMARY', 'KEY', 'UNIQUE', 'FULLTEXT', 'SPATIAL')) {
+                $index = self::definition($clause)->subject;
+                yield $index->name => $index;
+            }
+        } while ($body->take(','));
+        $body->finish();
+    }
+
     public static function definition(TokenStream $s): ?AlterOperation
     {
         $constraint = null;
         $optional = false;
         if ($s->take('CONSTRAINT')) {
             $optional = $s->ifExists(true);
-            if (!in_array(strtoupper($s->peek() ?? ''), ['PRIMARY','UNIQUE','CHECK','FOREIGN'], true)) {
+            if (!$s->isWord('PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN')) {
                 $constraint = $s->identifier();
             }
         }
@@ -46,8 +67,8 @@ final class IndexParser
         $fulltext = $s->take('FULLTEXT');
         if ($primary) {
             $s->expect('KEY');
-        } elseif (!$s->take('KEY') && !$s->take('INDEX') && !$unique && !$spatial && !$fulltext) {
-            throw new SchemaException('不支持的约束定义');
+        } elseif (!$s->takeAny('KEY', 'INDEX') && !$unique && !$spatial && !$fulltext) {
+            throw $s->error('不支持的约束定义');
         }
         $optional = $s->ifExists(true) || $optional;
         $name = $s->peek() === '(' || $s->starts('USING') ? $constraint : $s->identifier();
@@ -60,7 +81,7 @@ final class IndexParser
 
     public static function check(TokenStream $s): void
     {
-        $s->group();
+        $s->skipGroup();
         if ($s->take('NOT')) {
             $s->expect('ENFORCED');
         } else {
@@ -72,7 +93,7 @@ final class IndexParser
     {
         $s->qualifiedName();
         if ($s->peek() === '(') {
-            $s->group();
+            $s->skipGroup();
         }
         if ($s->take('MATCH')) {
             $s->identifier();
@@ -98,12 +119,13 @@ final class IndexParser
         if (!$s->take('USING')) {
             return null;
         }
+        $offset = $s->sqlOffset();
         $name = strtoupper($s->identifier());
         return match ($name) {
             'HASH' => IndexType::HASH,
             'BTREE' => IndexType::BTREE,
             'RTREE' => IndexType::SPATIAL,
-            default => throw new SchemaException("不支持的索引算法：{$name}"),
+            default => throw new SchemaException("不支持的索引算法：{$name}", sqlOffset: $offset),
         };
     }
 
@@ -120,25 +142,21 @@ final class IndexParser
         do {
             $i = count($columns);
             if ($group->peek() === '(') {
+                $offset = $group->sqlOffset();
                 if ($group->group()->peek() === null || $name === 'PRIMARY') {
-                    throw new SchemaException('非法函数索引');
+                    throw new SchemaException('非法函数索引', sqlOffset: $offset);
                 }
                 $columns[] = null;
             } else {
                 $columns[] = $group->qualifiedName();
                 if ($group->peek() === '(') {
                     $part = $group->group();
-                    $length = $part->next();
-                    if (!preg_match('/^[1-9][0-9]*$/D', $length)) {
-                        throw new SchemaException('非法索引前缀长度');
-                    }
+                    $length = $part->uint(positive: true, message: '非法索引前缀长度');
                     $part->finish();
-                    $prefixes[$i] = (int) $length;
+                    $prefixes[$i] = $length;
                 }
             }
-            if (!$group->take('DESC')) {
-                $group->take('ASC');
-            }
+            $group->takeAny('DESC', 'ASC');
         } while ($group->take(','));
         $group->finish();
         // 列表后的 USING 优先于列表前的声明。
@@ -153,7 +171,7 @@ final class IndexParser
     {
         $algorithm = null;
         while ($s->peek() !== null && $s->peek() !== ',') {
-            if ($s->take('VISIBLE') || $s->take('INVISIBLE')) {
+            if ($s->takeAny('VISIBLE', 'INVISIBLE')) {
                 continue;
             }
             if ($s->starts('USING')) {
@@ -162,9 +180,9 @@ final class IndexParser
             }
             if ($s->take('WITH')) {
                 $s->expect('PARSER');
-            } elseif (!$s->take('KEY_BLOCK_SIZE') && !$s->take('COMMENT')
-                && !$s->take('ENGINE_ATTRIBUTE') && !$s->take('SECONDARY_ENGINE_ATTRIBUTE')
-                && !$s->take('ALGORITHM') && !$s->take('LOCK')) {
+            } elseif (!$s->takeAny(
+                'KEY_BLOCK_SIZE', 'COMMENT', 'ENGINE_ATTRIBUTE', 'SECONDARY_ENGINE_ATTRIBUTE', 'ALGORITHM', 'LOCK',
+            )) {
                 break;
             }
             $s->take('=');
