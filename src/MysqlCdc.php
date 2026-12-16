@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -60,6 +62,20 @@ class MysqlCdc
      */
     public function events(StartupMode $mode = StartupMode::AUTO): \Generator
     {
+        return $this->stream($mode, false);
+    }
+
+    /**
+     * 从同一断点的结构和日志开始，按事件发生时的列名逐行读取订阅库。
+     * @return \Generator<int, NamedRow>
+     */
+    public function rows(StartupMode $mode = StartupMode::AUTO): \Generator
+    {
+        return $this->stream($mode, true);
+    }
+
+    private function stream(StartupMode $mode, bool $namedRows): \Generator
+    {
         $config = clone $this->config;
         $serverId = $config->getServerId();
         if ($serverId === null || $serverId < 1 || $serverId > 0xffffffff) {
@@ -69,7 +85,8 @@ class MysqlCdc
         $lock = $this->acquire($store);
         try {
             $checkpoint = Bootstrap::initialize($config, $store, $mode);
-            yield from (new ReplicationConnection($config))->events($checkpoint, $serverId);
+            $events = (new ReplicationConnection($config))->events($checkpoint, $serverId);
+            yield from ($namedRows ? (new SchemaDecoder($checkpoint))->decode($events) : $events);
         } finally {
             $this->release($lock);
         }

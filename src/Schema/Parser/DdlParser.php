@@ -24,7 +24,29 @@ final class DdlParser
 {
     public static function parse(string $sql, ?int $serverVersion = null, string $sqlMode = ''): DdlStatement
     {
-        $s = Lexer::scan($sql, $serverVersion, $sqlMode);
+        return self::statement(Lexer::scan($sql, $serverVersion, $sqlMode));
+    }
+
+    /** QUERY 还会记录事务控制语句及存储程序。按顶层关键字识别对象，不能匹配过程体内的 DDL。 */
+    public static function parseQuery(string $sql, ?int $serverVersion, string $sqlMode): ?DdlStatement
+    {
+        $s = Lexer::scan($sql, $serverVersion, $sqlMode, allowCompound: true);
+        if ($s->isWord('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'LOAD', 'WITH', 'CALL')) {
+            throw $s->error('不支持以语句形式记录的数据变更');
+        }
+        $head = clone $s;
+        $ddl = match (true) {
+            $head->take('CREATE') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX', 'UNIQUE', 'SPATIAL', 'FULLTEXT'),
+            $head->take('ALTER') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'IGNORE'),
+            $head->take('DROP') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX'),
+            $head->take('RENAME') => $head->isWord('TABLE', 'TABLES'),
+            default => $head->isWord('TRUNCATE'),
+        };
+        return $ddl ? self::statement($s) : null;
+    }
+
+    private static function statement(TokenStream $s): DdlStatement
+    {
         $statement = match (true) {
             $s->peek() === null && $s->skippedVersion => new SkippedStatement(),
             $s->take('CREATE') => self::create($s),

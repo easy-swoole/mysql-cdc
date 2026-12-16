@@ -1,6 +1,6 @@
 # easyswoole/mysql-cdc
 
-基于 Swoole 协程读取 MySQL binlog。当前支持首次订阅快照、断点恢复、基础事件解码、按列序号读取行值和独立的内存表结构仓库。事件流尚未自动应用 DDL，也未实现事务分发、下游确认及消费位点推进。
+基于 Swoole 协程读取 MySQL binlog。`events()` 提供实例级原始事件，`rows()` 按日志顺序在内存中应用 DDL，返回订阅库中带历史列名的行。当前支持首次快照和断点重读，尚未实现事务组装、事件分发、下游确认及消费位点推进。
 
 ## 运行
 
@@ -37,9 +37,35 @@ Swoole\Coroutine\run(static function (): void {
 ```
 
 - `initialize()` 可以单独调用，返回包含源实例 UUID、数据库名、日志文件、位置和有序列定义的 `Checkpoint`。通过 `$checkpoint->tables['orders']` 查看列定义，`$checkpoint->schemaMetadata['tables']['orders']` 查看表引擎、排序规则与索引。首次订阅不读取已有业务行。
-- `events()` 从开始迭代时自动初始化。它读取整个实例的事件，包含其他库的事件、轮转、格式描述和心跳。`database` 只限定采集表结构的范围。事件的 `raw` 保留完整 binlog 事件字节，包含源端附加的校验码。交付前会检查事件长度，在 CRC32 模式下还会校验事件内容。
+- `events()` 从开始迭代时自动初始化。它读取整个实例的事件，包含其他库的事件、轮转、格式描述和心跳。对于 `events()`，`database` 只限定采集表结构的范围。事件的 `raw` 保留完整 binlog 事件字节，包含源端附加的校验码。交付前会检查事件长度，在 CRC32 模式下还会校验事件内容。
 - 事件头的 `nextPosition` 可能为零，不能单独作为断点。当前读取不写回消费进度，重新调用会从同一初始断点重读。应用不能使用初始列定义直接映射后续 DDL 之后的行。
 - 连接或读取出错时异常向上传递。结束迭代时应释放生成器以关闭复制连接。
+
+## 按事件发生时的列名读取
+
+在上面的协程中，可将 `events()` 循环替换为以下代码。首次迭代 `rows()` 会加载或创建断点。
+
+```php
+foreach ($cdc->rows() as $row) {
+    printf("%s.%s %s\n", $row->database, $row->table, $row->event->type->name);
+    var_dump($row->before, $row->after);
+}
+```
+
+每次迭代返回一个 `Binlog\Data\NamedRow`。`event` 是原行事件，`schema` 是这次表映射使用的 `Schema\Table`。前后镜像用列名作键，保留 SQL NULL，未记录的列没有键。一个行事件可能产生多行。读取行时尚未等待事务提交，不能据此确认消费进度。
+
+例如初始结构为 `(id INT, a INT, b INT)`。停机期间依次执行以下操作，恢复时即使源表已经改名，仍按原顺序重放。
+
+| 操作 | 读取结果 |
+|---|---|
+| `INSERT INTO t VALUES (1, 10, 20)` | `after` 为 `['id' => 1, 'a' => 10, 'b' => 20]` |
+| `ALTER TABLE t MODIFY b INT AFTER id` | 更新内存中的列顺序，不产生行 |
+| `UPDATE t SET a = 11 WHERE id = 1` | `after` 为 `['id' => 1, 'b' => 20, 'a' => 11]` |
+| `RENAME TABLE t TO archived` | 后续使用新表名，已返回行保留原表结构 |
+
+- `Binlog\SchemaDecoder` 每次从同一断点的 `SchemaRepository::fromCheckpoint()` 开始，按文件的格式描述、QUERY 的 SQL_MODE 和默认库解释 DDL。限定库名优先，其他库的行不会返回。每次 TABLE_MAP 绑定当时的结构，轮转时清除表 ID 映射并保留已演进的结构。离线调用 `(new SchemaDecoder($checkpoint))->decode($events)` 需要传入从断点开始的完整事件序列。
+- 日志必须保留从断点起的所有相关变更。非 ASCII 的 DDL 需要 UTF-8 客户端字符集。缺失历史表、映射不一致、无法解析相关表结构、跨订阅边界迁表、局部 JSON 更新或压缩事务等情况会抛出 `BinlogException`。表结构异常包含日志文件、事件类型和下一位置。DDL 在解析成功后才按库筛选，无法判定归属时也会停止。
+- `rows()` 仅返回行镜像。`TRUNCATE`、分区操作等 DDL 不会合成逐行删除。结束后丢弃内存变化，重启从 SQLite 保存的原位点及结构重新演进，不会查询当前表来补历史列名。
 
 ## Binlog 事件解码
 
@@ -114,7 +140,7 @@ foreach (file('tests/fixtures/binlog/fields80-minimal.hex', FILE_IGNORE_NEW_LINE
 
 ## 启动和恢复
 
-`initialize()` 和 `events()` 都接受 `EasySwoole\MysqlCdc\StartupMode`，默认使用 `AUTO`。只读事件时可以直接迭代 `events()`。
+`initialize()`、`events()` 和 `rows()` 都接受 `EasySwoole\MysqlCdc\StartupMode`，默认使用 `AUTO`。只读事件时可以直接迭代 `events()`。
 
 | 模式 | 无断点 | 断点有效 | 日志缺失、源端变化或快照无效 |
 |---|---|---|---|
@@ -131,7 +157,7 @@ foreach (file('tests/fixtures/binlog/fields80-minimal.hex', FILE_IGNORE_NEW_LINE
 
 ### 防止重复启动
 
-每个订阅使用固定的本机 SQLite 路径，启用 WAL，目录需允许创建辅助文件。`events()` 首次迭代时独占 `<sqlitePath>.lock`。同一实例、其他协程或独立进程并发启动同一订阅、初始化或清空时，会抛出 `Exception\SubscriptionLockedException`。此时仍能通过 `getCheckpoint()` 查询断点。独立订阅请分别配置 `sqlitePath` 和 `serverId`。
+每个订阅使用固定的本机 SQLite 路径，启用 WAL，目录需允许创建辅助文件。`events()` 和 `rows()` 首次迭代时独占 `<sqlitePath>.lock`。同一实例、其他协程或独立进程并发启动同一订阅、初始化或清空时，会抛出 `Exception\SubscriptionLockedException`。此时仍能通过 `getCheckpoint()` 查询断点。独立订阅请分别配置 `sqlitePath` 和 `serverId`。
 
 在自定义进程启动后再开始迭代。若保留了生成器变量，提前退出循环后应在 `finally` 中 `unset($stream)` 并释放其他引用。最后一个持锁文件描述符关闭后，其他进程就能接管。不要删除 `.lock` 文件，也不要在持锁期间派生继承该句柄的子进程。
 
@@ -196,7 +222,7 @@ $copy->load('shop', $snapshot['tables'], $snapshot['metadata']);
 - 空仓库未指定库排序规则时采用 `utf8mb4_0900_ai_ci`。从断点启动时使用采集的库和表默认排序规则。对本地解析时推导出的外键隐式索引，快照会保存其来源。初始快照无法判断存量索引是否曾由外键隐式创建。
 - 生成列保留虚拟或存储属性。常见算术、字符串和 JSON 表达式可规范化。对于超出格式化范围的表达式，保留括号内的 SQL 文本并将 `attributes->expressionNormalized` 设为 `false`，快照用表级 `rawExpressions` 记录对应列名。函数索引的表达式位置以 `null` 保留。解析器不保存默认值内容、检查约束表达式、索引方向或分区边界。涉及 SJIS 等字符集的十六进制枚举成员需要 `ext-iconv`，无法转换时会拒绝该语句。
 - 原始 `CREATE TABLE ... SELECT` 缺少结果列定义时拒绝应用。可处理 ROW 日志中带完整列定义、结尾为 `START TRANSACTION` 的建表事件。清空、交换、删除分区可能改变行数据，结构仓库只负责结构变化。请勿用它校验任意 SQL 的合法性。
-- `snapshot()` 只导出内存状态。运行 `apply()` 不会修改 SQLite 或确认消费位点，历史版本持久化和 QueryEvent 自动分发尚未接入。
+- `snapshot()` 只导出内存状态。运行 `apply()` 不会修改 SQLite 或确认消费位点，`rows()` 重放的结构变化也不会单独持久化。
 
 ## 网络协议压缩
 
@@ -227,6 +253,8 @@ composer test:unit
 vendor/bin/phpunit --testsuite unit --filter 'EventTest|BinlogStreamTest'
 # 离线验证字段值、空值位图和异常输入
 vendor/bin/phpunit tests/Unit/RowDecoderTest.php
+# 离线验证 DDL 顺序、跨库范围、表映射和历史列名
+vendor/bin/phpunit tests/Unit/SchemaDecoderTest.php
 # 只运行内存表结构的离线测试
 vendor/bin/phpunit --testsuite unit --group ddl
 
@@ -241,6 +269,8 @@ vendor/bin/phpunit tests/Unit/Schema/DdlRegressionTest.php --filter '本地/'
 vendor/bin/phpunit tests/Integration/ReplicationTest.php
 # 在隔离实例逐组写入字段，核对插入、更新和删除的行镜像
 vendor/bin/phpunit tests/Integration/RowDecoderTest.php
+# 在隔离实例验证停机改表、日志轮转、中断重读和跨库迁表停止
+vendor/bin/phpunit tests/Integration/SchemaDecoderTest.php
 # 只运行结构对照，连接下方说明中的隔离 MySQL
 vendor/bin/phpunit --testsuite integration --group ddl
 # 单独验证首次采集、SQLite 重载和改表后的索引类型
@@ -259,7 +289,7 @@ vendor/bin/phpunit --testsuite unit --filter 'Maxwell/DDLIntegrationTest/testPKs
 
 Canal 和 Maxwell 的 DDL 输入和预期结果已随仓库提供。`composer test:unit` 默认运行全部离线用例，不需要上游仓库、Java 或 MySQL。用例名中的 `[拒绝]` 和 `[混合]` 表示包含预期抛出异常的输入。用例通过只表示行为符合记录的预期。覆盖范围、版本及已知差异见 [测试资源说明](tests/fixtures/README.md)。
 
-集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，测试连接需要能设置会话级 `binlog_rows_query_log_events`。测试分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
+集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，测试连接需要能设置会话级 `binlog_rows_query_log_events`。历史列名测试还会创建临时测试库并执行 `FLUSH BINARY LOGS` 轮转日志。测试分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
 
 ```sh
 export CDC_TEST_PASSWORD="$(openssl rand -hex 16)"

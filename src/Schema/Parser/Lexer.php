@@ -20,8 +20,9 @@ final class Lexer
         $this->ansi = isset($this->modes['ANSI_QUOTES']) || isset($this->modes['ANSI']);
     }
 
-    public static function scan(string $sql, ?int $version = null, string $sqlMode = ''): TokenStream
-    {
+    public static function scan(
+        string $sql, ?int $version = null, string $sqlMode = '', bool $allowCompound = false,
+    ): TokenStream {
         $lexer = new self($sql, $version, $sqlMode);
         $tokens = $lexer->tokens();
         $endOffset = strlen($sql);
@@ -29,7 +30,7 @@ final class Lexer
             $endOffset = array_pop($tokens)->offset;
         }
         foreach ($tokens as $token) {
-            if ($token->raw === ';') {
+            if (!$allowCompound && $token->raw === ';') {
                 throw new SchemaException('每次只能应用一条 DDL', sqlOffset: $token->offset);
             }
         }

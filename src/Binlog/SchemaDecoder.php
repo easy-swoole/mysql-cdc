@@ -1,0 +1,110 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Binlog;
+
+use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Schema\SchemaException;
+use Generator;
+
+/** 每次重放独立加载断点结构。DDL 与行事件共用一个按日志顺序前进的迭代器。 */
+final class SchemaDecoder
+{
+    public function __construct(private readonly Checkpoint $checkpoint)
+    {
+    }
+
+    /**
+     * @param iterable<Event> $events 从断点开始的完整事件流
+     * @return Generator<int, NamedRow>
+     */
+    public function decode(iterable $events): Generator
+    {
+        $schema = new SubscriptionSchema($this->checkpoint);
+        $file = $this->checkpoint->file;
+        $version = null;
+        $maps = [];
+        foreach ($events as $event) {
+            $data = $event->data;
+            try {
+                switch ($event->type) {
+                    case EventType::ROTATE:
+                        $file = $data->file;
+                        $version = null;
+                        $maps = [];
+                        break;
+                    case EventType::FORMAT_DESCRIPTION:
+                        if (!preg_match('/^(\d+)\.(\d+)\.(\d+)/', $data->serverVersion, $parts)) {
+                            throw new BinlogException("无法识别源版本：{$data->serverVersion}");
+                        }
+                        $version = $parts[1] * 10000 + $parts[2] * 100 + $parts[3];
+                        $maps = [];
+                        break;
+                    case EventType::QUERY:
+                        $maps = [];
+                        $schema->apply($data, $version);
+                        break;
+                    case EventType::TABLE_MAP:
+                        // 同一语句可以涉及多张表。保留外库映射，以区分未订阅和缺失的 ID。
+                        $table = $schema->table($data);
+                        $maps[$data->tableId] = $table === null ? null
+                            : [$data, $table, $table->getColumnNames(), new RowDecoder($data, $table)];
+                        break;
+                    case EventType::WRITE_ROWS:
+                    case EventType::UPDATE_ROWS:
+                    case EventType::DELETE_ROWS:
+                        if (!array_key_exists($data->tableId, $maps)) {
+                            throw new BinlogException("缺少表 ID {$data->tableId} 的 TABLE_MAP");
+                        }
+                        if ($maps[$data->tableId] !== null) {
+                            [$map, $table, $names, $decoder] = $maps[$data->tableId];
+                            foreach ($decoder->decode($event) as $row) {
+                                yield new NamedRow($map->database, $map->table, $table, $event,
+                                    self::named($row->before, $names), self::named($row->after, $names));
+                            }
+                        }
+                        if ($data->flags & 1) { // STMT_END_F
+                            $maps = [];
+                        }
+                        break;
+                    case EventType::XID:
+                    case EventType::GTID:
+                    case EventType::GTID_TAGGED:
+                    case EventType::ANONYMOUS_GTID:
+                    case EventType::STOP:
+                        $maps = [];
+                        break;
+                    case EventType::HEARTBEAT:
+                    case EventType::HEARTBEAT_V2:
+                    case EventType::PREVIOUS_GTIDS:
+                    case EventType::ROWS_QUERY:
+                    case EventType::IGNORABLE:
+                    case EventType::TRANSACTION_CONTEXT:
+                    case EventType::VIEW_CHANGE:
+                    case EventType::XA_PREPARE:
+                        break;
+                    default:
+                        throw new BinlogException("不支持的行流事件类型：{$event->typeCode}");
+                }
+            } catch (SchemaException | BinlogException $error) {
+                throw new BinlogException("{$file} {$event->type->name} 下一位置 {$event->nextPosition}："
+                    . $error->getMessage(), 0, $error);
+            }
+        }
+    }
+
+    private static function named(?array $image, array $names): ?array
+    {
+        if ($image === null) {
+            return null;
+        }
+        $values = [];
+        foreach ($image as $index => $value) {
+            $values[$names[$index]] = $value;
+        }
+        return $values;
+    }
+}

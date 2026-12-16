@@ -1,0 +1,133 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Integration;
+
+use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
+use EasySwoole\Mysqli\Protocol\Connection;
+
+final class SchemaDecoderTest extends MySqlTestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->config->setDatabase('cdc_test');
+        $this->config->setServerId(19009);
+        $this->config->setTimeout(3.0);
+        $this->config->setSqlitePath(tempnam(sys_get_temp_dir(), 'cdc-history-'));
+    }
+
+    protected function tearDown(): void
+    {
+        $this->removeCheckpoint();
+    }
+
+    public function testResumeReplaysHistoricalNamesAcrossAlterRotateAndRecreate(): void
+    {
+        $this->runInCoroutine(function (): void {
+            $sql = new Connection($this->config);
+            $sql->connect();
+            $name = 'history_' . bin2hex(random_bytes(5));
+            $next = $name . '_new';
+            $other = 'outside_' . bin2hex(random_bytes(5));
+            try {
+                $sql->query("CREATE TABLE {$name} (id INT PRIMARY KEY, a INT, b INT)");
+                $sql->query("CREATE DATABASE {$other}");
+                $sql->query("CREATE TABLE {$other}.{$name} (a INT)");
+                $checkpoint = (new MysqlCdc($this->config))->initialize();
+
+                // 停机期间既有同类型列重排，又有增删列、表改名和同名重建。
+                $sql->query("INSERT INTO {$name} VALUES (1,10,20),(2,30,NULL)");
+                $sql->query("ALTER TABLE {$name} MODIFY b INT AFTER id");
+                $sql->query("UPDATE {$name} SET a=11 WHERE id=1");
+                $sql->query("USE {$other}");
+                $sql->query("ALTER TABLE {$name} ADD shadow INT");
+                $sql->query("INSERT INTO {$name} VALUES (8,9)");
+                $sql->query("SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES,REAL_AS_FLOAT'");
+                $sql->query("ALTER TABLE cdc_test.{$name} RENAME COLUMN a TO \"金额\",
+                    ADD state ENUM('x','a\\nb') AFTER id, ADD rate REAL");
+                $sql->query("UPDATE cdc_test.{$name} SET state='a\\nb', rate=1.5 WHERE id=1");
+                $sql->query('FLUSH BINARY LOGS');
+                $sql->query("ALTER TABLE cdc_test.{$name} DROP COLUMN b");
+                $sql->query("RENAME TABLE cdc_test.{$name} TO cdc_test.{$next}");
+                $sql->query("DELETE FROM cdc_test.{$next} WHERE id=1");
+                $sql->query("DROP TABLE cdc_test.{$next}");
+                $sql->query("CREATE TABLE cdc_test.{$next} (latest INT PRIMARY KEY)");
+                $sql->query("INSERT INTO cdc_test.{$next} VALUES (42)");
+
+                $one = ['id' => 1, 'a' => 10, 'b' => 20];
+                $two = ['id' => 2, 'a' => 30, 'b' => null];
+                $before = ['id' => 1, 'b' => 20, 'a' => 10];
+                $after = ['id' => 1, 'b' => 20, 'a' => 11];
+                $added = ['id' => 1, 'state' => null, 'b' => 20, '金额' => 11, 'rate' => null];
+                $changed = ['id' => 1, 'state' => 'a\nb', 'b' => 20, '金额' => 11, 'rate' => 1.5];
+                $deleted = ['id' => 1, 'state' => 'a\nb', '金额' => 11, 'rate' => 1.5];
+                $expected = [
+                    [$name, EventType::WRITE_ROWS, null, $one],
+                    [$name, EventType::WRITE_ROWS, null, $two],
+                    [$name, EventType::UPDATE_ROWS, $before, $after],
+                    [$name, EventType::UPDATE_ROWS, $added, $changed],
+                    [$next, EventType::DELETE_ROWS, $deleted, null],
+                    [$next, EventType::WRITE_ROWS, null, ['latest' => 42]],
+                ];
+                // 在读过两次改表后中断，重新打开 SQLite 仍须从最初的列顺序开始。
+                foreach ([4, 6] as $limit) {
+                    $cdc = new MysqlCdc($this->config);
+                    $actual = [];
+                    foreach ($cdc->rows(StartupMode::RESUME) as $i => $row) {
+                        self::assertSame('cdc_test', $row->database);
+                        $actual[] = [$row->table, $row->event->type, $row->before, $row->after];
+                        self::assertSame($expected[$i], $actual[$i]);
+                        if ($i === 0) {
+                            $original = $row->schema;
+                        }
+                        if (count($actual) === $limit) {
+                            break;
+                        }
+                    }
+                    self::assertCount($limit, $actual);
+                    self::assertSame(['id', 'a', 'b'], $original->getColumnNames());
+                    self::assertEquals($checkpoint, $cdc->getCheckpoint());
+                }
+            } finally {
+                $sql->query("DROP TABLE IF EXISTS cdc_test.{$name}, cdc_test.{$next}");
+                $sql->query("DROP DATABASE IF EXISTS {$other}");
+                $sql->close();
+            }
+        });
+    }
+
+    public function testCrossDatabaseImportStopsAndReleasesSubscription(): void
+    {
+        $this->runInCoroutine(function (): void {
+            $sql = new Connection($this->config);
+            $sql->connect();
+            $name = 'import_' . bin2hex(random_bytes(5));
+            $other = 'outside_' . bin2hex(random_bytes(5));
+            try {
+                $sql->query("CREATE DATABASE {$other}");
+                $sql->query("CREATE TABLE {$other}.{$name} (id INT PRIMARY KEY)");
+                $cdc = new MysqlCdc($this->config);
+                $checkpoint = $cdc->initialize();
+                $sql->query("RENAME TABLE {$other}.{$name} TO cdc_test.{$name}");
+                $sql->query("INSERT INTO {$name} VALUES (1)");
+                try {
+                    $cdc->rows()->current();
+                    self::fail('缺少源表历史结构时不应交付后续行');
+                } catch (BinlogException $error) {
+                    self::assertStringContainsString('跨订阅库', $error->getMessage());
+                }
+                self::assertEquals($checkpoint, $cdc->initialize(StartupMode::RESUME));
+            } finally {
+                $sql->query("DROP TABLE IF EXISTS {$name}");
+                $sql->query("DROP DATABASE IF EXISTS {$other}");
+                $sql->close();
+            }
+        });
+    }
+}
