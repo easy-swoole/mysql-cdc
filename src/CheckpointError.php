@@ -13,5 +13,7 @@ enum CheckpointError
     case BINLOG_PURGED;
     case INVALID_POSITION;
     case INVALID_SCHEMA;
+    case XA_NOT_FOUND;
+    case INVALID_XA;
     case STORAGE_ERROR;
 }

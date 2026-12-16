@@ -17,6 +17,12 @@
 - [EventTest](../Unit/EventTest.php) 参考 [Canal QueryLogEventTest](https://github.com/alibaba/canal/blob/89ce385dd94a8d48bf5916ed914b8be67da2e172/dbsync/src/test/java/com/taobao/tddl/dbsync/binlog/event/QueryLogEventTest.java) 的标准状态变量、中文表名和截断边界。私有协议扩展不在支持范围。
 - [ReplicationTest](../Integration/ReplicationTest.php) 参考 [Maxwell BinlogConnectorReplicatorTest](https://github.com/zendesk/maxwell/blob/ee01abdf6463f1eeb887df60e72166bf6d6ede2c/src/test/java/com/zendesk/maxwell/replication/BinlogConnectorReplicatorTest.java) 的跨表事务场景。读到第一张表的写入事件后释放生成器，按文件位点重新打开流，核对事务标识、语句、表映射和 XID。此用例不测试自动重连、GTID 定位或事务级投递。
 
+## 带标签 GTID 和 XA
+
+[离线测试](../Unit/XaTest.php) 使用三份各含 40 个事件的真实复制流。`xa80-anonymous.hex` 来自 MySQL 8.0.46，匿名事务及 CRC32。`xa84-tagged.hex`、`xa84-tagged-crc32.hex` 来自 MySQL 8.4.13，均开启 GTID 并使用 `order_1` 标签，校验分别为 NONE 和 CRC32。每组包含两阶段准备、单阶段提交、普通事务和日志轮转，随后回滚一个分支并提交另一个分支。`gtid84-max.hex` 单独保留 8.4 的极值事件，使用 32 字符标签和事务序号 `9223372036854775806`。
+
+[集成测试](../Integration/XaTest.php) 在隔离实例中验证 32 个待决分支交错提交与回滚、进程强杀重读、位点更新失败，以及回调遇到 1205 锁等待超时和 1213 死锁时的恢复行为。
+
 ## 行事件字段
 
 `fields80-minimal.hex` 和 `fields84-full.hex` 分别采自 MySQL 8.0.46（MINIMAL）和 8.4.13（FULL）。两者均使用 CRC32 和完整行镜像，文件名中的模式指 `binlog_row_metadata`。每份只截取三对 TABLE_MAP 与行事件，对应插入、将 `b` 从 4000000000 更新为 2、删除。

@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Binlog\Data\Rotate;
 use EasySwoole\MysqlCdc\Binlog\Data\Rows;
 use EasySwoole\MysqlCdc\Binlog\Data\RowsQuery;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
+use EasySwoole\MysqlCdc\Binlog\Data\XaPrepare;
 use EasySwoole\MysqlCdc\Binlog\Data\Xid;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\Mysqli\Exception\ProtocolException;
@@ -80,6 +81,8 @@ final class EventDecoder
             EventType::STOP => $body->remaining() ? throw new BinlogException('STOP 事件体应为空') : null,
             EventType::XID => $body->remaining() === 8
                 ? new Xid($body->uint64()) : throw new BinlogException('XID 事件长度无效'),
+            EventType::GTID_TAGGED => Gtid::tagged($body),
+            EventType::XA_PREPARE => XaPrepare::decode($body),
             EventType::GTID, EventType::ANONYMOUS_GTID => Gtid::decode($body, $type === EventType::ANONYMOUS_GTID),
             EventType::QUERY => Query::decode($body),
             EventType::ROWS_QUERY => $this->rowsQuery($body),

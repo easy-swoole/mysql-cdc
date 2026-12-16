@@ -1,0 +1,444 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Integration;
+
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\EventType;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
+use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\Mysqli\Exception\Exception as MySqlException;
+use EasySwoole\Mysqli\Protocol\Connection;
+use PDO;
+use RuntimeException;
+use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
+
+final class XaTest extends MySqlTestCase
+{
+    private Connection $sql;
+    private MysqlCdc $cdc;
+    private string $table;
+    private string $a;
+    private string $b;
+    private ?string $prefix = null;
+    private array $pending = [];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->config->setDatabase('cdc_test');
+        $this->config->setServerId(19012);
+        $this->config->setTimeout(3.0);
+        $this->config->setSqlitePath(tempnam(sys_get_temp_dir(), 'cdc-xa-'));
+    }
+
+    protected function tearDown(): void
+    {
+        $this->removeCheckpoint();
+    }
+
+    private function runXa(callable $test): void
+    {
+        $this->runInCoroutine(function () use ($test): void {
+            $sql = $this->sql = new Connection($this->config);
+            $sql->connect();
+            $name = bin2hex(random_bytes(6));
+            $this->table = "xa_{$name}";
+            $this->a = "X'00{$name}',X'ff01',456";
+            $this->b = "X'00{$name}',X'ff02',456";
+            $this->cdc = new MysqlCdc($this->config);
+            try {
+                $sql->query("CREATE TABLE {$this->table} (id INT PRIMARY KEY, v VARBINARY(30)) ENGINE=InnoDB");
+                $sql->query("SET SESSION binlog_rows_query_log_events=ON");
+                $source = $sql->query('SELECT @@server_uuid AS uuid, @@gtid_mode AS mode, VERSION() AS version')[0];
+                if ($source['mode'] === 'ON' && version_compare($source['version'], '8.4', '>=')) {
+                    $sql->query("SET SESSION gtid_next='AUTOMATIC:Branch_{$name}'");
+                    $this->prefix = "{$source['uuid']}:branch_{$name}:";
+                }
+                $test();
+            } finally {
+                foreach (array_keys($this->pending) as $id) {
+                    $sql->query("XA ROLLBACK {$id}");
+                }
+                $sql->query("DROP TABLE IF EXISTS {$this->table}");
+                $sql->close();
+            }
+        });
+    }
+
+    private function prepare(string $id, int $value, bool $onePhase = false): void
+    {
+        $this->sql->query("XA START {$id}");
+        $this->sql->query("INSERT INTO {$this->table} VALUES ({$value}, X'00ff01')");
+        $this->sql->query("XA END {$id}");
+        if ($onePhase) {
+            $this->sql->query("XA COMMIT {$id} ONE PHASE");
+        } else {
+            $this->sql->query("XA PREPARE {$id}");
+            $this->pending[$id] = true;
+        }
+    }
+
+    private function resolve(string $id, bool $commit): void
+    {
+        $action = $commit ? 'COMMIT' : 'ROLLBACK';
+        $this->sql->query("XA {$action} {$id}");
+        unset($this->pending[$id]);
+    }
+
+    private function local(): PDO
+    {
+        return new PDO('sqlite:' . $this->config->getSqlitePath());
+    }
+
+    private function savedIds(): array
+    {
+        return $this->local()->query('SELECT xid FROM cdc_xa_transaction ORDER BY xid')->fetchAll(PDO::FETCH_COLUMN);
+    }
+
+    private function nextTransaction(): Transaction
+    {
+        $this->cdc->subscribe(function (Transaction $tx) use (&$received): void {
+            $received = $tx;
+            $this->cdc->stop();
+        }, StartupMode::RESUME);
+        self::assertSame($received->getEndPosition(), $this->cdc->getCheckpoint()->position);
+        return $received;
+    }
+
+    /** 子进程确认普通事务后保持读取，父进程观察 SQLite 的真实提交再发送 SIGKILL。 */
+    public function testKillAfterLaterTransactionThenCommitAcrossRotation(): void
+    {
+        $this->runXa(function (): void {
+            $initial = $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2,NULL)");
+            $worker = <<<'PHP'
+require 'vendor/autoload.php';
+Swoole\Coroutine\run(function () use ($argv) {
+    $config = new EasySwoole\MysqlCdc\Config(json_decode($argv[1], true));
+    $config->setPassword((string) getenv('CDC_TEST_PASSWORD'));
+    $cdc = new EasySwoole\MysqlCdc\MysqlCdc($config);
+    $cdc->subscribe(function ($tx) {
+        echo json_encode([$tx->getEvents()[0]->getAfter()['id'], $tx->getEndPosition(), $tx->getGtid()]), "\n";
+    }, EasySwoole\MysqlCdc\StartupMode::RESUME);
+});
+PHP;
+            $config = [
+                'host' => '127.0.0.1', 'user' => 'root', 'database' => 'cdc_test', 'serverId' => 19013,
+                'port' => $this->config->getPort(), 'sqlitePath' => $this->config->getSqlitePath(),
+            ];
+            if (getenv('CDC_TEST_CA_FILE')) {
+                $config['tlsMode'] = 'verify_ca';
+                $config['tlsCaFile'] = getenv('CDC_TEST_CA_FILE');
+            }
+            $child = proc_open([PHP_BINARY, '-r', $worker, json_encode($config, JSON_THROW_ON_ERROR)],
+                [1 => ['pipe', 'w']], $pipes, dirname(__DIR__, 2));
+            self::assertIsResource($child);
+            try {
+                stream_set_timeout($pipes[1], 8);
+                [$id, $end, $gtid] = json_decode((string) fgets($pipes[1]), true, 512, JSON_THROW_ON_ERROR);
+                self::assertSame(2, $id);
+                if ($this->prefix !== null) {
+                    self::assertSame($this->prefix . '2', $gtid);
+                }
+                $deadline = microtime(true) + 5;
+                while ($this->cdc->getCheckpoint()->position !== $end && microtime(true) < $deadline) {
+                    \Swoole\Coroutine::sleep(0.01);
+                }
+                self::assertSame($end, $this->cdc->getCheckpoint()->position);
+            } finally {
+                proc_terminate($child, 9);
+                fclose($pipes[1]);
+                proc_close($child);
+            }
+            self::assertSame([$this->a], $this->savedIds());
+            self::assertSame($end, $this->cdc->getCheckpoint()->position);
+            $this->sql->query('FLUSH BINARY LOGS');
+            $this->resolve($this->a, true);
+            $tx = $this->nextTransaction();
+            self::assertTrue($tx->isXa());
+            self::assertSame($this->a, $tx->getXaId());
+            self::assertNotSame($initial->file, $tx->getBinlogFile());
+            if ($this->prefix !== null) {
+                self::assertSame($this->prefix . '1', $tx->getPrepareGtid());
+                self::assertSame($this->prefix . '3', $tx->getGtid());
+            }
+            $row = $tx->getEvents()[0];
+            self::assertSame(['id' => 1, 'v' => "\0\xff\x01"], $row->getAfter());
+            self::assertSame(['id'], $row->getPrimaryKey());
+            self::assertStringContainsString("INSERT INTO {$this->table}", $row->getSql());
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    public function testPreparedMultiStatementRowsKeepSqlTypesAndOrder(): void
+    {
+        $this->runXa(function (): void {
+            $this->cdc->initialize();
+            $this->sql->query("XA START {$this->a}");
+            $insert = "INSERT INTO {$this->table} VALUES (1,X'ff00'),(2,NULL)";
+            $update = "UPDATE {$this->table} SET v=X'00ff' WHERE id=1";
+            $delete = "DELETE FROM {$this->table} WHERE id=2";
+            foreach ([$insert, $update, $delete] as $statement) {
+                $this->sql->query($statement);
+            }
+            $this->sql->query("XA END {$this->a}");
+            $this->sql->query("XA PREPARE {$this->a}");
+            $this->pending[$this->a] = true;
+            $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
+            self::assertFalse($this->nextTransaction()->isXa());
+            $this->resolve($this->a, true);
+            $events = $this->nextTransaction()->getEvents();
+            self::assertSame([$insert, $insert, $update, $delete], array_map(fn($e) => $e->getSql(), $events));
+            self::assertSame([EventType::INSERT, EventType::INSERT, EventType::UPDATE, EventType::DELETE],
+                array_map(fn($e) => $e->getType(), $events));
+            self::assertSame(['id' => 1, 'v' => "\xff\0"], $events[2]->getBefore());
+            self::assertSame(['id' => 1, 'v' => "\0\xff"], $events[2]->getAfter());
+            self::assertSame(['id' => 2, 'v' => null], $events[3]->getBefore());
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    public function testInterleavedRollbackAndOnePhase(): void
+    {
+        $this->runXa(function (): void {
+            $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->prepare($this->b, 2);
+            $this->prepare("X'61',X'',0", 3, true);
+            $this->resolve($this->b, false);
+            $this->resolve($this->a, true);
+            $one = $this->nextTransaction();
+            self::assertSame("X'61',X'',0", $one->getXaId());
+            self::assertNull($one->getPrepareGtid());
+            self::assertSame(3, $one->getEvents()[0]->getAfter()['id']);
+            self::assertSame([$this->a, $this->b], $this->savedIds());
+            $tx = $this->nextTransaction();
+            self::assertSame($this->a, $tx->getXaId());
+            self::assertSame(1, $tx->getEvents()[0]->getAfter()['id']);
+            self::assertSame([], $this->savedIds());
+            self::assertSame([1, 3], array_map('intval', array_column(
+                $this->sql->query("SELECT id FROM {$this->table} ORDER BY id"), 'id')));
+        });
+    }
+
+    /** 回调失败、保存 PREPARE 失败和确认 COMMIT 失败均应能重试，不能提前丢弃分支。 */
+    public function testPrepareAndCommitAreAtomicWithCheckpoint(): void
+    {
+        $this->runXa(function (): void {
+            $initial = $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->resolve($this->a, true);
+            $db = $this->local();
+            $trigger = "CREATE TRIGGER fail_ack AFTER UPDATE ON cdc_checkpoint
+                BEGIN SELECT RAISE(ABORT, '模拟位点提交失败'); END";
+            $db->exec($trigger);
+            try {
+                $this->cdc->subscribe(static function (): void {
+                    self::fail('准备段不能回调');
+                });
+                self::fail('PREPARE 的写入应当失败');
+            } catch (CheckpointException $error) {
+                self::assertStringContainsString('模拟位点提交失败', $error->getMessage());
+            }
+            self::assertSame([], $this->savedIds());
+            self::assertEquals($initial, $this->cdc->getCheckpoint());
+            $db->exec('DROP TRIGGER fail_ack');
+
+            $failure = new RuntimeException('下游失败');
+            try {
+                $this->cdc->subscribe(function (Transaction $tx) use ($db, $failure, &$failed): void {
+                    $failed = $tx;
+                    // 回调期间另一连接可以获得写锁，CDC 不应跨回调持有 SQLite 事务。
+                    $db->exec('BEGIN IMMEDIATE');
+                    $db->exec('ROLLBACK');
+                    throw $failure;
+                });
+                self::fail('回调应当失败');
+            } catch (RuntimeException $error) {
+                self::assertSame($failure, $error);
+            }
+            $prepared = $this->cdc->getCheckpoint();
+            self::assertSame($failed->getStartPosition(), $prepared->position);
+            self::assertSame([$this->a], $this->savedIds());
+
+            $db->exec($trigger);
+            try {
+                $this->nextTransaction();
+                self::fail('COMMIT 的位点提交应当失败');
+            } catch (CheckpointException $error) {
+                self::assertStringContainsString('模拟位点提交失败', $error->getMessage());
+            }
+            self::assertEquals($prepared, $this->cdc->getCheckpoint());
+            self::assertSame([$this->a], $this->savedIds());
+            $db->exec('DROP TRIGGER fail_ack');
+            self::assertEquals($failed, $this->nextTransaction());
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    public function testSourceLockWaitInCallbackLeavesPreviousPrepareRecoverable(): void
+    {
+        $this->runXa(function (): void {
+            $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
+            $blocked = new Connection($this->config);
+            $blocked->connect();
+            try {
+                $blocked->query('SET SESSION innodb_lock_wait_timeout=1');
+                $this->cdc->subscribe(function (Transaction $tx) use ($blocked, &$start): void {
+                    self::assertSame(2, $tx->getEvents()[0]->getAfter()['id']);
+                    $start = $tx->getStartPosition();
+                    // 模拟下游反查源库中被待决 XA 持锁的行。锁超时必须向上传递。
+                    $blocked->query("SELECT * FROM {$this->table} WHERE id=1 FOR UPDATE");
+                    self::fail('源库应该仍持有 XA 行锁');
+                });
+            } catch (MySqlException $error) {
+                self::assertSame(1205, $error->getCode());
+            } finally {
+                $blocked->close();
+            }
+            self::assertSame($start, $this->cdc->getCheckpoint()->position);
+            self::assertSame([$this->a], $this->savedIds());
+            $this->resolve($this->a, true);
+            self::assertSame(2, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            self::assertSame(1, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    /** 两条独立连接反向申请行锁，确保回调抛出真实的 InnoDB 死锁异常。 */
+    public function testCallbackDeadlockVictimCanRetryWhileXaIsPending(): void
+    {
+        $this->runXa(function (): void {
+            $this->sql->query("INSERT INTO {$this->table} VALUES (10,NULL),(11,NULL)");
+            $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
+            try {
+                $this->cdc->subscribe(function (Transaction $tx) use (&$start): void {
+                    $start = $tx->getStartPosition();
+                    $connections = [];
+                    foreach ([10, 11] as $id) {
+                        $connection = new Connection($this->config);
+                        $connection->connect();
+                        $connection->query('SET SESSION innodb_lock_wait_timeout=3');
+                        $connection->query('BEGIN');
+                        $connection->query("SELECT id FROM {$this->table} WHERE id={$id} FOR UPDATE");
+                        $connections[$id] = $connection;
+                    }
+                    $done = new Channel(2);
+                    foreach ($connections as $id => $connection) {
+                        Coroutine::create(function () use ($connection, $id, $done): void {
+                            $other = 21 - $id;
+                            $result = true;
+                            try {
+                                $connection->query("SELECT id FROM {$this->table} WHERE id={$other} FOR UPDATE", 5);
+                            } catch (\Throwable $error) {
+                                $result = $error;
+                            } finally {
+                                $connection->close();
+                                $done->push($result);
+                            }
+                        });
+                    }
+                    $results = [$done->pop(6), $done->pop(6)];
+                    self::assertContains(true, $results);
+                    foreach ($results as $result) {
+                        if ($result instanceof MySqlException) {
+                            throw $result;
+                        }
+                    }
+                    self::fail('预期收到死锁异常');
+                });
+            } catch (MySqlException $error) {
+                self::assertSame(1213, $error->getCode());
+            }
+            self::assertSame($start, $this->cdc->getCheckpoint()->position);
+            self::assertSame([$this->a], $this->savedIds());
+            $this->resolve($this->a, true);
+            self::assertSame(2, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            self::assertSame(1, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    public function testPreparedBeforeSubscriptionCannotBeSilentlySkipped(): void
+    {
+        $this->runXa(function (): void {
+            $this->prepare($this->a, 1);
+            $initial = $this->cdc->initialize();
+            $this->resolve($this->a, true);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
+            try {
+                $this->cdc->subscribe(static function (): void {
+                    self::fail('缺失准备段不能交付后续事务');
+                });
+                self::fail('缺失准备段必须停止');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::XA_NOT_FOUND, $error->reason);
+            }
+            self::assertEquals($initial, $this->cdc->getCheckpoint());
+        });
+    }
+
+    /** 所有分支共用 gtrid。准备顺序与最终提交顺序不同，每次恢复都从最新确认点继续。 */
+    public function testManyPendingBranchesAgainstSourceRows(): void
+    {
+        $this->runXa(function (): void {
+            $this->cdc->initialize();
+            $ids = [];
+            $expected = [];
+            for ($i = 1; $i <= 32; ++$i) {
+                $ids[$i] = sprintf("X'%s',X'%04x',31", bin2hex($this->table), $i);
+                $this->prepare($ids[$i], $i);
+                if ($i % 8 === 0) {
+                    $this->sql->query("INSERT INTO {$this->table} VALUES (1000 + {$i},NULL)");
+                    $expected[] = 1000 + $i;
+                }
+            }
+            $this->sql->query('FLUSH BINARY LOGS');
+            for ($i = 1; $i <= 32; ++$i) {
+                $index = ($i * 13) % 32 + 1;
+                $commit = $index % 4 !== 0;
+                $this->resolve($ids[$index], $commit);
+                if ($commit) {
+                    $expected[] = $index;
+                }
+            }
+            $this->sql->query("INSERT INTO {$this->table} VALUES (9999, NULL)");
+            $expected[] = 9999;
+            $actual = [];
+            do {
+                $cdc = new MysqlCdc($this->config);
+                $cdc->subscribe(function (Transaction $tx) use ($cdc, &$actual, $expected, $ids): void {
+                    self::assertCount(1, $tx->getEvents());
+                    $event = $tx->getEvents()[0];
+                    self::assertSame(EventType::INSERT, $event->getType());
+                    $id = $event->getAfter()['id'];
+                    self::assertSame($expected[count($actual)], $id);
+                    self::assertSame($ids[$id] ?? null, $tx->getXaId());
+                    $actual[] = $id;
+                    if (count($actual) % 4 === 0 || $id === 9999) {
+                        $cdc->stop();
+                    }
+                }, StartupMode::RESUME);
+                if (count($actual) === 4) {
+                    self::assertCount(32, $this->savedIds());
+                }
+            } while (end($actual) !== 9999);
+            self::assertSame($expected, $actual);
+            self::assertSame([], $this->savedIds());
+            sort($actual);
+            $source = $this->sql->query("SELECT id FROM {$this->table} ORDER BY id");
+            self::assertSame(array_map('intval', array_column($source, 'id')), $actual);
+        });
+    }
+}

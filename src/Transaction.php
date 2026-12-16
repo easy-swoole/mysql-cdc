@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-/** 一个已到达提交边界的 binlog 事务，只包含订阅库的事件。 */
+use EasySwoole\MysqlCdc\Binlog\XaPhase;
+
+/** 订阅回调只接收已提交的事务。两阶段 XA 的 GTID 和文件位置取最终提交段。 */
 final class Transaction
 {
     /** @param list<Event> $events */
@@ -18,12 +20,39 @@ final class Transaction
         private readonly int $endPosition,
         private readonly int $timestamp,
         private readonly array $events,
+        /** @internal */
+        public readonly ?XaPhase $xaPhase = null,
+        private readonly ?string $xaId = null,
+        private readonly ?string $prepareGtid = null,
     ) {
     }
 
     public function getGtid(): ?string
     {
         return $this->gtid;
+    }
+
+    public function isXa(): bool
+    {
+        return $this->xaPhase !== null;
+    }
+
+    /** 规范化为 MySQL 日志使用的十六进制 gtrid、bqual 和十进制 formatID。 */
+    public function getXaId(): ?string
+    {
+        return $this->xaId;
+    }
+
+    public function getPrepareGtid(): ?string
+    {
+        return $this->prepareGtid;
+    }
+
+    /** @internal 以已持久化的准备段补齐最终提交段的行镜像。 */
+    public function withPreparedEvents(array $events, ?string $gtid): self
+    {
+        return new self($this->gtid, $this->xid, $this->serverId, $this->serverUuid, $this->binlogFile,
+            $this->startPosition, $this->endPosition, $this->timestamp, $events, $this->xaPhase, $this->xaId, $gtid);
     }
 
     public function getXid(): int|string|null

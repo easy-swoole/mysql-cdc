@@ -48,7 +48,7 @@ Swoole\Coroutine\run(static function (): void {
 
 | 对象 | 可用数据 |
 |---|---|
-| `Transaction` | `getGtid()`、`getXid()`、`getServerId()`、`getServerUuid()`、`getBinlogFile()`、`getStartPosition()`、`getEndPosition()`、`getTimestamp()`、`getEvents()`、`isDdl()` |
+| `Transaction` | `getGtid()`、`isXa()`、`getXaId()`、`getPrepareGtid()`、`getXid()`、`getServerId()`、`getServerUuid()`、`getBinlogFile()`、`getStartPosition()`、`getEndPosition()`、`getTimestamp()`、`getEvents()`、`isDdl()` |
 | `Event` | `getType()`、`getDatabase()`、`getTable()`、`getSchema()`、`getPrimaryKey()`、`getBefore()`、`getAfter()`、`getChangedColumns()`、`getTimestamp()`、`getSql()`、`getSchemaChanges()` |
 | `SchemaChange` | `beforeDatabase`、`beforeTable`、`beforeSchema`、`afterDatabase`、`afterTable`、`afterSchema`。新增、删除时缺失的一端为 `null` |
 
@@ -56,7 +56,38 @@ Swoole\Coroutine\run(static function (): void {
 - 事务起点包含 GTID 或匿名 GTID 事件，结束位置是下一读取位置。事务时间戳取结束事件。匿名事务的 `getGtid()` 为 `null`，未记录 XID 时 `getXid()` 为 `null`。`isDdl()` 表示事务包含 DDL。
 - 回调内的 `getCheckpoint()` 仍指向上次确认的位置。回调正常返回即确认，返回 `false` 也会确认。需要在确认后退出时，可在回调内调用 `$cdc->stop()`。回调必须同步完成，不能返回生成器。回调抛出异常或 SQLite 写入失败会终止本次订阅，异常向上传递。
 - 下游写入成功后、本地提交前若进程退出，重启可能重复交付。下游可用 GTID 做幂等处理。匿名事务在同一源实例和日志序列内可用源 UUID、文件名和结束位置组合识别。恢复仍按文件和位点进行。
-- 整个事务的行镜像会暂存在内存中，请为大事务预留空间。订阅遇到 XA、带标签 GTID、压缩事务、局部 JSON 更新或无法确认边界的事件会停止。心跳、语句结束和未提交的行不会触发确认。
+- 整个事务的行镜像会暂存在内存中，请为大事务预留空间。订阅遇到压缩事务、局部 JSON 更新或无法确认边界的事件会停止。心跳、语句结束和未提交的行不会触发确认。
+
+### 带标签 GTID 与 XA 分布式事务
+
+`getGtid()` 保留完整的 `UUID:序号` 或 `UUID:标签:序号`。不同标签的序号可能相同。下游去重应保留完整标识，恢复仍按文件位点读取。
+
+```php
+$cdc->subscribe(static function (Transaction $tx): void {
+    if ($tx->isXa()) {
+        var_dump($tx->getXaId(), $tx->getPrepareGtid(), $tx->getGtid());
+    }
+    foreach ($tx->getEvents() as $event) {
+        // 同一套逻辑处理普通事务和已提交的 XA。
+    }
+});
+```
+
+`getXaId()` 返回完整分支标识，示例为 `X'00ab',X'cdff',456`，依次包含全局事务号、分支号和格式号。`getXid()` 用于 MySQL 内部的数字事务编号。`XA COMMIT ... ONE PHASE` 直接交付，`getPrepareGtid()` 为空。两阶段 XA 在最终提交时交付原始行及当时的结构，`getPrepareGtid()` 返回准备段 GTID，`getGtid()` 和文件起止位置属于提交段。匿名事务两处 GTID 均为空。
+
+以同一源和标签的连续三段日志为例，回调串行执行，按最终提交在 binlog 中的位置排序。
+
+| 日志 | 业务回调 | SQLite 原子提交 |
+|---|---|---|
+| 100，A 的 XA PREPARE | 无 | 保存 A 的待决数据，位点推进到 100 末尾 |
+| 101，普通事务 B 提交 | B | 成功后只写位点和时间，保留 A |
+| 102，XA COMMIT A | A | 成功后删除 A 并推进到 102 末尾 |
+
+- 若 101 已确认后进程退出，从 101 末尾继续，A 从 `cdc_xa_transaction` 恢复。若 102 是 XA ROLLBACK，直接删除 A 并推进位点，不交付 A。即使准备段与最终决定跨文件，处理方式也相同。
+- 回调执行期间不持有 SQLite 写事务。遇到死锁、锁等待超时等业务失败时，回调应抛出异常。未确认的提交段可以重读，待决记录保留。普通事务没有待决数据写入。
+- 待决记录按完整 XA 标识关联，包含准备段 GTID、文件位置、行镜像、相关表结构及已记录的 SQL。纯外库分支只保留空事件列表和标识信息。应保护 SQLite 文件及其 WAL，预留足够空间。`clear()` 和 `RESET` 会一并清空待决记录。
+- 首次采集或重置应避开已有待决分支。若准备段早于起点或已丢失，遇到对应的最终决定时会报 `CheckpointError::XA_NOT_FOUND` 并停止。提交时准备段校验失败会报 `INVALID_XA`。不能用最新表结构或当前数据库里的行猜测缺失的历史数据。
+- 上述提交语义只适用于 `subscribe()`。`rows()` 读取原始行镜像时还不知道最终决定，可能看到此后回滚的 XA 数据。
 
 ### SQLite 存储
 
@@ -110,12 +141,13 @@ foreach ($cdc->rows() as $row) {
 | `FORMAT_DESCRIPTION` | binlog 版本、源端版本、创建时间、公共头长度和各事件的固定头长度 |
 | `ROTATE`、`HEARTBEAT` | 文件名 `file`。轮转还包含目标文件的 `position`，与公共头的 `nextPosition` 分开 |
 | `QUERY` | 线程 ID、执行时间、错误码、默认库、SQL 原始字节、状态变量、SQL 模式位掩码、字符集和排序规则编号、DDL XID |
-| `GTID`、`ANONYMOUS_GTID`、`XID` | GTID 标志、SID、GNO、逻辑时钟及原始扩展字节，或事务提交编号 `xid`。恢复仍使用文件名和位置 |
+| `GTID`、`GTID_TAGGED`、`ANONYMOUS_GTID`、`XID` | GTID 标志、SID、GNO、可选的 `tag`、逻辑时钟及原始扩展字节，或事务提交编号 `xid`。恢复仍使用文件名和位置 |
+| `XA_PREPARE` | `onePhase` 标志及规范化的 `xaId` |
 | `TABLE_MAP` | 表 ID、库表名、列数、列类型字节、列元数据、可空位图和可选元数据 |
 | `ROWS_QUERY` | 行事件对应的原始 SQL，取决于写入会话是否开启了记录 |
 | `WRITE_ROWS`、`UPDATE_ROWS`、`DELETE_ROWS` | v2 行事件的表 ID、标志、额外数据、列数、列位图和原始 `rowBytes`。UPDATE 另含 `afterBitmap` |
 
-`STOP` 无事件体。尚未解析的类型（如 `PREVIOUS_GTIDS`、`GTID_TAGGED`）保留头部和原始数据，`data` 为空。未知类型对应 `EventType::UNKNOWN`。不能凭 `data === null` 判断事件可跳过。校验失败、已支持的头部布局不匹配或无法识别 QUERY 状态变量时抛出 `Exception\BinlogException`。
+`STOP` 无事件体。尚未解析的类型（如 `PREVIOUS_GTIDS`）保留头部和原始数据，`data` 为空。未知类型对应 `EventType::UNKNOWN`。不能凭 `data === null` 判断事件可跳过。校验失败、已支持的头部布局不匹配或无法识别 QUERY 状态变量时抛出 `Exception\BinlogException`。
 
 离线测试时，每条流单独创建一个解码器，按顺序传入完整事件。首个模拟轮转事件使用复制会话的校验算法，后续算法由各文件的格式描述决定。
 
@@ -287,6 +319,8 @@ composer test:unit
 vendor/bin/phpunit --testsuite unit --filter 'EventTest|BinlogStreamTest'
 # 离线验证字段值、空值位图和异常输入
 vendor/bin/phpunit tests/Unit/RowDecoderTest.php
+# 离线重放带标签 GTID、单阶段 XA、两阶段 XA 和损坏的准备段
+vendor/bin/phpunit tests/Unit/XaTest.php
 # 离线验证事务边界、GTID、回滚和原子断点
 vendor/bin/phpunit tests/Unit/TransactionTest.php
 # 离线验证 DDL 顺序、跨库范围、表映射和历史列名
@@ -305,6 +339,8 @@ vendor/bin/phpunit tests/Unit/Schema/DdlRegressionTest.php --filter '本地/'
 vendor/bin/phpunit tests/Integration/ReplicationTest.php
 # 在隔离实例逐组写入字段，核对插入、更新和删除的行镜像
 vendor/bin/phpunit tests/Integration/RowDecoderTest.php
+# 在隔离实例验证 XA 交错提交、回滚、死锁和强杀重启
+vendor/bin/phpunit tests/Integration/XaTest.php
 # 在隔离实例验证订阅确认、SQLite 故障和回调期间强杀进程
 vendor/bin/phpunit tests/Integration/SubscribeTest.php
 # 在隔离实例验证停机改表、日志轮转、中断重读和跨库迁表停止
@@ -327,7 +363,7 @@ vendor/bin/phpunit --testsuite unit --filter 'Maxwell/DDLIntegrationTest/testPKs
 
 Canal 和 Maxwell 的 DDL 输入和预期结果已随仓库提供。`composer test:unit` 默认运行全部离线用例，不需要上游仓库、Java 或 MySQL。用例名中的 `[拒绝]` 和 `[混合]` 表示包含预期抛出异常的输入。用例通过只表示行为符合记录的预期。覆盖范围、版本及已知差异见 [测试资源说明](tests/fixtures/README.md)。
 
-集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，测试连接需要能设置会话级 `binlog_rows_query_log_events`。历史列名测试还会创建临时测试库并执行 `FLUSH BINARY LOGS` 轮转日志。测试分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
+集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，测试连接需要能设置会话级 `binlog_rows_query_log_events`。XA 集成测试需要启用 InnoDB 死锁检测和 XA 分支分离，在 MySQL 8.4 开启 GTID 时还会设置会话标签。历史列名测试还会创建临时测试库并执行 `FLUSH BINARY LOGS` 轮转日志。测试分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
 
 ```sh
 export CDC_TEST_PASSWORD="$(openssl rand -hex 16)"

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Storage;
 
+use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Event;
@@ -53,6 +54,7 @@ final class CheckpointStore
                 throw new CheckpointException(CheckpointError::STORAGE_ERROR, '断点文件无法启用 WAL');
             }
             $db->exec('PRAGMA synchronous=FULL');
+            XaStore::create($db);
         }
         return $db;
     }
@@ -117,7 +119,7 @@ final class CheckpointStore
             return;
         }
         $this->write(static function (PDO $db): void {
-            foreach (['cdc_schema', 'cdc_checkpoint'] as $name) {
+            foreach (['cdc_xa_transaction', 'cdc_schema', 'cdc_checkpoint'] as $name) {
                 if (self::hasTable($db, $name)) {
                     $db->exec("DELETE FROM {$name}");
                 }
@@ -163,6 +165,7 @@ final class CheckpointStore
                 self::header($checkpoint->lowerCaseTableNames, count($checkpoint->tables), $metadata),
                 $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp,
             ]);
+            $db->exec('DELETE FROM cdc_xa_transaction');
             $db->exec('DELETE FROM cdc_schema');
             foreach ($checkpoint->tables as $name => $columns) {
                 self::saveTable($db, (string) $name, $columns, $checkpoint->schemaMetadata['tables'][$name]);
@@ -196,10 +199,26 @@ final class CheckpointStore
         }
     }
 
+    /** 在回调之前取出准备段，回调期间不持有 SQLite 写事务。 */
+    public function restoreXa(Transaction $commit): Transaction
+    {
+        try {
+            $db = $this->writer ??= $this->open(false);
+            return XaStore::restore($db, $commit);
+        } catch (PDOException $error) {
+            throw $this->storageError($error);
+        }
+    }
+
     /** 回调成功后调用。DML 只写位点，DDL 与受影响的表在同一事务内提交。 */
     public function advance(Transaction $transaction, string $file, int $position, int $caseMode): void
     {
         $this->write(function (PDO $db) use ($transaction, $file, $position, $caseMode): void {
+            if ($transaction->xaPhase === XaPhase::PREPARE) {
+                XaStore::prepare($db, $transaction);
+            } elseif ($transaction->xaPhase === XaPhase::COMMIT || $transaction->xaPhase === XaPhase::ROLLBACK) {
+                XaStore::forget($db, $transaction);
+            }
             $set = 'binlog_file = ?, binlog_position = ?, updated_at = ?, event_timestamp = ?';
             $args = [$transaction->getBinlogFile(), $transaction->getEndPosition(), time(), $transaction->getTimestamp()];
             $metadata = null;

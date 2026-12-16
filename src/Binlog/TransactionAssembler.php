@@ -15,6 +15,8 @@ final class TransactionAssembler
     private ?int $start = null;
     private ?string $gtid = null;
     private bool $begun = false;
+    private ?string $xaId = null;
+    private bool $xaEnded = false;
     private ?string $sql = null;
     private bool $hasDdl = false;
     /** @var list<ChangeEvent> */
@@ -38,22 +40,29 @@ final class TransactionAssembler
             case EventType::STOP:
                 $this->finish();
                 break;
-            case EventType::GTID_TAGGED:
             case EventType::XA_PREPARE:
-                throw new BinlogException("暂不支持 {$event->type->name} 事务");
+                if (!$this->xaEnded || $data->xaId !== $this->xaId) {
+                    throw new BinlogException('XA_PREPARE 与当前分支不匹配');
+                }
+                return $this->commit($event, $file, null, $data->onePhase ? XaPhase::ONE_PHASE : XaPhase::PREPARE);
+            case EventType::GTID_TAGGED:
             case EventType::GTID:
             case EventType::ANONYMOUS_GTID:
                 $this->finish();
                 $this->start = self::position($event);
-                if ($event->type === EventType::GTID) {
-                    $this->gtid = "{$data->sid}:{$data->gno}";
+                if ($event->type !== EventType::ANONYMOUS_GTID) {
+                    $tag = $data->tag === null ? '' : $data->tag . ':';
+                    $this->gtid = "{$data->sid}:{$tag}{$data->gno}";
                 }
                 break;
             case EventType::QUERY:
                 $this->start ??= self::position($event);
                 $control = strtoupper(trim($data->sql, " \t\r\n;"));
-                if (str_starts_with($control, 'XA ')) {
-                    throw new BinlogException('暂不支持 XA 事务');
+                if (preg_match('/^XA\s/', $control)) {
+                    return $this->xa($event, $file, $control);
+                }
+                if ($this->xaId !== null) {
+                    throw new BinlogException('XA 分支中出现非 XA 控制语句');
                 }
                 if ($control === 'BEGIN') {
                     if ($this->begun) {
@@ -87,8 +96,8 @@ final class TransactionAssembler
                 $this->sql = $data->sql;
                 break;
             case EventType::TABLE_MAP:
-                if (!$this->begun) {
-                    throw new BinlogException('TABLE_MAP 缺少事务起点');
+                if (!$this->begun || $this->xaEnded) {
+                    throw new BinlogException('TABLE_MAP 缺少活动事务');
                 }
                 break;
             case EventType::WRITE_ROWS:
@@ -99,12 +108,39 @@ final class TransactionAssembler
                 }
                 break;
             case EventType::XID:
-                if (!$this->begun) {
-                    throw new BinlogException('XID 缺少 BEGIN');
+                if (!$this->begun || $this->xaId !== null) {
+                    throw new BinlogException('XID 缺少普通事务 BEGIN');
                 }
                 return $this->commit($event, $file, $data->xid);
         }
         return null;
+    }
+
+    private function xa(Event $event, string $file, string $sql): ?Transaction
+    {
+        // MySQL 写 binlog 时会把客户端给出的 XID 转为规范的十六进制形式。
+        $pattern = "/^XA\s+(START|END|COMMIT|ROLLBACK)\s+X'((?:[0-9A-F]{2}){0,64})',"
+            . "\s*X'((?:[0-9A-F]{2}){0,64})',\s*([0-9]{1,10})$/D";
+        if (!preg_match($pattern, $sql, $parts) || (int) $parts[4] > 0xffffffff) {
+            throw new BinlogException('无法识别 XA 语句或分支标识');
+        }
+        $id = sprintf("X'%s',X'%s',%d", strtolower($parts[2]), strtolower($parts[3]), $parts[4]);
+        if ($parts[1] === 'END') {
+            if ($id !== $this->xaId || $this->xaEnded) {
+                throw new BinlogException('XA END 与当前分支不匹配');
+            }
+            $this->xaEnded = true;
+            return null;
+        }
+        if ($this->begun) {
+            throw new BinlogException('当前事务尚未结束，无法开始另一段 XA');
+        }
+        $this->xaId = $id;
+        if ($parts[1] === 'START') {
+            $this->begun = true;
+            return null;
+        }
+        return $this->commit($event, $file, null, $parts[1] === 'COMMIT' ? XaPhase::COMMIT : XaPhase::ROLLBACK);
     }
 
     private static function position(Event $event): int
@@ -116,13 +152,15 @@ final class TransactionAssembler
         return $start;
     }
 
-    private function commit(Event $end, string $file, int|string|null $xid): Transaction
+    private function commit(Event $end, string $file, int|string|null $xid, ?XaPhase $phase = null): Transaction
     {
         if ($end->nextPosition <= $this->start) {
             throw new BinlogException('无效的事务结束位置');
         }
         $transaction = new Transaction($this->gtid, $xid, $end->serverId, $this->serverUuid,
-            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes);
+            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes, $phase, $this->xaId);
+        $this->xaId = null;
+        $this->xaEnded = false;
         $this->start = $this->gtid = $this->sql = null;
         $this->begun = $this->hasDdl = false;
         $this->changes = [];

@@ -1,0 +1,155 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Unit;
+
+use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\EventDecoder;
+use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\Binlog\XaPhase;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use PDO;
+use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+
+final class XaTest extends TestCase
+{
+    private string $path;
+
+    protected function setUp(): void
+    {
+        $this->path = tempnam(sys_get_temp_dir(), 'xa-checkpoint-');
+    }
+
+    protected function tearDown(): void
+    {
+        foreach (['', '-wal', '-shm'] as $suffix) {
+            if (is_file($this->path . $suffix)) {
+                unlink($this->path . $suffix);
+            }
+        }
+    }
+
+    private static function stream(string $file = 'xa84-tagged'): array
+    {
+        $decoder = new EventDecoder($file === 'xa84-tagged' ? Checksum::NONE : Checksum::CRC32);
+        $lines = file(__DIR__ . "/../fixtures/binlog/{$file}.hex", FILE_IGNORE_NEW_LINES);
+        return array_map(static fn(string $hex) => $decoder->decode(hex2bin($hex)), $lines);
+    }
+
+    private static function initial(array $events): Checkpoint
+    {
+        $rotate = $events[0]->data;
+        return new Checkpoint('source', 'cdc_test', $rotate->file, $rotate->position, [],
+            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
+    }
+
+    #[TestWith(['xa80-anonymous'])]
+    #[TestWith(['xa84-tagged'])]
+    #[TestWith(['xa84-tagged-crc32'])]
+    public function testRestorePendingAcrossFiles(string $file): void
+    {
+        $events = self::stream($file);
+        $initial = self::initial($events);
+        $store = new CheckpointStore($this->path);
+        $store->initialize($initial);
+        $gtid = $events[6]->data;
+        if ($file !== 'xa80-anonymous') {
+            self::assertSame($events[2]->data->sid, $gtid->sid);
+            self::assertSame('order_1', $gtid->tag);
+            self::assertSame(1, $gtid->gno);
+            self::assertSame(2, $gtid->lastCommitted);
+            self::assertSame(3, $gtid->sequenceNumber);
+        }
+        self::assertFalse($events[11]->data->onePhase);
+        self::assertTrue($events[17]->data->onePhase);
+        $phases = [];
+        foreach ((new SchemaDecoder($initial))->transactions(array_slice($events, 0, 29)) as $tx) {
+            $old = $store->load();
+            $phases[] = $tx->xaPhase;
+            $store->advance($tx, $old->file, $old->position, 0);
+        }
+        self::assertSame([null, null, XaPhase::PREPARE, XaPhase::ONE_PHASE, XaPhase::PREPARE, null], $phases);
+        $store = new CheckpointStore($this->path);
+        $checkpoint = $store->load();
+        self::assertSame($events[28]->nextPosition, $checkpoint->position);
+        $tail = iterator_to_array((new SchemaDecoder($checkpoint))->transactions(array_slice($events, 29)));
+        [$rollback, $commit] = $tail;
+        self::assertSame(XaPhase::ROLLBACK, $rollback->xaPhase);
+        $store->advance($rollback, $checkpoint->file, $checkpoint->position, 0);
+        $restored = $store->restoreXa($commit);
+        self::assertSame("X'00ab',X'cdff',456", $restored->getXaId());
+        self::assertSame($events[35]->nextPosition - strlen($events[35]->raw), $restored->getStartPosition());
+        self::assertSame($events[36]->nextPosition, $restored->getEndPosition());
+        self::assertSame($gtid->tag ? "{$gtid->sid}:order_1:1" : null, $restored->getPrepareGtid());
+        self::assertSame($gtid->tag ? "{$gtid->sid}:order_1:6" : null, $restored->getGtid());
+        self::assertSame(['id' => 0, 'value' => "\x01\xff"], $restored->getEvents()[0]->getAfter());
+        self::assertNull($restored->getEvents()[0]->getSql());
+        $store->advance($restored, $rollback->getBinlogFile(), $rollback->getEndPosition(), 0);
+        $this->expectException(CheckpointException::class);
+        $store->restoreXa($commit);
+    }
+
+    public function testMaximumTaggedTransactionNumber(): void
+    {
+        $hex = trim(file_get_contents(__DIR__ . '/../fixtures/binlog/gtid84-max.hex'));
+        $gtid = (new EventDecoder(Checksum::NONE))->decode(hex2bin($hex))->data;
+        self::assertSame(9223372036854775806, $gtid->gno);
+        self::assertSame('max_' . str_repeat('q', 28), $gtid->tag);
+    }
+
+    public function testCorruptPendingCannotAdvanceAndResetClearsIt(): void
+    {
+        $events = self::stream();
+        $initial = self::initial($events);
+        $store = new CheckpointStore($this->path);
+        $store->initialize($initial);
+        $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
+        $prepare = $transactions[2];
+        $store->advance($prepare, $initial->file, $initial->position, 0);
+        $db = new PDO('sqlite:' . $this->path);
+        $db->exec("UPDATE cdc_xa_transaction SET payload = X'11'");
+        try {
+            $store->restoreXa($transactions[7]);
+            self::fail('损坏的 XA 记录不能继续交付');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::INVALID_XA, $error->reason);
+        }
+        self::assertSame($prepare->getEndPosition(), $store->load()->position);
+        $store->initialize($initial, true);
+        self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
+        $store->advance($prepare, $initial->file, $initial->position, 0);
+        $store->clear();
+        self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
+    }
+
+    #[TestWith([6, 19, 4])]
+    #[TestWith([6, 20, 0])]
+    #[TestWith([6, 21, 26])]
+    #[TestWith([11, 19, 2])]
+    #[TestWith([11, 24, 65])]
+    #[TestWith([11, 28, 0])]
+    public function testInvalidEncodingFails(int $index, int $offset, int $byte): void
+    {
+        $raw = self::stream()[$index]->raw;
+        $raw[$offset] = chr($byte);
+        $this->expectException(BinlogException::class);
+        (new EventDecoder(Checksum::NONE))->decode($raw);
+    }
+
+    #[TestWith([10, 16])]
+    #[TestWith([11, 17])]
+    public function testBranchMismatchCannotBePrepared(int $index, int $other): void
+    {
+        $events = self::stream();
+        $events[$index] = $events[$other];
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('不匹配');
+        iterator_to_array((new SchemaDecoder(self::initial($events)))->transactions($events));
+    }
+}

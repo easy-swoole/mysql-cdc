@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc;
 use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -90,8 +91,11 @@ class MysqlCdc
             $file = $checkpoint->file;
             $position = $checkpoint->position;
             foreach ((new SchemaDecoder($checkpoint))->transactions($events) as $transaction) {
-                // 外库事务也需要越过提交边界，避免长期停留在旧日志文件。
-                if ($transaction->getEvents()) {
+                if ($transaction->xaPhase === XaPhase::COMMIT) {
+                    $transaction = $store->restoreXa($transaction);
+                }
+                // PREPARE 仅保存待决数据。回滚和外库事务没有需要交付的行。
+                if ($transaction->xaPhase !== XaPhase::PREPARE && $transaction->getEvents()) {
                     $result = $callback($transaction);
                     if ($result instanceof \Generator) {
                         throw new \LogicException('订阅回调必须同步完成，不能返回生成器');

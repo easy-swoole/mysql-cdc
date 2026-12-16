@@ -91,6 +91,7 @@ final class SchemaDecoder
                             $maps = [];
                         }
                         break;
+                    case EventType::XA_PREPARE:
                     case EventType::XID:
                     case EventType::GTID:
                     case EventType::GTID_TAGGED:
@@ -105,7 +106,6 @@ final class SchemaDecoder
                     case EventType::IGNORABLE:
                     case EventType::TRANSACTION_CONTEXT:
                     case EventType::VIEW_CHANGE:
-                    case EventType::XA_PREPARE:
                         break;
                     default:
                         throw new BinlogException("不支持的行流事件类型：{$event->typeCode}");

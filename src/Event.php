@@ -35,8 +35,16 @@ final class Event
             BinlogType::UPDATE_ROWS => EventType::UPDATE,
             BinlogType::DELETE_ROWS => EventType::DELETE,
         };
-        return new self($type, $row->database, $row->table, $row->schema, $row->before, $row->after,
-            $row->event->timestamp, $sql, [], null);
+        return self::dml($type, $row->database, $row->table, $row->schema, $row->before, $row->after,
+            $row->event->timestamp, $sql);
+    }
+
+    /** @internal 从行事件或 XA 准备段恢复一行。 */
+    public static function dml(
+        EventType $type, string $database, string $table, Table $schema,
+        ?array $before, ?array $after, int $timestamp, ?string $sql,
+    ): self {
+        return new self($type, $database, $table, $schema, $before, $after, $timestamp, $sql, [], null);
     }
 
     /** @internal */
