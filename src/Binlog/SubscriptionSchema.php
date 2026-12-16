@@ -7,6 +7,8 @@ namespace EasySwoole\MysqlCdc\Binlog;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Event as ChangeEvent;
+use EasySwoole\MysqlCdc\SchemaChange;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
@@ -41,26 +43,67 @@ final class SubscriptionSchema
         return $this->subscribed($map->database) ? $this->repository->getTable($map->database, $map->table) : null;
     }
 
-    public function apply(Query $query, ?int $version): void
+    public function apply(Query $query, ?int $version, int $timestamp): ?ChangeEvent
     {
         if ($query->errorCode !== 0) {
             throw new SchemaException("QUERY 带有源端错误码 {$query->errorCode}");
         }
         if ($query->sql === 'BEGIN' || $query->sql === 'COMMIT' || $query->sql === 'ROLLBACK') {
-            return;
+            return null;
         }
         $statement = DdlParser::parseQuery($query->sql, $version, self::mode($query->sqlMode));
         if ($statement === null) {
-            return;
+            return null;
         }
         // 表名、列名及枚举字面量需与快照使用相同的 UTF-8 编码。
         if (preg_match('/[\x80-\xff]/', $query->sql) && !self::utf8($query->clientCharset)) {
             throw new SchemaException('非 ASCII 的 DDL 需要 UTF-8 客户端字符集');
         }
         $statement = $this->scope($statement, $query->database);
-        if ($statement !== null) {
-            $this->repository->applyStatement($query->database, $statement);
+        if ($statement === null) {
+            return null;
         }
+        $db = $this->context->normalize($this->context->database);
+        $before = $this->repository->tables($db);
+        $this->repository->applyStatement($query->database, $statement);
+        $changes = $this->changes($db, $statement, $before, $this->repository->tables($db));
+        return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes, $this->repository->databaseCollation($db));
+    }
+
+    /** 以语句中的表名配对，避免对同结构的表做内容比较或猜测改名关系。 */
+    private function changes(string $db, DdlStatement $ddl, array $before, array $after): array
+    {
+        $name = fn(TableName $table): string => $this->context->normalize($table->name);
+        $changes = [];
+        if ($ddl instanceof RenameTable) {
+            // 同一个表可以在连续的改名对中经过中间名称。
+            foreach ($ddl->pairs as [$from, $to]) {
+                $old = $name($from);
+                $new = $name($to);
+                $table = $before[$old];
+                $changes[] = new SchemaChange($db, $old, $table, $db, $new, $table);
+                unset($before[$old]);
+                $before[$new] = $table;
+            }
+        } elseif ($ddl instanceof DropTable || $ddl instanceof DropDatabase) {
+            $names = $ddl instanceof DropTable ? array_map($name, $ddl->tables) : array_keys($before);
+            foreach ($names as $old) {
+                $changes[] = new SchemaChange($db, (string) $old, $before[$old] ?? null, null, null, null);
+            }
+        } elseif ($ddl instanceof CreateTable || $ddl instanceof AlterTable || $ddl instanceof TruncateTable) {
+            $old = $new = $name($ddl->table);
+            if ($ddl instanceof AlterTable) {
+                foreach ($ddl->operations as $operation) {
+                    if ($operation->type === AlterOperationType::RENAME_TABLE) {
+                        $new = $name($operation->subject);
+                    }
+                }
+            }
+            $exists = isset($before[$old]);
+            $changes[] = new SchemaChange($exists ? $db : null, $exists ? $old : null, $before[$old] ?? null,
+                $db, $new, $after[$new] ?? null);
+        }
+        return $changes;
     }
 
     /** MySQL 8 的 Q_CHARSET_CODE 记录的是客户端排序规则编号。 */

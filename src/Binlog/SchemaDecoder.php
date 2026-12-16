@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\Transaction;
 use Generator;
 
 /** 每次重放独立加载断点结构。DDL 与行事件共用一个按日志顺序前进的迭代器。 */
@@ -23,12 +24,27 @@ final class SchemaDecoder
      */
     public function decode(iterable $events): Generator
     {
+        return $this->read($events, null);
+    }
+
+    /**
+     * @internal 仅在事务边界产出结果，空事务供订阅层推进位点。
+     * @return Generator<int, Transaction>
+     */
+    public function transactions(iterable $events): Generator
+    {
+        return $this->read($events, new TransactionAssembler($this->checkpoint->serverUuid));
+    }
+
+    private function read(iterable $events, ?TransactionAssembler $assembler): Generator
+    {
         $schema = new SubscriptionSchema($this->checkpoint);
         $file = $this->checkpoint->file;
         $version = null;
         $maps = [];
         foreach ($events as $event) {
             $data = $event->data;
+            $ddl = null;
             try {
                 switch ($event->type) {
                     case EventType::ROTATE:
@@ -45,7 +61,7 @@ final class SchemaDecoder
                         break;
                     case EventType::QUERY:
                         $maps = [];
-                        $schema->apply($data, $version);
+                        $ddl = $schema->apply($data, $version, $event->timestamp);
                         break;
                     case EventType::TABLE_MAP:
                         // 同一语句可以涉及多张表。保留外库映射，以区分未订阅和缺失的 ID。
@@ -62,8 +78,13 @@ final class SchemaDecoder
                         if ($maps[$data->tableId] !== null) {
                             [$map, $table, $names, $decoder] = $maps[$data->tableId];
                             foreach ($decoder->decode($event) as $row) {
-                                yield new NamedRow($map->database, $map->table, $table, $event,
+                                $named = new NamedRow($map->database, $map->table, $table, $event,
                                     self::named($row->before, $names), self::named($row->after, $names));
+                                if ($assembler === null) {
+                                    yield $named;
+                                } else {
+                                    $assembler->add($named);
+                                }
                             }
                         }
                         if ($data->flags & 1) { // STMT_END_F
@@ -89,11 +110,17 @@ final class SchemaDecoder
                     default:
                         throw new BinlogException("不支持的行流事件类型：{$event->typeCode}");
                 }
+                $transaction = $assembler?->accept($event, $file, $ddl);
+                if ($transaction !== null) {
+                    yield $transaction;
+                    unset($transaction);
+                }
             } catch (SchemaException | BinlogException $error) {
                 throw new BinlogException("{$file} {$event->type->name} 下一位置 {$event->nextPosition}："
                     . $error->getMessage(), 0, $error);
             }
         }
+        $assembler?->finish();
     }
 
     private static function named(?array $image, array $names): ?array

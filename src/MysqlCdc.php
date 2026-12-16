@@ -15,6 +15,7 @@ use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 class MysqlCdc
 {
     private bool $running = false;
+    private bool $stopRequested = false;
 
     public function __construct(protected Config $config)
     {
@@ -62,7 +63,9 @@ class MysqlCdc
      */
     public function events(StartupMode $mode = StartupMode::AUTO): \Generator
     {
-        return $this->stream($mode, false);
+        foreach ($this->session($mode) as [, $events]) {
+            yield from $events;
+        }
     }
 
     /**
@@ -71,10 +74,49 @@ class MysqlCdc
      */
     public function rows(StartupMode $mode = StartupMode::AUTO): \Generator
     {
-        return $this->stream($mode, true);
+        foreach ($this->session($mode) as [$checkpoint, $events]) {
+            yield from (new SchemaDecoder($checkpoint))->decode($events);
+        }
     }
 
-    private function stream(StartupMode $mode, bool $namedRows): \Generator
+    /**
+     * 串行回调。正常返回即确认，异常直接传给调用方，未确认的事务在恢复时重读。
+     * @param callable(Transaction):void $callback
+     */
+    public function subscribe(callable $callback, StartupMode $mode = StartupMode::AUTO): void
+    {
+        foreach ($this->session($mode) as [$checkpoint, $events, $store]) {
+            $this->stopRequested = false;
+            $file = $checkpoint->file;
+            $position = $checkpoint->position;
+            foreach ((new SchemaDecoder($checkpoint))->transactions($events) as $transaction) {
+                // 外库事务也需要越过提交边界，避免长期停留在旧日志文件。
+                if ($transaction->getEvents()) {
+                    $result = $callback($transaction);
+                    if ($result instanceof \Generator) {
+                        throw new \LogicException('订阅回调必须同步完成，不能返回生成器');
+                    }
+                    unset($result);
+                }
+                $store->advance($transaction, $file, $position, $checkpoint->lowerCaseTableNames);
+                $file = $transaction->getBinlogFile();
+                $position = $transaction->getEndPosition();
+                unset($transaction);
+                if ($this->stopRequested) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /** 在回调中调用，当前事务确认成功后结束本次订阅。 */
+    public function stop(): void
+    {
+        $this->stopRequested = true;
+    }
+
+    /** 在订阅锁内只打开一次会话，三种读取方式共享同一份起点和复制连接。 */
+    private function session(StartupMode $mode): \Generator
     {
         $config = clone $this->config;
         $serverId = $config->getServerId();
@@ -85,8 +127,9 @@ class MysqlCdc
         $lock = $this->acquire($store);
         try {
             $checkpoint = Bootstrap::initialize($config, $store, $mode);
+            $config->setDatabase('');
             $events = (new ReplicationConnection($config))->events($checkpoint, $serverId);
-            yield from ($namedRows ? (new SchemaDecoder($checkpoint))->decode($events) : $events);
+            yield [$checkpoint, $events, $store];
         } finally {
             $this->release($lock);
         }

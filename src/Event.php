@@ -1,0 +1,115 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc;
+
+use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
+use EasySwoole\MysqlCdc\Binlog\EventType as BinlogType;
+use EasySwoole\MysqlCdc\Schema\Table;
+
+/** 一行 DML 或一条 DDL。多表 DDL 通过 getSchemaChanges() 读取所有受影响的表。 */
+final class Event
+{
+    /** @param list<SchemaChange> $schemaChanges */
+    private function __construct(
+        private readonly EventType $type,
+        private readonly string $database,
+        private readonly ?string $table,
+        private readonly ?Table $schema,
+        private readonly ?array $before,
+        private readonly ?array $after,
+        private readonly int $timestamp,
+        private readonly ?string $sql,
+        private readonly array $schemaChanges,
+        /** DDL 后的库默认排序规则，删库后为 null。 */
+        public readonly ?string $databaseCollation,
+    ) {
+    }
+
+    /** @internal */
+    public static function row(NamedRow $row, ?string $sql): self
+    {
+        $type = match ($row->event->type) {
+            BinlogType::WRITE_ROWS => EventType::INSERT,
+            BinlogType::UPDATE_ROWS => EventType::UPDATE,
+            BinlogType::DELETE_ROWS => EventType::DELETE,
+        };
+        return new self($type, $row->database, $row->table, $row->schema, $row->before, $row->after,
+            $row->event->timestamp, $sql, [], null);
+    }
+
+    /** @internal */
+    public static function ddl(string $database, string $sql, int $timestamp, array $changes, ?string $collation): self
+    {
+        $single = count($changes) === 1 ? $changes[0] : null;
+        return new self(EventType::DDL, $database, $single?->afterTable ?? $single?->beforeTable,
+            $single?->afterSchema ?? $single?->beforeSchema, null, null, $timestamp, $sql, $changes, $collation);
+    }
+
+    public function getType(): EventType
+    {
+        return $this->type;
+    }
+
+    public function getDatabase(): string
+    {
+        return $this->database;
+    }
+
+    public function getTable(): ?string
+    {
+        return $this->table;
+    }
+
+    public function getSchema(): ?Table
+    {
+        return $this->schema;
+    }
+
+    public function getPrimaryKey(): array
+    {
+        return $this->schema?->getPrimaryKey() ?? [];
+    }
+
+    public function getBefore(): ?array
+    {
+        return $this->before;
+    }
+
+    public function getAfter(): ?array
+    {
+        return $this->after;
+    }
+
+    /** INSERT 和 DELETE 返回镜像中的字段。UPDATE 仅比较同时存在的新旧值。 */
+    public function getChangedColumns(): array
+    {
+        if ($this->type !== EventType::UPDATE) {
+            return array_keys($this->after ?? $this->before ?? []);
+        }
+        $changed = [];
+        foreach ($this->after as $name => $value) {
+            if (array_key_exists($name, $this->before) && $value !== $this->before[$name]) {
+                $changed[] = $name;
+            }
+        }
+        return $changed;
+    }
+
+    public function getTimestamp(): int
+    {
+        return $this->timestamp;
+    }
+
+    public function getSql(): ?string
+    {
+        return $this->sql;
+    }
+
+    /** @return list<SchemaChange> */
+    public function getSchemaChanges(): array
+    {
+        return $this->schemaChanges;
+    }
+}

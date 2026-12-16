@@ -33,6 +33,9 @@ final class SchemaRepository
             throw new SchemaException("暂不支持 lower_case_table_names={$mode} 的库表名规则");
         }
         $repository = new self($mode === 1);
+        if (($checkpoint->schemaMetadata['dropped'] ?? false) === true && !$checkpoint->tables) {
+            return $repository;
+        }
         $repository->load($checkpoint->database, $checkpoint->tables, $checkpoint->schemaMetadata);
         return $repository;
     }
@@ -54,6 +57,17 @@ final class SchemaRepository
         }
         $this->tables[$database] = $loaded;
         $this->collations[$database] = $metadata['collation'];
+    }
+
+    /** @return array<string,Table> 只复制映射，结构对象不可变。 */
+    public function tables(string $database): array
+    {
+        return $this->tables[$this->normalize($database)] ?? [];
+    }
+
+    public function databaseCollation(string $database): ?string
+    {
+        return $this->collations[$this->normalize($database)] ?? null;
     }
 
     public function hasTable(string $database, string $name): bool

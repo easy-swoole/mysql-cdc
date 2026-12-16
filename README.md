@@ -1,6 +1,6 @@
 # easyswoole/mysql-cdc
 
-基于 Swoole 协程读取 MySQL binlog。`events()` 提供实例级原始事件，`rows()` 按日志顺序在内存中应用 DDL，返回订阅库中带历史列名的行。当前支持首次快照和断点重读，尚未实现事务组装、事件分发、下游确认及消费位点推进。
+基于 Swoole 协程读取 MySQL binlog。`events()` 提供实例级原始事件，`rows()` 按日志顺序在内存中应用 DDL，返回订阅库中带历史列名的行。`subscribe()` 按事务串行回调，正常返回后将消费位点和对应表结构一起提交至 SQLite。
 
 ## 运行
 
@@ -9,9 +9,10 @@
 ```php
 <?php
 
-use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Transaction;
 
 require __DIR__ . '/vendor/autoload.php';
 
@@ -27,18 +28,51 @@ Swoole\Coroutine\run(static function (): void {
         'sqlitePath' => __DIR__ . '/shop.sqlite',
     ]));
 
-    foreach ($cdc->events() as $event) {
-        printf("%s (%d)，下一位置 %d\n", $event->type->name, $event->typeCode, $event->nextPosition);
-        if ($event->type === EventType::QUERY) {
-            printf("默认库 %s，SQL %s\n", $event->data->database, $event->data->sql);
+    $cdc->subscribe(static function (Transaction $transaction): void {
+        foreach ($transaction->getEvents() as $event) {
+            if ($event->getType() === EventType::DDL) {
+                var_dump($event->getSql(), $event->getSchemaChanges());
+                continue;
+            }
+            printf("%s.%s %s\n", $event->getDatabase(), $event->getTable(), $event->getType()->value);
+            var_dump($event->getBefore(), $event->getAfter());
         }
-    }
+        // 在返回之前完成下游写入。失败时抛出异常。
+    });
 });
+```
+
+## 事务订阅与确认
+
+`$cdc->subscribe($callback, StartupMode::AUTO)` 持续读取复制流。一个事务只回调一次，跨表、多语句和批量写入都保留原始顺序。每行 DML 生成一个 `Event`，每条支持的库表 DDL 生成一个 `Event`。独立 DDL 在 QUERY 结束后交付。`CREATE TABLE ... SELECT` 若在事务中记录建表和写入，将等到提交边界后一起交付。其他库的事件会过滤掉，空事务只推进位点。
+
+| 对象 | 可用数据 |
+|---|---|
+| `Transaction` | `getGtid()`、`getXid()`、`getServerId()`、`getServerUuid()`、`getBinlogFile()`、`getStartPosition()`、`getEndPosition()`、`getTimestamp()`、`getEvents()`、`isDdl()` |
+| `Event` | `getType()`、`getDatabase()`、`getTable()`、`getSchema()`、`getPrimaryKey()`、`getBefore()`、`getAfter()`、`getChangedColumns()`、`getTimestamp()`、`getSql()`、`getSchemaChanges()` |
+| `SchemaChange` | `beforeDatabase`、`beforeTable`、`beforeSchema`、`afterDatabase`、`afterTable`、`afterSchema`。新增、删除时缺失的一端为 `null` |
+
+- 业务枚举为 `EasySwoole\MysqlCdc\EventType`，值为 `INSERT`、`UPDATE`、`DELETE` 和 `DDL`。多表 DDL 用 `getSchemaChanges()` 按操作顺序读取。`getSql()` 返回日志中记录的 SQL。DML 需要写入会话开启 `binlog_rows_query_log_events`，否则返回 `null`。
+- 事务起点包含 GTID 或匿名 GTID 事件，结束位置是下一读取位置。事务时间戳取结束事件。匿名事务的 `getGtid()` 为 `null`，未记录 XID 时 `getXid()` 为 `null`。`isDdl()` 表示事务包含 DDL。
+- 回调内的 `getCheckpoint()` 仍指向上次确认的位置。回调正常返回即确认，返回 `false` 也会确认。需要在确认后退出时，可在回调内调用 `$cdc->stop()`。回调必须同步完成，不能返回生成器。回调抛出异常或 SQLite 写入失败会终止本次订阅，异常向上传递。
+- 下游写入成功后、本地提交前若进程退出，重启可能重复交付。下游可用 GTID 做幂等处理。匿名事务在同一源实例和日志序列内可用源 UUID、文件名和结束位置组合识别。恢复仍按文件和位点进行。
+- 整个事务的行镜像会暂存在内存中，请为大事务预留空间。订阅遇到 XA、带标签 GTID、压缩事务、局部 JSON 更新或无法确认边界的事件会停止。心跳、语句结束和未提交的行不会触发确认。
+
+### SQLite 存储
+
+`cdc_checkpoint` 保存源信息、文件位点、时间和库级元数据，`cdc_schema` 每张表一条记录。普通 DML 只更新断点。DDL 在同一个 SQLite 事务内修改受影响的表和位点，保留最近一次确认的结构。未确认的内存变化随订阅结束而丢弃。当前使用版本 4 的断点格式，开发期版本 3 的单行快照不能直接续读，读取时会报告 `INVALID_SCHEMA`。`RESET` 会放弃原起点之后的积压，仅在允许跳过时使用。
+
+### 只读接口
+
+```php
+foreach ($cdc->events() as $event) {
+    printf("%s (%d)，下一位置 %d\n", $event->type->name, $event->typeCode, $event->nextPosition);
+}
 ```
 
 - `initialize()` 可以单独调用，返回包含源实例 UUID、数据库名、日志文件、位置和有序列定义的 `Checkpoint`。通过 `$checkpoint->tables['orders']` 查看列定义，`$checkpoint->schemaMetadata['tables']['orders']` 查看表引擎、排序规则与索引。首次订阅不读取已有业务行。
 - `events()` 从开始迭代时自动初始化。它读取整个实例的事件，包含其他库的事件、轮转、格式描述和心跳。对于 `events()`，`database` 只限定采集表结构的范围。事件的 `raw` 保留完整 binlog 事件字节，包含源端附加的校验码。交付前会检查事件长度，在 CRC32 模式下还会校验事件内容。
-- 事件头的 `nextPosition` 可能为零，不能单独作为断点。当前读取不写回消费进度，重新调用会从同一初始断点重读。应用不能使用初始列定义直接映射后续 DDL 之后的行。
+- 事件头的 `nextPosition` 可能为零，不能单独作为断点。`events()` 和 `rows()` 不写回消费进度，重新调用会从最近的断点重读。应用不能使用初始列定义直接映射后续 DDL 之后的行。
 - 连接或读取出错时异常向上传递。结束迭代时应释放生成器以关闭复制连接。
 
 ## 按事件发生时的列名读取
@@ -140,7 +174,7 @@ foreach (file('tests/fixtures/binlog/fields80-minimal.hex', FILE_IGNORE_NEW_LINE
 
 ## 启动和恢复
 
-`initialize()`、`events()` 和 `rows()` 都接受 `EasySwoole\MysqlCdc\StartupMode`，默认使用 `AUTO`。只读事件时可以直接迭代 `events()`。
+`initialize()`、`events()`、`rows()` 和 `subscribe()` 都接受 `EasySwoole\MysqlCdc\StartupMode`，默认使用 `AUTO`。只读事件时可以直接迭代 `events()`。
 
 | 模式 | 无断点 | 断点有效 | 日志缺失、源端变化或快照无效 |
 |---|---|---|---|
@@ -148,16 +182,16 @@ foreach (file('tests/fixtures/binlog/fields80-minimal.hex', FILE_IGNORE_NEW_LINE
 | `RESUME` | 抛出异常 | 续读 | 抛出异常 |
 | `RESET` | 从源端当前位点首次采集 | 重新采集 | 重新采集 |
 
-常驻进程可先单独执行一次 `$cdc->initialize()` 建立订阅，后续启动使用 `$cdc->events(StartupMode::RESUME)`。这样即使 SQLite 文件意外丢失，也会停止并报告 `CheckpointError::NOT_FOUND`。
+常驻进程可先单独执行一次 `$cdc->initialize()` 建立订阅，后续启动使用 `$cdc->subscribe($callback, StartupMode::RESUME)`。这样即使 SQLite 文件意外丢失，也会停止并报告 `CheckpointError::NOT_FOUND`。
 
-- `$cdc->getCheckpoint()` 只读本地已提交的断点，没有断点时返回 `null`。`createdAt`、`updatedAt` 为 Unix 秒。当前只保存初始快照，`eventTimestamp` 为空。
-- `$cdc->initialize(StartupMode::RESET)` 会跳过原断点至新起点之间的事件。仅在确认可以放弃积压数据时单次调用。采集并校验成功后用一条 SQLite 语句替换原断点。采集或写入失败保留原断点。重置不能修复损坏的 SQLite 文件。
+- `$cdc->getCheckpoint()` 只读本地已提交的断点，没有断点时返回 `null`。`createdAt`、`updatedAt` 为 Unix 秒。`eventTimestamp` 初始为空，确认后为最近确认的事务结束事件时间。
+- `$cdc->initialize(StartupMode::RESET)` 会跳过原断点至新起点之间的事件。仅在确认可以放弃积压数据时单次调用。采集并校验成功后用一个 SQLite 事务替换原断点。采集或写入失败保留原断点。重置不能修复损坏的 SQLite 文件。
 - `$cdc->clear()` 无需连接 MySQL，删除当前订阅的位点和结构，保留数据库及表定义。可重复调用。下次 `AUTO` 启动会从当时的源端位点重新采集。
 - `Exception\CheckpointException` 的 `reason` 属性是 `CheckpointError` 枚举。例如 `BINLOG_PURGED` 表示找不到断点日志，`INVALID_SCHEMA` 表示结构无效，`STORAGE_ERROR` 表示本地存储操作失败。源库连接或启动条件检查失败会抛出 `Exception\BootstrapException`。
 
 ### 防止重复启动
 
-每个订阅使用固定的本机 SQLite 路径，启用 WAL，目录需允许创建辅助文件。`events()` 和 `rows()` 首次迭代时独占 `<sqlitePath>.lock`。同一实例、其他协程或独立进程并发启动同一订阅、初始化或清空时，会抛出 `Exception\SubscriptionLockedException`。此时仍能通过 `getCheckpoint()` 查询断点。独立订阅请分别配置 `sqlitePath` 和 `serverId`。
+每个订阅使用固定的本机 SQLite 路径，启用 WAL，目录需允许创建辅助文件。`subscribe()` 运行期间、`events()` 和 `rows()` 迭代期间均独占 `<sqlitePath>.lock`。同一实例、其他协程或独立进程并发启动同一订阅、初始化或清空时，会抛出 `Exception\SubscriptionLockedException`。此时仍能通过 `getCheckpoint()` 查询断点。独立订阅请分别配置 `sqlitePath` 和 `serverId`。
 
 在自定义进程启动后再开始迭代。若保留了生成器变量，提前退出循环后应在 `finally` 中 `unset($stream)` 并释放其他引用。最后一个持锁文件描述符关闭后，其他进程就能接管。不要删除 `.lock` 文件，也不要在持锁期间派生继承该句柄的子进程。
 
@@ -253,6 +287,8 @@ composer test:unit
 vendor/bin/phpunit --testsuite unit --filter 'EventTest|BinlogStreamTest'
 # 离线验证字段值、空值位图和异常输入
 vendor/bin/phpunit tests/Unit/RowDecoderTest.php
+# 离线验证事务边界、GTID、回滚和原子断点
+vendor/bin/phpunit tests/Unit/TransactionTest.php
 # 离线验证 DDL 顺序、跨库范围、表映射和历史列名
 vendor/bin/phpunit tests/Unit/SchemaDecoderTest.php
 # 只运行内存表结构的离线测试
@@ -269,6 +305,8 @@ vendor/bin/phpunit tests/Unit/Schema/DdlRegressionTest.php --filter '本地/'
 vendor/bin/phpunit tests/Integration/ReplicationTest.php
 # 在隔离实例逐组写入字段，核对插入、更新和删除的行镜像
 vendor/bin/phpunit tests/Integration/RowDecoderTest.php
+# 在隔离实例验证订阅确认、SQLite 故障和回调期间强杀进程
+vendor/bin/phpunit tests/Integration/SubscribeTest.php
 # 在隔离实例验证停机改表、日志轮转、中断重读和跨库迁表停止
 vendor/bin/phpunit tests/Integration/SchemaDecoderTest.php
 # 只运行结构对照，连接下方说明中的隔离 MySQL

@@ -6,16 +6,22 @@ namespace EasySwoole\MysqlCdc\Storage;
 
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Event;
+use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
+use EasySwoole\MysqlCdc\Transaction;
 use PDO;
 use PDOException;
 
 /** @internal 一个 SQLite 文件对应一个订阅。写操作由调用方持有订阅锁。 */
 final class CheckpointStore
 {
-    private const SCHEMA_VERSION = 3;
+    private const SCHEMA_VERSION = 4;
+    private const JSON = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
+    private ?PDO $writer = null;
     public readonly string $path;
 
     public function __construct(string $path)
@@ -58,27 +64,43 @@ final class CheckpointStore
         }
         try {
             $db = $this->open(true);
-            if (!$this->hasTable($db)) {
+            // 两次 SELECT 共享一个读快照，避免并发确认时组合出两个版本。
+            $db->beginTransaction();
+            if (!self::hasTable($db, 'cdc_checkpoint')) {
                 return null;
             }
             $row = $db->query('SELECT * FROM cdc_checkpoint WHERE id = 1')->fetch(PDO::FETCH_ASSOC);
-        } catch (PDOException $error) {
-            throw $this->storageError($error);
-        }
-        if ($row === false) {
-            return null;
-        }
-        try {
+            if ($row === false) {
+                return null;
+            }
             $schema = json_decode($row['schema_json'], true, 512, JSON_THROW_ON_ERROR);
             if (($schema['version'] ?? null) !== self::SCHEMA_VERSION
                 || !isset($schema['tables'], $schema['metadata'], $schema['lowerCaseTableNames'])) {
                 throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点结构不完整或格式不支持');
             }
+            $tables = [];
+            $metadata = $schema['metadata'];
+            $metadata['tables'] = [];
+            foreach ($db->query('SELECT table_name, definition FROM cdc_schema ORDER BY rowid') as $table) {
+                $name = $table['table_name'];
+                $definition = json_decode($table['definition'], true, 512, JSON_THROW_ON_ERROR);
+                if (!isset($definition['columns'], $definition['metadata'])) {
+                    throw new CheckpointException(CheckpointError::INVALID_SCHEMA, "断点缺少表结构：{$name}");
+                }
+                $tables[$name] = $definition['columns'];
+                $metadata['tables'][$name] = $definition['metadata'];
+            }
+            $db->commit();
+            if ($schema['tables'] !== count($tables)) {
+                throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点表数量不一致');
+            }
             $checkpoint = new Checkpoint(
                 $row['server_uuid'], $row['db_name'], $row['binlog_file'], $row['binlog_position'],
-                $schema['tables'], $schema['metadata'], $schema['lowerCaseTableNames'],
+                $tables, $metadata, $schema['lowerCaseTableNames'],
                 $row['created_at'], $row['updated_at'], $row['event_timestamp'],
             );
+        } catch (PDOException $error) {
+            throw $this->storageError($error);
         } catch (\InvalidArgumentException $error) {
             throw new CheckpointException(CheckpointError::INVALID_POSITION, $error->getMessage(), $error);
         } catch (\JsonException | \TypeError $error) {
@@ -94,33 +116,27 @@ final class CheckpointStore
         if (!is_file($this->path)) {
             return;
         }
-        try {
-            $db = $this->open(false);
-            if ($this->hasTable($db)) {
-                $db->exec('DELETE FROM cdc_checkpoint WHERE id = 1');
+        $this->write(static function (PDO $db): void {
+            foreach (['cdc_schema', 'cdc_checkpoint'] as $name) {
+                if (self::hasTable($db, $name)) {
+                    $db->exec("DELETE FROM {$name}");
+                }
             }
-        } catch (PDOException $error) {
-            throw $this->storageError($error);
-        }
+        });
     }
 
-    private function hasTable(PDO $db): bool
+    private static function hasTable(PDO $db, string $name): bool
     {
-        return (bool) $db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cdc_checkpoint'")->fetchColumn();
+        $statement = $db->prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+        $statement->execute([$name]);
+        return (bool) $statement->fetchColumn();
     }
 
-    /** 首次采集禁止覆盖。显式重置通过单条语句原子替换，失败时保留上一个断点。 */
+    /** 首次采集禁止覆盖。重置时原子替换所有表及位点。 */
     public function initialize(Checkpoint $checkpoint, bool $replace = false): void
     {
         $this->validate($checkpoint);
-        try {
-            $json = json_encode([
-                'version' => self::SCHEMA_VERSION,
-                'lowerCaseTableNames' => $checkpoint->lowerCaseTableNames,
-                'tables' => $checkpoint->tables,
-                'metadata' => $checkpoint->schemaMetadata,
-            ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-            $db = $this->open(false);
+        $this->write(function (PDO $db) use ($checkpoint, $replace): void {
             $db->exec('CREATE TABLE IF NOT EXISTS cdc_checkpoint (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 server_uuid TEXT NOT NULL,
@@ -132,14 +148,96 @@ final class CheckpointStore
                 updated_at INTEGER NOT NULL,
                 event_timestamp INTEGER
             )');
+            $db->exec('CREATE TABLE IF NOT EXISTS cdc_schema (
+                table_name TEXT PRIMARY KEY NOT NULL,
+                definition TEXT NOT NULL
+            )');
             $insert = $replace ? 'INSERT OR REPLACE' : 'INSERT';
             $statement = $db->prepare("{$insert} INTO cdc_checkpoint
                 (id, server_uuid, db_name, binlog_file, binlog_position, schema_json, created_at, updated_at, event_timestamp)
                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)");
+            $metadata = $checkpoint->schemaMetadata;
+            unset($metadata['tables']);
             $statement->execute([
                 $checkpoint->serverUuid, $checkpoint->database, $checkpoint->file, $checkpoint->position,
-                $json, $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp,
+                self::header($checkpoint->lowerCaseTableNames, count($checkpoint->tables), $metadata),
+                $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp,
             ]);
+            $db->exec('DELETE FROM cdc_schema');
+            foreach ($checkpoint->tables as $name => $columns) {
+                self::saveTable($db, (string) $name, $columns, $checkpoint->schemaMetadata['tables'][$name]);
+            }
+        });
+    }
+
+    private static function header(int $mode, int $count, array $metadata): string
+    {
+        return json_encode(['version' => self::SCHEMA_VERSION, 'lowerCaseTableNames' => $mode,
+            'tables' => $count, 'metadata' => $metadata], self::JSON);
+    }
+
+    private static function saveTable(PDO $db, string $name, array $columns, array $metadata): void
+    {
+        $db->prepare('INSERT INTO cdc_schema (table_name, definition) VALUES (?, ?)
+            ON CONFLICT(table_name) DO UPDATE SET definition = excluded.definition')
+            ->execute([$name, json_encode(['columns' => $columns, 'metadata' => $metadata], self::JSON)]);
+    }
+
+    private static function applyDdl(PDO $db, Event $event): void
+    {
+        foreach ($event->getSchemaChanges() as $change) {
+            if ($change->beforeTable !== null && $change->beforeTable !== $change->afterTable) {
+                $db->prepare('DELETE FROM cdc_schema WHERE table_name = ?')->execute([$change->beforeTable]);
+            }
+            $table = $change->afterSchema;
+            if ($table !== null && ($change->beforeSchema !== $table || $change->beforeTable !== $change->afterTable)) {
+                self::saveTable($db, $change->afterTable, $table->getColumns(), SnapshotCodec::encodeMetadata($table));
+            }
+        }
+    }
+
+    /** 回调成功后调用。DML 只写位点，DDL 与受影响的表在同一事务内提交。 */
+    public function advance(Transaction $transaction, string $file, int $position, int $caseMode): void
+    {
+        $this->write(function (PDO $db) use ($transaction, $file, $position, $caseMode): void {
+            $set = 'binlog_file = ?, binlog_position = ?, updated_at = ?, event_timestamp = ?';
+            $args = [$transaction->getBinlogFile(), $transaction->getEndPosition(), time(), $transaction->getTimestamp()];
+            $metadata = null;
+            foreach ($transaction->getEvents() as $event) {
+                if ($event->getType() === EventType::DDL) {
+                    self::applyDdl($db, $event);
+                    $metadata = $event->databaseCollation === null
+                        ? ['dropped' => true] : ['collation' => $event->databaseCollation];
+                }
+            }
+            if ($metadata !== null) {
+                $set .= ', schema_json = ?';
+                $count = (int) $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn();
+                $args[] = self::header($caseMode, $count, $metadata);
+            }
+            $update = $db->prepare("UPDATE cdc_checkpoint SET {$set}
+                WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?");
+            $update->execute([...$args, $transaction->getServerUuid(), $file, $position]);
+            if ($update->rowCount() !== 1) {
+                throw new CheckpointException(CheckpointError::INVALID_POSITION, '已确认位点发生变化或断点不存在');
+            }
+        });
+    }
+
+    private function write(callable $operation): void
+    {
+        try {
+            $db = $this->writer ??= $this->open(false);
+            $db->beginTransaction();
+            try {
+                $operation($db);
+                $db->commit();
+            } catch (\Throwable $error) {
+                if ($db->inTransaction()) {
+                    $db->rollBack();
+                }
+                throw $error;
+            }
         } catch (PDOException $error) {
             throw $this->storageError($error);
         } catch (\JsonException $error) {

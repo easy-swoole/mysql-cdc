@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
+use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\Parser\IndexParser;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -25,6 +26,12 @@ final class Bootstrap
         if ($mode === StartupMode::RESUME && $checkpoint === null) {
             throw new CheckpointException(CheckpointError::NOT_FOUND, '没有可恢复的订阅断点');
         }
+        // 恢复时目标库可能已被删除，需要先重放 DROP DATABASE 及其后的日志。
+        $database = $config->getDatabase();
+        if ($checkpoint !== null) {
+            $config = clone $config;
+            $config->setDatabase('');
+        }
         $connection = new Connection($config);
         try {
             $connection->connect();
@@ -37,7 +44,10 @@ final class Bootstrap
                 if ($checkpoint->serverUuid !== $source['uuid']) {
                     throw new CheckpointException(CheckpointError::SERVER_CHANGED, '断点所属的 MySQL 实例与当前订阅不一致');
                 }
-                if ($checkpoint->database !== $source['db_name']) {
+                if ($lowerCaseTableNames === 1) {
+                    $database = IdentifierCase::lower($database);
+                }
+                if ($checkpoint->database !== $database) {
                     throw new CheckpointException(CheckpointError::DATABASE_CHANGED, '断点所属的数据库与当前订阅不一致');
                 }
                 if ($checkpoint->lowerCaseTableNames !== $lowerCaseTableNames) {

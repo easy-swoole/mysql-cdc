@@ -90,7 +90,7 @@ final class SnapshotCodec
         ];
     }
 
-    private static function encodeMetadata(Table $table): array
+    public static function encodeMetadata(Table $table): array
     {
         $metadata = [
             'collation' => $table->collation,
