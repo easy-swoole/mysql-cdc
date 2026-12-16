@@ -1,6 +1,6 @@
 # easyswoole/mysql-cdc
 
-基于 Swoole 协程读取 MySQL binlog。当前提供首次订阅快照、断点校验和原始事件流，已提供可独立调用的内存表结构仓库。原始事件流尚未自动应用 DDL，也未实现行数据解码、下游确认及消费位点推进。
+基于 Swoole 协程读取 MySQL binlog。当前支持首次订阅快照、断点恢复、基础事件解码和独立的内存表结构仓库。事件流尚未自动应用 DDL，也未实现行值解码、事务分发、下游确认及消费位点推进。
 
 ## 运行
 
@@ -9,6 +9,7 @@
 ```php
 <?php
 
+use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\MysqlCdc;
 
@@ -27,15 +28,47 @@ Swoole\Coroutine\run(static function (): void {
     ]));
 
     foreach ($cdc->events() as $event) {
-        printf("事件类型 %d，事件头中的下一位置 %d\n", $event->type, $event->nextPosition);
+        printf("%s (%d)，下一位置 %d\n", $event->type->name, $event->typeCode, $event->nextPosition);
+        if ($event->type === EventType::QUERY) {
+            printf("默认库 %s，SQL %s\n", $event->data->database, $event->data->sql);
+        }
     }
 });
 ```
 
 - `initialize()` 可以单独调用，返回包含源实例 UUID、数据库名、日志文件、位置和有序列定义的 `Checkpoint`。通过 `$checkpoint->tables['orders']` 查看列定义，`$checkpoint->schemaMetadata['tables']['orders']` 查看表引擎、排序规则与索引。首次订阅不读取已有业务行。
-- `events()` 从开始迭代时自动初始化。它读取整个实例的事件，包含其他库的事件、轮转、格式描述和心跳。`database` 只限定采集表结构的范围。事件的 `raw` 保留完整 binlog 事件字节，包含源端附加的校验码，当前仅校验长度。
+- `events()` 从开始迭代时自动初始化。它读取整个实例的事件，包含其他库的事件、轮转、格式描述和心跳。`database` 只限定采集表结构的范围。事件的 `raw` 保留完整 binlog 事件字节，包含源端附加的校验码。交付前会检查事件长度，在 CRC32 模式下还会校验事件内容。
 - 事件头的 `nextPosition` 可能为零，不能单独作为断点。当前读取不写回消费进度，重新调用会从同一初始断点重读。应用不能使用初始列定义直接映射后续 DDL 之后的行。
 - 连接或读取出错时异常向上传递。结束迭代时应释放生成器以关闭复制连接。
+
+## Binlog 事件解码
+
+`$event->type` 是 `Binlog\EventType` 枚举，`typeCode` 保留原始数字。按枚举分支读取 `$event->data`。`raw` 从 19 字节公共头开始，不含复制包的 OK 字节。`checksum` 是 `Binlog\Checksum` 枚举。
+
+| 事件类型 | 已解码内容 |
+|---|---|
+| `FORMAT_DESCRIPTION` | binlog 版本、源端版本、创建时间、公共头长度和各事件的固定头长度 |
+| `ROTATE`、`HEARTBEAT` | 文件名 `file`。轮转还包含目标文件的 `position`，与公共头的 `nextPosition` 分开 |
+| `QUERY` | 线程 ID、执行时间、错误码、默认库、SQL 原始字节、状态变量、SQL 模式位掩码、字符集和排序规则编号、DDL XID |
+| `GTID`、`ANONYMOUS_GTID`、`XID` | GTID 标志、SID、GNO、逻辑时钟及原始扩展字节，或事务提交编号 `xid`。恢复仍使用文件名和位置 |
+| `TABLE_MAP` | 表 ID、库表名、列数、列类型字节、列元数据、可空位图和可选元数据 |
+| `ROWS_QUERY` | 行事件对应的原始 SQL，取决于写入会话是否开启了记录 |
+| `WRITE_ROWS`、`UPDATE_ROWS`、`DELETE_ROWS` | v2 行事件的表 ID、标志、额外数据、列数、列位图和原始 `rowBytes`。UPDATE 另含 `afterBitmap` |
+
+`STOP` 无事件体。尚未解析的类型（如 `PREVIOUS_GTIDS`、`GTID_TAGGED`）保留头部和原始数据，`data` 为空。未知类型对应 `EventType::UNKNOWN`。不能凭 `data === null` 判断事件可跳过。校验失败、已支持的头部布局不匹配或无法识别 QUERY 状态变量时抛出 `Exception\BinlogException`。
+
+离线测试时，每条流单独创建一个解码器，按顺序传入完整事件。首个模拟轮转事件使用复制会话的校验算法，后续算法由各文件的格式描述决定。
+
+```php
+use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\EventDecoder;
+
+$decoder = new EventDecoder(Checksum::CRC32);
+foreach (file('tests/fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES) as $hex) {
+    $event = $decoder->decode(hex2bin($hex));
+    echo $event->type->name, PHP_EOL;
+}
+```
 
 ## 启动和恢复
 
@@ -148,6 +181,8 @@ $copy->load('shop', $snapshot['tables'], $snapshot['metadata']);
 ```sh
 composer test
 composer test:unit
+# 离线检查事件解码和真实复制流重放
+vendor/bin/phpunit --testsuite unit --filter 'EventTest|BinlogStreamTest'
 # 只运行内存表结构的离线测试
 vendor/bin/phpunit --testsuite unit --group ddl
 
@@ -158,6 +193,8 @@ vendor/bin/phpunit tests/Unit/Schema --filter 'TableEvolutionTest|IndexResolverT
 # 逐步重放本地 DDL 并核对固定预期
 vendor/bin/phpunit tests/Unit/Schema/DdlRegressionTest.php --filter '本地/'
 
+# 验证复制流、跨表事务中断重读及建表后多次改列，需指定隔离实例
+vendor/bin/phpunit tests/Integration/ReplicationTest.php
 # 只运行结构对照，连接下方说明中的隔离 MySQL
 vendor/bin/phpunit --testsuite integration --group ddl
 # 单独验证首次采集、SQLite 重载和改表后的索引类型
@@ -176,7 +213,7 @@ vendor/bin/phpunit --testsuite unit --filter 'Maxwell/DDLIntegrationTest/testPKs
 
 Canal 和 Maxwell 的 DDL 输入和预期结果已随仓库提供。`composer test:unit` 默认运行全部离线用例，不需要上游仓库、Java 或 MySQL。用例名中的 `[拒绝]` 和 `[混合]` 表示包含预期抛出异常的输入。用例通过只表示行为符合记录的预期。覆盖范围、版本及已知差异见 [测试资源说明](tests/fixtures/README.md)。
 
-集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
+集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，测试连接需要能设置会话级 `binlog_rows_query_log_events`。测试分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
 
 ```sh
 export CDC_TEST_PASSWORD="$(openssl rand -hex 16)"

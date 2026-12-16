@@ -1,4 +1,21 @@
-# DDL 回归用例
+# 回归用例
+
+## Binlog 事件
+
+[binlog](binlog/) 下的三个文件来自本地临时 MySQL 容器的复制连接。每行一个十六进制事件，保留公共头和完整尾部，不含网络包头、OK 字节或磁盘文件魔数。只包含测试库 `cdc_test` 的合成数据。
+
+| 文件 | 版本 | 校验 | GTID |
+|---|---|---|---|
+| `mysql80-crc32.hex` | 8.0.46 | CRC32 | OFF |
+| `mysql84-gtid-crc32.hex` | 8.4.13 | CRC32 | ON |
+| `mysql84-none.hex` | 8.4.13 | NONE | OFF |
+
+采集时从文件中间记录断点，在隔离实例依次建表 `probe (id INT PRIMARY KEY, s VARCHAR(30))`、插入 `(1, 'abc')`、删表并轮转日志。从断点重读至首次心跳，每组 16 个事件。[BinlogStreamTest](../Unit/BinlogStreamTest.php) 还会在内存中修改样例，验证损坏的 CRC、格式描述和算法切换。
+
+- [EventTest](../Unit/EventTest.php) 参考 [Canal QueryLogEventTest](https://github.com/alibaba/canal/blob/89ce385dd94a8d48bf5916ed914b8be67da2e172/dbsync/src/test/java/com/taobao/tddl/dbsync/binlog/event/QueryLogEventTest.java) 的标准状态变量、中文表名和截断边界。私有协议扩展不在支持范围。
+- [ReplicationTest](../Integration/ReplicationTest.php) 参考 [Maxwell BinlogConnectorReplicatorTest](https://github.com/zendesk/maxwell/blob/ee01abdf6463f1eeb887df60e72166bf6d6ede2c/src/test/java/com/zendesk/maxwell/replication/BinlogConnectorReplicatorTest.java) 的跨表事务场景。读到第一张表的写入事件后释放生成器，按文件位点重新打开流，核对事务标识、语句、表映射和 XID。此用例不测试自动重连、GTID 定位或事务级投递。
+
+## DDL 回归用例
 
 执行 `composer test:unit` 即可离线重放。用 `vendor/bin/phpunit tests/Unit/Schema --list-tests` 查看全部名称。每条独立 SQL 有自己的编号。需要前序表结构的语句按文件或上游方法分组，依次执行。
 
