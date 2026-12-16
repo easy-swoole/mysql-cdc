@@ -5,10 +5,15 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc;
 
 use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 
 class MysqlCdc
 {
+    private bool $running = false;
+
     public function __construct(protected Config $config)
     {
     }
@@ -18,24 +23,76 @@ class MysqlCdc
         return $this->config;
     }
 
-    /** 首次建立订阅快照，后续启动校验并加载已保存的断点。 */
-    public function initialize(): Checkpoint
+    /** 只读本地已提交的断点，不连接源端，也不创建订阅。 */
+    public function getCheckpoint(): ?Checkpoint
     {
-        return Bootstrap::initialize(clone $this->config);
+        return (new CheckpointStore($this->config->getSqlitePath()))->load();
+    }
+
+    /** 清除本地断点，下次 AUTO 从新的源端位点开始。 */
+    public function clear(): void
+    {
+        $store = new CheckpointStore($this->config->getSqlitePath());
+        $lock = $this->acquire($store);
+        try {
+            $store->clear();
+        } finally {
+            $this->release($lock);
+        }
+    }
+
+    /** 仅完成启动检查与快照采集，返回后不再占用订阅。 */
+    public function initialize(StartupMode $mode = StartupMode::AUTO): Checkpoint
+    {
+        $config = clone $this->config;
+        $store = new CheckpointStore($config->getSqlitePath());
+        $lock = $this->acquire($store);
+        try {
+            return Bootstrap::initialize($config, $store, $mode);
+        } finally {
+            $this->release($lock);
+        }
     }
 
     /**
-     * 读取实例级原始事件流。收到事件不表示下游已确认，因此这里不推进持久化位点。
+     * 开始迭代时取得独占锁，直到生成器结束或被释放。原始事件不推进断点。
      * @return \Generator<int, Event>
      */
-    public function events(): \Generator
+    public function events(StartupMode $mode = StartupMode::AUTO): \Generator
     {
         $config = clone $this->config;
         $serverId = $config->getServerId();
         if ($serverId === null || $serverId < 1 || $serverId > 0xffffffff) {
             throw new \InvalidArgumentException('serverId 必须是 1 到 4294967295 之间的整数');
         }
-        $checkpoint = Bootstrap::initialize($config);
-        yield from (new ReplicationConnection($config))->events($checkpoint, $serverId);
+        $store = new CheckpointStore($config->getSqlitePath());
+        $lock = $this->acquire($store);
+        try {
+            $checkpoint = Bootstrap::initialize($config, $store, $mode);
+            yield from (new ReplicationConnection($config))->events($checkpoint, $serverId);
+        } finally {
+            $this->release($lock);
+        }
+    }
+
+    private function acquire(CheckpointStore $store): SubscriptionLock
+    {
+        if ($this->running) {
+            throw new SubscriptionLockedException('当前实例已在使用中');
+        }
+        // 打开锁文件时可能切换协程，须先占用当前实例。
+        $this->running = true;
+        try {
+            return new SubscriptionLock($store->path);
+        } catch (\Throwable $error) {
+            $this->running = false;
+            throw $error;
+        }
+    }
+
+    private function release(SubscriptionLock $lock): void
+    {
+        $lock->release();
+        $this->running = false;
     }
 }

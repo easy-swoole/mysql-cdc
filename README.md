@@ -37,6 +37,31 @@ Swoole\Coroutine\run(static function (): void {
 - 事件头的 `nextPosition` 可能为零，不能单独作为断点。当前读取不写回消费进度，重新调用会从同一初始断点重读。应用不能使用初始列定义直接映射后续 DDL 之后的行。
 - 连接或读取出错时异常向上传递。结束迭代时应释放生成器以关闭复制连接。
 
+## 启动和恢复
+
+`initialize()` 和 `events()` 都接受 `EasySwoole\MysqlCdc\StartupMode`，默认使用 `AUTO`。只读事件时可以直接迭代 `events()`。
+
+| 模式 | 无断点 | 断点有效 | 日志缺失、源端变化或快照无效 |
+|---|---|---|---|
+| `AUTO` | 从源端当前位点首次采集 | 续读 | 抛出异常 |
+| `RESUME` | 抛出异常 | 续读 | 抛出异常 |
+| `RESET` | 从源端当前位点首次采集 | 重新采集 | 重新采集 |
+
+常驻进程可先单独执行一次 `$cdc->initialize()` 建立订阅，后续启动使用 `$cdc->events(StartupMode::RESUME)`。这样即使 SQLite 文件意外丢失，也会停止并报告 `CheckpointError::NOT_FOUND`。
+
+- `$cdc->getCheckpoint()` 只读本地已提交的断点，没有断点时返回 `null`。`createdAt`、`updatedAt` 为 Unix 秒。当前只保存初始快照，`eventTimestamp` 为空。
+- `$cdc->initialize(StartupMode::RESET)` 会跳过原断点至新起点之间的事件。仅在确认可以放弃积压数据时单次调用。采集并校验成功后用一条 SQLite 语句替换原断点。采集或写入失败保留原断点。重置不能修复损坏的 SQLite 文件。
+- `$cdc->clear()` 无需连接 MySQL，删除当前订阅的位点和结构，保留数据库及表定义。可重复调用。下次 `AUTO` 启动会从当时的源端位点重新采集。
+- `Exception\CheckpointException` 的 `reason` 属性是 `CheckpointError` 枚举。例如 `BINLOG_PURGED` 表示找不到断点日志，`INVALID_SCHEMA` 表示结构无效，`STORAGE_ERROR` 表示本地存储操作失败。源库连接或启动条件检查失败会抛出 `Exception\BootstrapException`。
+
+### 防止重复启动
+
+每个订阅使用固定的本机 SQLite 路径，启用 WAL，目录需允许创建辅助文件。`events()` 首次迭代时独占 `<sqlitePath>.lock`。同一实例、其他协程或独立进程并发启动同一订阅、初始化或清空时，会抛出 `Exception\SubscriptionLockedException`。此时仍能通过 `getCheckpoint()` 查询断点。独立订阅请分别配置 `sqlitePath` 和 `serverId`。
+
+在自定义进程启动后再开始迭代。若保留了生成器变量，提前退出循环后应在 `finally` 中 `unset($stream)` 并释放其他引用。最后一个持锁文件描述符关闭后，其他进程就能接管。不要删除 `.lock` 文件，也不要在持锁期间派生继承该句柄的子进程。
+
+该锁只防止同机并发消费。进程被强杀后，重新启动仍会从 SQLite 保存的位点重读，已经读过的事件可能再次出现。
+
 ## 内存表结构与 DDL
 
 `SchemaRepository` 在 PHP 内存里应用已经由 MySQL 执行成功的 DDL，无需辅助数据库。以下示例从空仓库开始，接入订阅时用 `SchemaRepository::fromCheckpoint($cdc->initialize())` 加载历史断点。
@@ -110,7 +135,7 @@ $copy->load('shop', $snapshot['tables'], $snapshot['metadata']);
 
 首次采集通过 `information_schema` 读取存储引擎及索引类型，对每张有索引的表额外执行一次 `SHOW CREATE TABLE`，按服务器给出的顺序保存索引并识别显式算法。采集连接单独启用 `sql_quote_show_create` 并清空会话 `sql_mode`，确保建表语句的引号与转义规则一致。
 
-重启后直接加载 SQLite 中与断点对应的表结构，检查源实例、数据库、已记录的 `lower_case_table_names`、日志文件及位置范围。断点文件被清理后会停止。不要删除 SQLite 文件来恢复订阅，文件不存在会建立新的起点。
+重启后直接加载 SQLite 中与断点对应的表结构，检查源实例、数据库、已记录的 `lower_case_table_names`、日志文件及位置范围。源库缺失对应 binlog 文件时，`AUTO` 和 `RESUME` 均停止并报告异常。
 
 已在 MySQL 8.0.46 和 8.4.13 验证。MySQL 8.0 使用 `SHOW MASTER STATUS`，8.4 使用 `SHOW BINARY LOG STATUS`。实例需提供 `binlog_transaction_compression` 等变量。启动时检查全局 ROW、FULL 行镜像、空行值选项及关闭事务压缩。写入连接的会话设置可能不同。
 
@@ -137,6 +162,8 @@ vendor/bin/phpunit tests/Unit/Schema/DdlRegressionTest.php --filter '本地/'
 vendor/bin/phpunit --testsuite integration --group ddl
 # 单独验证首次采集、SQLite 重载和改表后的索引类型
 vendor/bin/phpunit tests/Integration/BootstrapTest.php
+# 验证启动模式、协程和进程互斥，以及强杀后的恢复
+vendor/bin/phpunit tests/Integration/StartupTest.php
 
 # 列出所有离线 DDL 用例，含上游文件名、行号或方法名
 vendor/bin/phpunit tests/Unit/Schema --list-tests

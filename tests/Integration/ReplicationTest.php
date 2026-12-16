@@ -5,13 +5,15 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
+use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
-use RuntimeException;
 
 final class ReplicationTest extends MySqlTestCase
 {
@@ -26,7 +28,7 @@ final class ReplicationTest extends MySqlTestCase
 
     protected function tearDown(): void
     {
-        unlink($this->config->getSqlitePath());
+        $this->removeCheckpoint();
     }
 
     #[TestWith([false])]
@@ -68,7 +70,7 @@ final class ReplicationTest extends MySqlTestCase
         $sql->query("INSERT INTO {$table} VALUES (2, 'c')");
 
         $cdc = new MysqlCdc($this->config);
-        $checkpoint = $cdc->initialize();
+        $checkpoint = $cdc->initialize(StartupMode::RESUME);
         self::assertEquals($initial, $checkpoint, '重启时使用了新结构或新位点');
         $schema = SchemaRepository::fromCheckpoint($checkpoint);
         $old = $schema->getTable('cdc_test', $table);
@@ -86,6 +88,10 @@ final class ReplicationTest extends MySqlTestCase
 
         $this->verifyStream($sql, $cdc, $table);
         self::assertEquals($initial, $cdc->initialize(), '未确认的读取推进了断点');
+        $reset = $cdc->initialize(StartupMode::RESET);
+        self::assertSame(['id', 'new_name'], array_column($reset->tables[$table], 'COLUMN_NAME'));
+        self::assertNotSame([$initial->file, $initial->position], [$reset->file, $reset->position]);
+        self::assertEquals($reset, $cdc->initialize(StartupMode::RESUME));
     }
 
     private function verifyStream(Connection $sql, MysqlCdc $cdc, string $table): void
@@ -135,10 +141,13 @@ final class ReplicationTest extends MySqlTestCase
             $db = new PDO('sqlite:' . $this->config->getSqlitePath());
             $db->exec("UPDATE cdc_checkpoint SET binlog_file = 'missing.000000'");
 
-            $this->expectException(RuntimeException::class);
+            $this->expectException(CheckpointException::class);
             $this->expectExceptionMessage('missing.000000');
             try {
                 $cdc->initialize();
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::BINLOG_PURGED, $error->reason);
+                throw $error;
             } finally {
                 self::assertSame('missing.000000', $db->query('SELECT binlog_file FROM cdc_checkpoint')->fetchColumn());
             }

@@ -4,22 +4,27 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Parser\IndexParser;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use EasySwoole\Mysqli\Protocol\Connection;
-use RuntimeException;
 
-/** 仅在启动期间使用普通查询连接。 */
+/** @internal 在持有订阅锁期间采集或校验断点，只在启动时连接源库。 */
 final class Bootstrap
 {
-    public static function initialize(Config $config): Checkpoint
+    public static function initialize(Config $config, CheckpointStore $store, StartupMode $mode): Checkpoint
     {
         if ($config->getDatabase() === '') {
             throw new \InvalidArgumentException('请指定订阅的 database');
         }
-        $store = new CheckpointStore($config->getSqlitePath());
+        $checkpoint = $mode === StartupMode::RESET ? null : $store->load();
+        if ($mode === StartupMode::RESUME && $checkpoint === null) {
+            throw new CheckpointException(CheckpointError::NOT_FOUND, '没有可恢复的订阅断点');
+        }
         $connection = new Connection($config);
         try {
             $connection->connect();
@@ -28,13 +33,15 @@ final class Bootstrap
                 throw new \InvalidArgumentException('复制客户端 serverId 不能与源库相同');
             }
             $lowerCaseTableNames = (int) $source['lower_case_table_names'];
-            $checkpoint = $store->load();
             if ($checkpoint !== null) {
-                if ($checkpoint->serverUuid !== $source['uuid'] || $checkpoint->database !== $source['db_name']) {
-                    throw new RuntimeException('断点所属的 MySQL 实例或数据库与当前订阅不一致');
+                if ($checkpoint->serverUuid !== $source['uuid']) {
+                    throw new CheckpointException(CheckpointError::SERVER_CHANGED, '断点所属的 MySQL 实例与当前订阅不一致');
+                }
+                if ($checkpoint->database !== $source['db_name']) {
+                    throw new CheckpointException(CheckpointError::DATABASE_CHANGED, '断点所属的数据库与当前订阅不一致');
                 }
                 if ($checkpoint->lowerCaseTableNames !== $lowerCaseTableNames) {
-                    throw new RuntimeException('源库 lower_case_table_names 与断点不一致');
+                    throw new CheckpointException(CheckpointError::CASE_MODE_CHANGED, '源库 lower_case_table_names 与断点不一致');
                 }
                 self::checkPosition($connection, $checkpoint);
                 return $checkpoint;
@@ -50,17 +57,19 @@ final class Bootstrap
             $before = self::position($connection, $sql);
             [$tables, $metadata] = self::tables($connection, $version);
             if ($before !== self::position($connection, $sql)) {
-                throw new RuntimeException('采集表结构期间 binlog 位点发生变化，请重新初始化');
+                throw new BootstrapException('采集表结构期间 binlog 位点发生变化，请重新初始化');
             }
             [$file, $position] = $before;
             $checkpoint = new Checkpoint(
                 $source['uuid'], $source['db_name'], $file, $position, $tables, $metadata, $lowerCaseTableNames,
             );
-            $store->initialize($checkpoint);
-            return $checkpoint;
+        } catch (MySqlException $error) {
+            throw new BootstrapException('启动时访问 MySQL 失败：' . $error->getMessage(), 0, $error);
         } finally {
             $connection->close();
         }
+        $store->initialize($checkpoint, $mode === StartupMode::RESET);
+        return $checkpoint;
     }
 
     private static function source(Connection $connection): array
@@ -72,11 +81,11 @@ final class Bootstrap
             @@global.binlog_row_value_options AS row_options,
             @@global.binlog_transaction_compression AS compression')[0];
         if (!(int) $source['enabled']) {
-            throw new RuntimeException('源库未开启 binlog');
+            throw new BootstrapException('源库未开启 binlog');
         }
         if ($source['log_format'] !== 'ROW' || $source['row_image'] !== 'FULL'
             || $source['row_options'] !== '' || (int) $source['compression'] !== 0) {
-            throw new RuntimeException('需要 ROW、完整行镜像、空 binlog_row_value_options 并关闭事务压缩');
+            throw new BootstrapException('需要 ROW、完整行镜像、空 binlog_row_value_options 并关闭事务压缩');
         }
         return $source;
     }
@@ -86,17 +95,17 @@ final class Bootstrap
         foreach ($connection->query('SHOW BINARY LOGS') as $log) {
             if ($log['Log_name'] === $checkpoint->file) {
                 if ((int) $log['File_size'] < $checkpoint->position) {
-                    throw new RuntimeException('断点超出 binlog 文件长度');
+                    throw new CheckpointException(CheckpointError::INVALID_POSITION, '断点超出 binlog 文件长度');
                 }
                 return;
             }
         }
-        throw new RuntimeException("源库已缺失断点文件 {$checkpoint->file}，无法续读");
+        throw new CheckpointException(CheckpointError::BINLOG_PURGED, "源库已缺失断点文件 {$checkpoint->file}，无法续读");
     }
 
     private static function position(Connection $connection, string $sql): array
     {
-        $row = $connection->query($sql)[0] ?? throw new RuntimeException('未获取到源库 binlog 位点');
+        $row = $connection->query($sql)[0] ?? throw new BootstrapException('未获取到源库 binlog 位点');
         return [$row['File'], (int) $row['Position']];
     }
 
@@ -156,10 +165,10 @@ final class Bootstrap
         $ddl = $connection->query("SHOW CREATE TABLE `{$quoted}`")[0]['Create Table'];
         $ordered = [];
         foreach (IndexParser::fromShowCreate($ddl, $version) as $name => $declaration) {
-            $index = $indexes[$name] ?? throw new RuntimeException("数据字典缺少索引：{$table}.{$name}");
+            $index = $indexes[$name] ?? throw new BootstrapException("数据字典缺少索引：{$table}.{$name}");
             if ($declaration->explicitAlgorithm && in_array($declaration->kind, [IndexType::BTREE, IndexType::HASH], true)) {
                 if ($declaration->kind->name !== $index['type']) {
-                    throw new RuntimeException("索引算法与数据字典不一致：{$table}.{$name}");
+                    throw new BootstrapException("索引算法与数据字典不一致：{$table}.{$name}");
                 }
                 $index['explicitAlgorithm'] = true;
             }
@@ -167,7 +176,7 @@ final class Bootstrap
             unset($indexes[$name]);
         }
         if ($indexes) {
-            throw new RuntimeException("建表语句缺少索引：{$table}." . array_key_first($indexes));
+            throw new BootstrapException("建表语句缺少索引：{$table}." . array_key_first($indexes));
         }
         return $ordered;
     }

@@ -37,6 +37,18 @@ abstract class MySqlTestCase extends TestCase
         }
     }
 
+    /** 测试进程全部退出订阅后，一并清理临时数据库的辅助文件。 */
+    protected function removeCheckpoint(?string $path = null): void
+    {
+        $path ??= $this->config->getSqlitePath();
+        foreach (['', '-wal', '-shm', '.lock'] as $suffix) {
+            $file = $path . $suffix;
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+    }
+
     /** 将协程中的断言失败和异常交回 PHPUnit 处理。 */
     protected function runInCoroutine(callable $test): void
     {

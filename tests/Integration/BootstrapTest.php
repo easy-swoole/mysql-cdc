@@ -30,7 +30,7 @@ final class BootstrapTest extends MySqlTestCase
                     try {
                         $this->verifySnapshot($sql, $db);
                     } finally {
-                        unlink($this->config->getSqlitePath());
+                        $this->removeCheckpoint();
                     }
                 } finally {
                     $sql->query("DROP DATABASE `{$db}`");
