@@ -15,11 +15,18 @@ final class ConfigTest extends TestCase
 {
     #[TestWith([['serverId' => '1']])]
     #[TestWith([['sqlitePath' => null]])]
+    #[TestWith([['checkPendingXa' => 1]])]
     #[TestWith([['compress' => 'true']])]
     public function testRejectsInvalidOptionTypes(array $options): void
     {
         $this->expectException(TypeError::class);
         new Config($options);
+    }
+
+    public function testPendingXaCheckIsOptIn(): void
+    {
+        self::assertFalse((new Config())->isCheckPendingXa());
+        self::assertTrue((new Config(['checkPendingXa' => true]))->isCheckPendingXa());
     }
 
     public function testProtocolCompressionIsOptIn(): void

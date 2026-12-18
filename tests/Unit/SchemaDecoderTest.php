@@ -140,6 +140,18 @@ final class SchemaDecoderTest extends TestCase
         self::assertArrayNotHasKey('by_a', $rows[1]->schema->indexes());
     }
 
+    public function testForeignCharsetIsFilteredOnlyForUnrelatedTables(): void
+    {
+        $events = [
+            self::query("CREATE TABLE other.a (i INT) COMMENT '\xe9'", charset: 8),
+            self::query("ALTER TABLE t COMMENT '\xe9'", 'other', charset: 8),
+            self::query('CREATE TABLE other.copy LIKE cdc_test.t'),
+            self::map(), self::write(),
+        ];
+        $rows = iterator_to_array((new SchemaDecoder(self::checkpoint()))->decode($events));
+        self::assertSame(['a' => 10, 'b' => 20], $rows[0]->after);
+    }
+
     public static function invalidStreams(): Generator
     {
         yield '缺少映射' => [[self::write()], 'TABLE_MAP'];
@@ -149,6 +161,8 @@ final class SchemaDecoderTest extends TestCase
         yield '删除后仍使用旧表' => [[self::query('DROP TABLE t'), self::map()], '表不存在'];
         yield '列数不符' => [[self::query('ALTER TABLE t ADD c INT'), self::map()], '列数'];
         yield '不支持的 DDL' => [[self::query('CREATE TABLE u AS SELECT * FROM t')], '完整建表语句'];
+        yield '跨库复制' => [[self::query('CREATE TABLE cdc_test.copy LIKE other.t')], '跨订阅库'];
+        yield '非 UTF8 库名' => [[self::query("DROP TABLE `\xe9`.t", charset: 8)], 'UTF-8'];
         yield '跨库导入' => [[self::query('ALTER TABLE other.t RENAME TO cdc_test.imported')], '跨订阅库'];
         yield '版本缺失' => [[self::query('/*!80400 DROP TABLE t */')], '源 MySQL 版本'];
         yield '非 UTF8 字符集' => [[self::query("ALTER TABLE t RENAME COLUMN a TO `\xe9`", charset: 8)], 'UTF-8'];

@@ -25,6 +25,7 @@ Swoole\Coroutine\run(static function (): void {
         'database' => 'shop',
         'serverId' => 10001,
         'compress' => true, // 可选，默认关闭 MySQL 网络协议压缩
+        'checkPendingXa' => false, // 可选，首次采集和 RESET 时检查源端待决 XA
         'sqlitePath' => __DIR__ . '/shop.sqlite',
     ]));
 
@@ -54,9 +55,15 @@ Swoole\Coroutine\run(static function (): void {
 
 - 业务枚举为 `EasySwoole\MysqlCdc\EventType`，值为 `INSERT`、`UPDATE`、`DELETE` 和 `DDL`。多表 DDL 用 `getSchemaChanges()` 按操作顺序读取。`getSql()` 返回日志中记录的 SQL。DML 需要写入会话开启 `binlog_rows_query_log_events`，否则返回 `null`。
 - 事务起点包含 GTID 或匿名 GTID 事件，结束位置是下一读取位置。事务时间戳取结束事件。匿名事务的 `getGtid()` 为 `null`，未记录 XID 时 `getXid()` 为 `null`。`isDdl()` 表示事务包含 DDL。
-- 回调内的 `getCheckpoint()` 仍指向上次确认的位置。回调正常返回即确认，返回 `false` 也会确认。需要在确认后退出时，可在回调内调用 `$cdc->stop()`。回调必须同步完成，不能返回生成器。回调抛出异常或 SQLite 写入失败会终止本次订阅，异常向上传递。
+- 回调内的 `getCheckpoint()` 返回 SQLite 上次成功保存的位置。回调正常返回即确认，返回 `false` 也会确认。需要在确认后退出时，可在回调内调用 `$cdc->stop()`。回调必须同步完成，不能返回生成器。回调抛出异常或 SQLite 写入失败会终止本次订阅，异常向上传递。
 - 下游写入成功后、本地提交前若进程退出，重启可能重复交付。下游可用 GTID 做幂等处理。匿名事务在同一源实例和日志序列内可用源 UUID、文件名和结束位置组合识别。恢复仍按文件和位点进行。
 - 整个事务的行镜像会暂存在内存中，请为大事务预留空间。订阅遇到压缩事务、局部 JSON 更新或无法确认边界的事件会停止。心跳、语句结束和未提交的行不会触发确认。
+
+### 位点与停止
+
+- 订阅按顺序读取、确认和保存位点。业务回调成功、表结构变化和 XA 各阶段立即写入 SQLite。普通空事务仅在内存中保留最后一笔，累计 1000 笔或首笔等待满 1 秒后，在处理事件或心跳时刷新。遇到需要立即写入的事务或真实轮转时合并提交。强杀后可能重新解析尚未保存的空事务。
+- 在事务边界收到真实 `ROTATE` 时，立即保存事件体中的目标文件及位置，保留最近的事务时间和待决 XA。连接时的模拟轮转及心跳自身的位置不会写入断点。消费者离线期间若源库已清理断点文件，恢复仍会报告 `BINLOG_PURGED`。
+- 在回调内调用 `$cdc->stop()` 会等回调正常返回并确认。其他协程也可调用同一实例的 `stop()`，订阅在收到下一条事件或心跳时检查请求，刷新已确认的空事务，丢弃尚未交付的部分事务。正常连接空闲时心跳间隔至多 1 秒。停止后可再次调用 `subscribe()` 续读。
 
 ### 带标签 GTID 与 XA 分布式事务
 
@@ -86,6 +93,9 @@ $cdc->subscribe(static function (Transaction $tx): void {
 - 若 101 已确认后进程退出，从 101 末尾继续，A 从 `cdc_xa_transaction` 恢复。若 102 是 XA ROLLBACK，直接删除 A 并推进位点，不交付 A。即使准备段与最终决定跨文件，处理方式也相同。
 - 回调执行期间不持有 SQLite 写事务。遇到死锁、锁等待超时等业务失败时，回调应抛出异常。未确认的提交段可以重读，待决记录保留。普通事务没有待决数据写入。
 - 待决记录按完整 XA 标识关联，包含准备段 GTID、文件位置、行镜像、相关表结构及已记录的 SQL。纯外库分支只保留空事件列表和标识信息。应保护 SQLite 文件及其 WAL，预留足够空间。`clear()` 和 `RESET` 会一并清空待决记录。
+- 如需在首次采集或重置时排除已有待决分支，设置 `$config->setCheckPendingXa(true)`。该选项默认关闭。开启后在两次位点采样之间执行 `XA RECOVER`，源账号需要 `XA_RECOVER_ADMIN` 权限。实例中任一库有待决分支或检查失败会抛出 `BootstrapException`，保留原断点。已有断点的正常续读跳过该检查。
+- `$cdc->getPendingXaTransactions()` 按准备顺序只读本地待决分支，返回数组。每项包含 `xid`、`prepare_gtid`、`binlog_file`、`binlog_position`、`prepared_at`（源端准备事件的 Unix 秒）、`event_count`（订阅库行数）和 `version`，不返回行镜像。可在回调期间查询。
+- XA 内的保存点语句不触发交付，行变更以 ROW 日志实际保留的镜像为准。待决数据使用版本 1 的二进制头，恢复时校验摘要及载荷结构。开发期旧格式的待决数据无法直接恢复，切换版本前应先用原版本消费完待决分支。
 - 首次采集或重置应避开已有待决分支。若准备段早于起点或已丢失，遇到对应的最终决定时会报 `CheckpointError::XA_NOT_FOUND` 并停止。提交时准备段校验失败会报 `INVALID_XA`。不能用最新表结构或当前数据库里的行猜测缺失的历史数据。
 - 上述提交语义只适用于 `subscribe()`。`rows()` 读取原始行镜像时还不知道最终决定，可能看到此后回滚的 XA 数据。
 
@@ -231,6 +241,8 @@ foreach (file('tests/fixtures/binlog/fields80-minimal.hex', FILE_IGNORE_NEW_LINE
 
 ## 内存表结构与 DDL
 
+订阅根据 DDL 实际涉及的库表判断范围。可明确判定为外库的 DDL 会过滤掉。涉及订阅库的非 ASCII DDL 需要 UTF-8 客户端字符集。无法可靠判断库名时停止消费。从外库复制结构到订阅库的 `CREATE TABLE ... LIKE` 缺少源表的历史结构，也会停止消费。
+
 `SchemaRepository` 在 PHP 内存里应用已经由 MySQL 执行成功的 DDL，无需辅助数据库。以下示例从空仓库开始，接入订阅时用 `SchemaRepository::fromCheckpoint($cdc->initialize())` 加载历史断点。
 
 ```php
@@ -363,7 +375,7 @@ vendor/bin/phpunit --testsuite unit --filter 'Maxwell/DDLIntegrationTest/testPKs
 
 Canal 和 Maxwell 的 DDL 输入和预期结果已随仓库提供。`composer test:unit` 默认运行全部离线用例，不需要上游仓库、Java 或 MySQL。用例名中的 `[拒绝]` 和 `[混合]` 表示包含预期抛出异常的输入。用例通过只表示行为符合记录的预期。覆盖范围、版本及已知差异见 [测试资源说明](tests/fixtures/README.md)。
 
-集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，测试连接需要能设置会话级 `binlog_rows_query_log_events`。XA 集成测试需要启用 InnoDB 死锁检测和 XA 分支分离，在 MySQL 8.4 开启 GTID 时还会设置会话标签。历史列名测试还会创建临时测试库并执行 `FLUSH BINARY LOGS` 轮转日志。测试分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
+集成测试需要隔离的 MySQL 实例。复制测试在 `cdc_test` 库创建随机表，测试连接需要能设置会话级 `binlog_rows_query_log_events`。XA 集成测试需要 `XA_RECOVER_ADMIN` 权限，需启用 InnoDB 死锁检测和 XA 分支分离，在 MySQL 8.4 开启 GTID 时还会设置会话标签。历史列名测试还会创建临时测试库并执行 `FLUSH BINARY LOGS` 轮转日志。测试分别关闭、开启协议压缩，通过 Performance Schema 核对实际协商状态。DDL 测试为每组用例创建独立随机库，逐条比对列、索引、存储引擎和排序规则。测试结束后删除对应的表和库。实例需要支持 zlib、开启 Performance Schema，测试期间应避免其他写入和复制客户端。
 
 ```sh
 export CDC_TEST_PASSWORD="$(openssl rand -hex 16)"

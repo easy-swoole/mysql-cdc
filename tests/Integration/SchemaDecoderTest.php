@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\Mysqli\Protocol\Connection;
+use PHPUnit\Framework\Attributes\TestWith;
 
 final class SchemaDecoderTest extends MySqlTestCase
 {
@@ -46,7 +47,9 @@ final class SchemaDecoderTest extends MySqlTestCase
                 $sql->query("ALTER TABLE {$name} MODIFY b INT AFTER id");
                 $sql->query("UPDATE {$name} SET a=11 WHERE id=1");
                 $sql->query("USE {$other}");
-                $sql->query("ALTER TABLE {$name} ADD shadow INT");
+                $sql->query('SET NAMES latin1');
+                $sql->query("ALTER TABLE {$name} ADD shadow INT COMMENT 'caf\xe9'");
+                $sql->query('SET NAMES utf8mb4');
                 $sql->query("INSERT INTO {$name} VALUES (8,9)");
                 $sql->query("SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES,REAL_AS_FLOAT'");
                 $sql->query("ALTER TABLE cdc_test.{$name} RENAME COLUMN a TO \"金额\",
@@ -102,9 +105,11 @@ final class SchemaDecoderTest extends MySqlTestCase
         });
     }
 
-    public function testCrossDatabaseImportStopsAndReleasesSubscription(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCrossDatabaseImportStopsAndReleasesSubscription(bool $like): void
     {
-        $this->runInCoroutine(function (): void {
+        $this->runInCoroutine(function () use ($like): void {
             $sql = new Connection($this->config);
             $sql->connect();
             $name = 'import_' . bin2hex(random_bytes(5));
@@ -114,7 +119,9 @@ final class SchemaDecoderTest extends MySqlTestCase
                 $sql->query("CREATE TABLE {$other}.{$name} (id INT PRIMARY KEY)");
                 $cdc = new MysqlCdc($this->config);
                 $checkpoint = $cdc->initialize();
-                $sql->query("RENAME TABLE {$other}.{$name} TO cdc_test.{$name}");
+                $sql->query($like
+                    ? "CREATE TABLE cdc_test.{$name} LIKE {$other}.{$name}"
+                    : "RENAME TABLE {$other}.{$name} TO cdc_test.{$name}");
                 $sql->query("INSERT INTO {$name} VALUES (1)");
                 try {
                     $cdc->rows()->current();

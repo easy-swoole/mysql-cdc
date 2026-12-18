@@ -38,6 +38,11 @@ final class CheckpointStore
         $this->path = realpath($path) ?: $directory . DIRECTORY_SEPARATOR . basename($path);
     }
 
+    public function close(): void
+    {
+        $this->writer = null;
+    }
+
     private function open(bool $readOnly): PDO
     {
         $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 1];
@@ -57,6 +62,19 @@ final class CheckpointStore
             XaStore::create($db);
         }
         return $db;
+    }
+
+    public function pendingXa(): array
+    {
+        if (!is_file($this->path)) {
+            return [];
+        }
+        try {
+            $db = $this->open(true);
+            return self::hasTable($db, 'cdc_xa_transaction') ? XaStore::pending($db) : [];
+        } catch (PDOException $error) {
+            throw $this->storageError($error);
+        }
     }
 
     public function load(): ?Checkpoint
@@ -219,8 +237,6 @@ final class CheckpointStore
             } elseif ($transaction->xaPhase === XaPhase::COMMIT || $transaction->xaPhase === XaPhase::ROLLBACK) {
                 XaStore::forget($db, $transaction);
             }
-            $set = 'binlog_file = ?, binlog_position = ?, updated_at = ?, event_timestamp = ?';
-            $args = [$transaction->getBinlogFile(), $transaction->getEndPosition(), time(), $transaction->getTimestamp()];
             $metadata = null;
             foreach ($transaction->getEvents() as $event) {
                 if ($event->getType() === EventType::DDL) {
@@ -230,17 +246,40 @@ final class CheckpointStore
                 }
             }
             if ($metadata !== null) {
-                $set .= ', schema_json = ?';
                 $count = (int) $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn();
-                $args[] = self::header($caseMode, $count, $metadata);
+                $metadata = self::header($caseMode, $count, $metadata);
             }
-            $update = $db->prepare("UPDATE cdc_checkpoint SET {$set}
-                WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?");
-            $update->execute([...$args, $transaction->getServerUuid(), $file, $position]);
-            if ($update->rowCount() !== 1) {
-                throw new CheckpointException(CheckpointError::INVALID_POSITION, '已确认位点发生变化或断点不存在');
-            }
+            self::updatePosition($db, $transaction->getServerUuid(), $file, $position,
+                $transaction->getBinlogFile(), $transaction->getEndPosition(), $transaction->getTimestamp(), $metadata);
         });
+    }
+
+    /** 轮转位置取自 ROTATE 事件体，保留最近一次确认的事务时间。 */
+    public function rotate(
+        string $uuid, string $file, int $position, string $newFile, int $newPosition, ?int $timestamp,
+    ): void {
+        $this->write(static function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp): void {
+            self::updatePosition($db, $uuid, $file, $position, $newFile, $newPosition, $timestamp);
+        });
+    }
+
+    /** 始终以最后一次实际落盘的位点校验写入，允许合并多个空事务。 */
+    private static function updatePosition(
+        PDO $db, string $uuid, string $file, int $position,
+        string $newFile, int $newPosition, ?int $timestamp, ?string $metadata = null,
+    ): void {
+        $set = 'binlog_file = ?, binlog_position = ?, updated_at = ?, event_timestamp = ?';
+        $args = [$newFile, $newPosition, time(), $timestamp];
+        if ($metadata !== null) {
+            $set .= ', schema_json = ?';
+            $args[] = $metadata;
+        }
+        $update = $db->prepare("UPDATE cdc_checkpoint SET {$set}
+            WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?");
+        $update->execute([...$args, $uuid, $file, $position]);
+        if ($update->rowCount() !== 1) {
+            throw new CheckpointException(CheckpointError::INVALID_POSITION, '已确认位点发生变化或断点不存在');
+        }
     }
 
     private function write(callable $operation): void

@@ -7,7 +7,6 @@ namespace EasySwoole\MysqlCdc;
 use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
-use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -16,7 +15,7 @@ use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 class MysqlCdc
 {
     private bool $running = false;
-    private bool $stopRequested = false;
+    private ?SubscriptionSession $subscription = null;
 
     public function __construct(protected Config $config)
     {
@@ -33,6 +32,15 @@ class MysqlCdc
         return (new CheckpointStore($this->config->getSqlitePath()))->load();
     }
 
+    /**
+     * 只读本地待决 XA 摘要，按准备顺序返回。prepared_at 是源端准备事件的 Unix 秒。
+     * @return list<array{xid:string,prepare_gtid:?string,binlog_file:string,binlog_position:int,version:int,prepared_at:int,event_count:int}>
+     */
+    public function getPendingXaTransactions(): array
+    {
+        return (new CheckpointStore($this->config->getSqlitePath()))->pendingXa();
+    }
+
     /** 清除本地断点，下次 AUTO 从新的源端位点开始。 */
     public function clear(): void
     {
@@ -41,6 +49,7 @@ class MysqlCdc
         try {
             $store->clear();
         } finally {
+            $store->close();
             $this->release($lock);
         }
     }
@@ -54,6 +63,7 @@ class MysqlCdc
         try {
             return Bootstrap::initialize($config, $store, $mode);
         } finally {
+            $store->close();
             $this->release($lock);
         }
     }
@@ -71,6 +81,7 @@ class MysqlCdc
 
     /**
      * 从同一断点的结构和日志开始，按事件发生时的列名逐行读取订阅库。
+     * 行镜像可能来自最终回滚的 XA。业务消费请使用 subscribe()。
      * @return \Generator<int, NamedRow>
      */
     public function rows(StartupMode $mode = StartupMode::AUTO): \Generator
@@ -86,41 +97,20 @@ class MysqlCdc
      */
     public function subscribe(callable $callback, StartupMode $mode = StartupMode::AUTO): void
     {
-        foreach ($this->session($mode) as [$checkpoint, $events, $store]) {
-            $this->stopRequested = false;
-            $file = $checkpoint->file;
-            $position = $checkpoint->position;
-            foreach ((new SchemaDecoder($checkpoint))->transactions($events) as $transaction) {
-                if ($transaction->xaPhase === XaPhase::COMMIT) {
-                    $transaction = $store->restoreXa($transaction);
-                }
-                // PREPARE 仅保存待决数据。回滚和外库事务没有需要交付的行。
-                if ($transaction->xaPhase !== XaPhase::PREPARE && $transaction->getEvents()) {
-                    $result = $callback($transaction);
-                    if ($result instanceof \Generator) {
-                        throw new \LogicException('订阅回调必须同步完成，不能返回生成器');
-                    }
-                    unset($result);
-                }
-                $store->advance($transaction, $file, $position, $checkpoint->lowerCaseTableNames);
-                $file = $transaction->getBinlogFile();
-                $position = $transaction->getEndPosition();
-                unset($transaction);
-                if ($this->stopRequested) {
-                    return;
-                }
-            }
+        $subscription = new SubscriptionSession();
+        foreach ($this->session($mode, $subscription) as [$checkpoint, $events, $store]) {
+            $subscription->run($checkpoint, $events, $store, $callback);
         }
     }
 
-    /** 在回调中调用，当前事务确认成功后结束本次订阅。 */
+    /** 回调中请求停止会先确认当前事务。其他协程可在空闲或组装期间请求停止。 */
     public function stop(): void
     {
-        $this->stopRequested = true;
+        $this->subscription?->stop();
     }
 
     /** 在订阅锁内只打开一次会话，三种读取方式共享同一份起点和复制连接。 */
-    private function session(StartupMode $mode): \Generator
+    private function session(StartupMode $mode, ?SubscriptionSession $subscription = null): \Generator
     {
         $config = clone $this->config;
         $serverId = $config->getServerId();
@@ -129,13 +119,23 @@ class MysqlCdc
         }
         $store = new CheckpointStore($config->getSqlitePath());
         $lock = $this->acquire($store);
+        $this->subscription = $subscription;
+        $connection = null;
         try {
             $checkpoint = Bootstrap::initialize($config, $store, $mode);
             $config->setDatabase('');
-            $events = (new ReplicationConnection($config))->events($checkpoint, $serverId);
+            $connection = new ReplicationConnection($config);
+            // 订阅依靠心跳检查停止请求和空事务刷新期限，原始流沿用原心跳周期。
+            $events = $connection->events($checkpoint, $serverId, $subscription === null ? 30.0 : 1.0);
             yield [$checkpoint, $events, $store];
         } finally {
-            $this->release($lock);
+            $this->subscription = null;
+            try {
+                $connection?->close();
+            } finally {
+                $store->close();
+                $this->release($lock);
+            }
         }
     }
 

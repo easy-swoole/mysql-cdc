@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\EventType;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
@@ -366,6 +367,70 @@ PHP;
             $this->resolve($this->a, true);
             self::assertSame(2, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
             self::assertSame(1, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    public function testPendingXaCheckProtectsFreshStartAndResetOnly(): void
+    {
+        $this->config->setCheckPendingXa(true);
+        $this->runXa(function (): void {
+            $this->prepare($this->a, 1);
+            try {
+                $this->cdc->initialize();
+                self::fail('起点之前的准备段无法恢复');
+            } catch (BootstrapException $error) {
+                self::assertStringContainsString('待决 XA', $error->getMessage());
+                self::assertNull($this->cdc->getCheckpoint());
+            }
+            $this->resolve($this->a, false);
+            $this->cdc->initialize();
+            $this->prepare($this->b, 2);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
+            self::assertSame(3, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            $saved = $this->cdc->getCheckpoint();
+            try {
+                $this->cdc->initialize(StartupMode::RESET);
+                self::fail('存在待决 XA 时不能重置');
+            } catch (BootstrapException $error) {
+                self::assertStringContainsString('待决 XA', $error->getMessage());
+                self::assertEquals($saved, $this->cdc->initialize(StartupMode::RESUME));
+                self::assertSame([$this->b], $this->savedIds());
+            }
+            $this->resolve($this->b, true);
+            self::assertSame(2, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+        });
+    }
+
+    public function testSavepointDoesNotCommitOrReplayDiscardedRows(): void
+    {
+        $this->runXa(function (): void {
+            $this->cdc->initialize();
+            $this->sql->query("XA START {$this->a}");
+            $this->sql->query("INSERT INTO {$this->table} VALUES (1,NULL)");
+            $this->sql->query("SAVEPOINT s");
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2,NULL)");
+            $this->sql->query('ROLLBACK TO SAVEPOINT s');
+            $this->sql->query('RELEASE SAVEPOINT s');
+            $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
+            $this->sql->query("XA END {$this->a}");
+            $this->sql->query("XA PREPARE {$this->a}");
+            $this->pending[$this->a] = true;
+            // 保存点回滚后 InnoDB 仍可能持有末尾间隙锁，在首行之前插入独立事务。
+            $this->sql->query("INSERT INTO {$this->table} VALUES (0,NULL)");
+            self::assertSame(0, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            $pending = $this->cdc->getPendingXaTransactions();
+            self::assertCount(1, $pending);
+            self::assertSame($this->a, $pending[0]['xid']);
+            self::assertSame(2, $pending[0]['event_count']);
+            self::assertGreaterThan(0, $pending[0]['prepared_at']);
+            self::assertArrayNotHasKey('payload', $pending[0]);
+            $this->resolve($this->a, true);
+            $tx = $this->nextTransaction();
+            self::assertSame($this->a, $tx->getXaId());
+            self::assertSame($tx->getPrepareGtid(), $pending[0]['prepare_gtid']);
+            self::assertSame([], $this->cdc->getPendingXaTransactions());
+            self::assertSame([1, 3], array_map(fn($event) => $event->getAfter()['id'], $tx->getEvents()));
             self::assertSame([], $this->savedIds());
         });
     }

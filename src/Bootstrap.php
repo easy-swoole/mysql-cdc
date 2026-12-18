@@ -65,6 +65,9 @@ final class Bootstrap
             $version = (int) $major * 10000 + (int) $minor * 100 + (int) $patch;
             // 采集期间有写入或轮转时，拒绝保存无法确认的起点。
             $before = self::position($connection, $sql);
+            if ($config->isCheckPendingXa() && $connection->query('XA RECOVER')) {
+                throw new BootstrapException('源端存在待决 XA 分支，请在分支结束后重新采集起点');
+            }
             [$tables, $metadata] = self::tables($connection, $version);
             if ($before !== self::position($connection, $sql)) {
                 throw new BootstrapException('采集表结构期间 binlog 位点发生变化，请重新初始化');

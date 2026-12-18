@@ -33,6 +33,19 @@ final class SchemaDecoder
      */
     public function transactions(iterable $events): Generator
     {
+        foreach ($this->stream($events) as $item) {
+            if ($item instanceof Transaction) {
+                yield $item;
+            }
+        }
+    }
+
+    /**
+     * @internal 每条事件经事务边界检查后交还订阅层。事务末尾用组装结果替换原事件。
+     * @return Generator<int, Event|Transaction>
+     */
+    public function stream(iterable $events): Generator
+    {
         return $this->read($events, new TransactionAssembler($this->checkpoint->serverUuid));
     }
 
@@ -110,10 +123,8 @@ final class SchemaDecoder
                     default:
                         throw new BinlogException("不支持的行流事件类型：{$event->typeCode}");
                 }
-                $transaction = $assembler?->accept($event, $file, $ddl);
-                if ($transaction !== null) {
-                    yield $transaction;
-                    unset($transaction);
+                if ($assembler !== null) {
+                    yield $assembler->accept($event, $file, $ddl) ?? $event;
                 }
             } catch (SchemaException | BinlogException $error) {
                 throw new BinlogException("{$file} {$event->type->name} 下一位置 {$event->nextPosition}："

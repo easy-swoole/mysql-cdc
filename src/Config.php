@@ -14,6 +14,19 @@ class Config extends MysqliConfig
     /** 保存表结构的 SQLite 数据库文件路径。 */
     protected string $sqlitePath = '';
 
+    /** 首次采集或重置前检查源端待决 XA，需要 XA_RECOVER_ADMIN。 */
+    protected bool $checkPendingXa = false;
+
+    public function isCheckPendingXa(): bool
+    {
+        return $this->checkPendingXa;
+    }
+
+    public function setCheckPendingXa(bool $checkPendingXa): void
+    {
+        $this->checkPendingXa = $checkPendingXa;
+    }
+
     public function restore(array $data = []): static
     {
         if (isset($data['serverId']) && !is_int($data['serverId'])) {
@@ -21,6 +34,9 @@ class Config extends MysqliConfig
         }
         if (array_key_exists('sqlitePath', $data) && !is_string($data['sqlitePath'])) {
             throw new \TypeError('MySQL CDC 配置项类型错误：sqlitePath');
+        }
+        if (array_key_exists('checkPendingXa', $data) && !is_bool($data['checkPendingXa'])) {
+            throw new \TypeError('MySQL CDC 配置项类型错误：checkPendingXa');
         }
         return parent::restore($data);
     }

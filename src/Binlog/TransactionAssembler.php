@@ -62,6 +62,12 @@ final class TransactionAssembler
                     return $this->xa($event, $file, $control);
                 }
                 if ($this->xaId !== null) {
+                    // ROW 日志中的行镜像已反映保存点回滚结果，保存点不结束分支。
+                    if (!$this->xaEnded && preg_match(
+                        '/^(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+\S/', $control
+                    )) {
+                        break;
+                    }
                     throw new BinlogException('XA 分支中出现非 XA 控制语句');
                 }
                 if ($control === 'BEGIN') {

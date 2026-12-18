@@ -26,14 +26,19 @@ final class ReplicationConnection
         $this->stream = new PacketStream();
     }
 
+    public function close(): void
+    {
+        $this->stream->close();
+    }
+
     /** @return \Generator<int, Event> */
-    public function events(Checkpoint $checkpoint, int $serverId): \Generator
+    public function events(Checkpoint $checkpoint, int $serverId, float $maxHeartbeat = 30.0): \Generator
     {
         $timeout = $this->config->getTimeout();
         try {
             $this->connect();
             // 心跳周期使用纳秒，读取超时按每个完整报文分别计算。
-            $heartbeat = (int) (min($timeout / 2, 30.0) * 1_000_000_000);
+            $heartbeat = (int) (min($timeout / 2, $maxHeartbeat) * 1_000_000_000);
             $sql = "SET @master_binlog_checksum = @@global.binlog_checksum, @master_heartbeat_period = {$heartbeat}";
             $this->send("\x03" . $sql);
             $ok = $this->read();
@@ -53,7 +58,7 @@ final class ReplicationConnection
                 yield $decoder->decode(substr($packet, 1));
             }
         } finally {
-            $this->stream->close();
+            $this->close();
         }
     }
 

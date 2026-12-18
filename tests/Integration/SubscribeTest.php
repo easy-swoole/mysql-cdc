@@ -15,6 +15,8 @@ use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PDO;
 use RuntimeException;
+use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
 
 final class SubscribeTest extends MySqlTestCase
 {
@@ -115,6 +117,68 @@ final class SubscribeTest extends MySqlTestCase
             self::assertCount(1, $next->getEvents());
             self::assertSame(['id' => 3], $next->getEvents()[0]->getBefore());
             self::assertSame($initial->tables, $cdc->getCheckpoint()->tables);
+        });
+    }
+
+    public function testIdleRotationAndStopWithoutAnotherCallback(): void
+    {
+        $this->config->setTimeout(1.0);
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
+            $initial = $cdc->initialize();
+            $sql->query('FLUSH BINARY LOGS');
+            $done = new Channel(1);
+            Coroutine::create(static function () use ($cdc, $done): void {
+                try {
+                    $cdc->subscribe(static function () use ($cdc): void {
+                        $cdc->stop();
+                        self::fail('空闲停止后不能再交付下一笔事务');
+                    });
+                    $done->push(true);
+                } catch (\Throwable $error) {
+                    $done->push($error);
+                }
+            });
+            $deadline = microtime(true) + 3;
+            do {
+                Coroutine::sleep(0.02);
+                $saved = $cdc->getCheckpoint();
+            } while ($saved->file === $initial->file && microtime(true) < $deadline);
+            $cdc->stop();
+            $result = $done->pop(2);
+            $sql->query("INSERT INTO {$a} VALUES (1, NULL)");
+            if ($result instanceof \Throwable) {
+                throw $result;
+            }
+            self::assertTrue($result, '停止应在空闲心跳到达时生效');
+            self::assertNotSame($initial->file, $saved->file);
+            self::assertSame(4, $saved->position);
+            self::assertNull($saved->eventTimestamp);
+            self::assertSame($initial->tables, $saved->tables);
+            self::assertSame(1, self::nextTransaction($cdc)->getEvents()[0]->getAfter()['id']);
+        });
+    }
+
+    public function testFailedFirstCallbackAfterRotationResumesAtNewFile(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
+            $initial = $cdc->initialize();
+            $sql->query('FLUSH BINARY LOGS');
+            $sql->query("INSERT INTO {$a} VALUES (1, 2)");
+            $failure = new RuntimeException('轮转后回调失败');
+            try {
+                $cdc->subscribe(static function (Transaction $tx) use (&$failed, $failure): void {
+                    $failed = $tx;
+                    throw $failure;
+                });
+                self::fail('回调异常必须传播');
+            } catch (RuntimeException $error) {
+                self::assertSame($failure, $error);
+            }
+            $saved = $cdc->getCheckpoint();
+            self::assertNotSame($initial->file, $saved->file);
+            self::assertSame($failed->getBinlogFile(), $saved->file);
+            self::assertSame(4, $saved->position);
+            self::assertEquals($failed, self::nextTransaction($cdc));
         });
     }
 

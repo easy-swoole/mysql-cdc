@@ -128,6 +128,34 @@ final class XaTest extends TestCase
         self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
     }
 
+    #[TestWith([2, 0, 'a:0:{}'])]
+    #[TestWith([1, 0, 'garbage'])]
+    #[TestWith([1, 1, 'a:3:{i:0;a:0:{}i:1;a:0:{}i:2;a:0:{}}'])]
+    public function testValidDigestCannotHideInvalidPayload(int $version, int $count, string $body): void
+    {
+        $events = self::stream();
+        $initial = self::initial($events);
+        $store = new CheckpointStore($this->path);
+        self::assertSame([], $store->pendingXa());
+        $store->initialize($initial);
+        $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
+        $prepare = $transactions[2];
+        $store->advance($prepare, $initial->file, $initial->position, 0);
+        $header = pack('CNN', $version, $prepare->getTimestamp(), $count);
+        $digest = hash('sha256', $prepare->getXaId() . "\0" . $prepare->getGtid() . "\0" . $header . $body, true);
+        $db = new PDO('sqlite:' . $this->path);
+        $update = $db->prepare('UPDATE cdc_xa_transaction SET payload = ?');
+        $update->bindValue(1, $header . $digest . $body, PDO::PARAM_LOB);
+        $update->execute();
+        try {
+            $store->restoreXa($transactions[7]);
+            self::fail('未知版本、行数错误或无法解包的 XA 不得交付');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::INVALID_XA, $error->reason);
+        }
+        self::assertSame($prepare->getEndPosition(), $store->load()->position);
+    }
+
     #[TestWith([6, 19, 4])]
     #[TestWith([6, 20, 0])]
     #[TestWith([6, 21, 26])]

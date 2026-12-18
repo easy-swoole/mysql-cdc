@@ -55,13 +55,14 @@ final class SubscriptionSchema
         if ($statement === null) {
             return null;
         }
-        // 表名、列名及枚举字面量需与快照使用相同的 UTF-8 编码。
-        if (preg_match('/[\x80-\xff]/', $query->sql) && !self::utf8($query->clientCharset)) {
-            throw new SchemaException('非 ASCII 的 DDL 需要 UTF-8 客户端字符集');
-        }
-        $statement = $this->scope($statement, $query->database);
+        // 非 UTF-8 的显式库名无法可靠地与快照比较，不能据此过滤。
+        $foreignEncoding = preg_match('/[\x80-\xff]/', $query->sql) && !self::utf8($query->clientCharset);
+        $statement = $this->scope($statement, $query->database, $foreignEncoding);
         if ($statement === null) {
             return null;
+        }
+        if ($foreignEncoding) {
+            throw new SchemaException('非 ASCII 的 DDL 需要 UTF-8 客户端字符集');
         }
         $db = $this->context->normalize($this->context->database);
         $before = $this->repository->tables($db);
@@ -136,11 +137,18 @@ final class SubscriptionSchema
         return $this->context->normalize($database) === $this->context->normalize($this->context->database);
     }
 
-    private function scope(DdlStatement $ddl, string $default): ?DdlStatement
+    private function scope(DdlStatement $ddl, string $default, bool $foreignEncoding): ?DdlStatement
     {
-        $inside = fn(TableName $name): bool => $this->subscribed($name->database ?? $default);
+        $matches = function (?string $database) use ($default, $foreignEncoding): bool {
+            $database ??= $default;
+            if ($foreignEncoding && preg_match('/[\x80-\xff]/', $database)) {
+                throw new SchemaException('非 ASCII 库名需要 UTF-8 客户端字符集');
+            }
+            return $this->subscribed($database);
+        };
+        $inside = fn(TableName $name): bool => $matches($name->database);
         if ($ddl instanceof CreateDatabase || $ddl instanceof AlterDatabase || $ddl instanceof DropDatabase) {
-            return $this->subscribed($ddl->database ?? $default) ? $ddl : null;
+            return $matches($ddl->database) ? $ddl : null;
         }
         if ($ddl instanceof DropTable) {
             $tables = array_values(array_filter($ddl->tables, $inside));
@@ -164,6 +172,9 @@ final class SubscriptionSchema
                     throw new SchemaException('不支持跨订阅库的 ALTER TABLE RENAME');
                 }
             }
+        }
+        if ($ddl instanceof CreateTable && $ddl->like !== null && $inside($ddl->table) && !$inside($ddl->like)) {
+            throw new SchemaException('不支持跨订阅库的 CREATE TABLE LIKE，缺少源表历史结构');
         }
         if ($ddl instanceof CreateTable || $ddl instanceof AlterTable || $ddl instanceof TruncateTable) {
             return $inside($ddl->table) ? $ddl : null;
