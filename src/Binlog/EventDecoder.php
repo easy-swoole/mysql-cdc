@@ -25,7 +25,7 @@ final class EventDecoder
     }
 
     /** 输入完整事件，不含复制包开头的 OK 字节。 */
-    public function decode(string $raw): Event
+    public function decode(string $raw, bool $headerOnly = false): Event
     {
         $size = strlen($raw);
         if ($size < Event::HEADER_LENGTH) {
@@ -60,9 +60,12 @@ final class EventDecoder
             unset($covered);
         }
         $trailer = $format ? 5 : ($checksum === Checksum::CRC32 ? 4 : 0);
-        $body = new Reader(substr($raw, Event::HEADER_LENGTH, $size - Event::HEADER_LENGTH - $trailer));
+        $data = null;
         try {
-            $data = $this->decodeBody($type, $body);
+            if (!$headerOnly || $format || $type === EventType::ROTATE) {
+                $body = new Reader(substr($raw, Event::HEADER_LENGTH, $size - Event::HEADER_LENGTH - $trailer));
+                $data = $this->decodeBody($type, $body);
+            }
         } catch (ProtocolException $error) {
             throw new BinlogException("{$type->name} 事件体截断或长度编码无效", 0, $error);
         }

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
@@ -17,8 +19,10 @@ use EasySwoole\Mysqli\Protocol\Connection;
 /** @internal 在持有订阅锁期间采集或校验断点，只在启动时连接源库。 */
 final class Bootstrap
 {
-    public static function initialize(Config $config, CheckpointStore $store, StartupMode $mode): Checkpoint
-    {
+    public static function initialize(
+        Config $config, CheckpointStore $store, StartupMode $mode,
+        ?BinlogHistory $history = null,
+    ): Checkpoint {
         if ($config->getDatabase() === '') {
             throw new \InvalidArgumentException('请指定订阅的 database');
         }
@@ -28,14 +32,15 @@ final class Bootstrap
         }
         // 恢复时目标库可能已被删除，需要先重放 DROP DATABASE 及其后的日志。
         $database = $config->getDatabase();
+        $config = clone $config;
+        $config->setCharset('utf8mb4');
         if ($checkpoint !== null) {
-            $config = clone $config;
             $config->setDatabase('');
         }
         $connection = new Connection($config);
         try {
             $connection->connect();
-            $source = self::source($connection);
+            $source = self::source($connection, $config);
             if ($config->getServerId() === (int) $source['source_id']) {
                 throw new \InvalidArgumentException('复制客户端 serverId 不能与源库相同');
             }
@@ -53,7 +58,17 @@ final class Bootstrap
                 if ($checkpoint->lowerCaseTableNames !== $lowerCaseTableNames) {
                     throw new CheckpointException(CheckpointError::CASE_MODE_CHANGED, '源库 lower_case_table_names 与断点不一致');
                 }
-                self::checkPosition($connection, $checkpoint);
+                $logs = self::checkPosition($connection, $checkpoint);
+                // 常驻复制流在同一连接上完成校验，独立 initialize() 则在返回前完成。
+                if ($history !== null) {
+                    $history->rememberFiles($logs);
+                } else {
+                    $digest = (new ReplicationConnection($config))->inspect($checkpoint->serverUuid,
+                        $checkpoint->file, $checkpoint->position, $checkpoint->position);
+                    if ($digest !== $checkpoint->historyDigest) {
+                        throw BinlogHistory::mismatch($checkpoint->file, $checkpoint->position);
+                    }
+                }
                 return $checkpoint;
             }
 
@@ -63,18 +78,29 @@ final class Bootstrap
             $connection->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
             [$major, $minor, $patch] = explode('.', $source['version']);
             $version = (int) $major * 10000 + (int) $minor * 100 + (int) $patch;
-            // 采集期间有写入或轮转时，拒绝保存无法确认的起点。
+            // 记录采集前的起点。结束时只允许同一文件内可验证的普通行事务。
             $before = self::position($connection, $sql);
             if ($config->isCheckPendingXa() && $connection->query('XA RECOVER')) {
                 throw new BootstrapException('源端存在待决 XA 分支，请在分支结束后重新采集起点');
             }
-            [$tables, $metadata] = self::tables($connection, $version);
-            if ($before !== self::position($connection, $sql)) {
-                throw new BootstrapException('采集表结构期间 binlog 位点发生变化，请重新初始化');
+            if ($config->isCheckCascadingForeignKeys()) {
+                $cascade = $connection->query("SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
+                    WHERE CONSTRAINT_SCHEMA = DATABASE() AND (UPDATE_RULE IN ('CASCADE','SET NULL')
+                        OR DELETE_RULE IN ('CASCADE','SET NULL')) LIMIT 1");
+                if ($cascade) {
+                    throw new BootstrapException("级联外键可能缺少行事件：{$cascade[0]['TABLE_NAME']}.{$cascade[0]['CONSTRAINT_NAME']}");
+                }
             }
+            [$tables, $metadata] = self::tables($connection, $version);
             [$file, $position] = $before;
+            [$lastFile, $end] = self::position($connection, $sql);
+            if ($lastFile !== $file || $end < $position) {
+                throw new BootstrapException('采集表结构期间 binlog 发生轮转或回退，请重新初始化');
+            }
+            $digest = (new ReplicationConnection($config))->inspect($source['uuid'], $file, $position, $end);
             $checkpoint = new Checkpoint(
                 $source['uuid'], $source['db_name'], $file, $position, $tables, $metadata, $lowerCaseTableNames,
+                historyDigest: $digest,
             );
         } catch (MySqlException $error) {
             throw new BootstrapException('启动时访问 MySQL 失败：' . $error->getMessage(), 0, $error);
@@ -85,7 +111,7 @@ final class Bootstrap
         return $checkpoint;
     }
 
-    private static function source(Connection $connection): array
+    private static function source(Connection $connection, Config $config): array
     {
         $source = $connection->query('SELECT VERSION() AS version, DATABASE() AS db_name,
             @@server_uuid AS uuid, @@server_id AS source_id, @@global.log_bin AS enabled,
@@ -96,21 +122,22 @@ final class Bootstrap
         if (!(int) $source['enabled']) {
             throw new BootstrapException('源库未开启 binlog');
         }
-        if ($source['log_format'] !== 'ROW' || $source['row_image'] !== 'FULL'
+        if ($source['log_format'] !== 'ROW' || (!$config->isAllowPartialRowImages() && $source['row_image'] !== 'FULL')
             || $source['row_options'] !== '' || (int) $source['compression'] !== 0) {
             throw new BootstrapException('需要 ROW、完整行镜像、空 binlog_row_value_options 并关闭事务压缩');
         }
         return $source;
     }
 
-    private static function checkPosition(Connection $connection, Checkpoint $checkpoint): void
+    private static function checkPosition(Connection $connection, Checkpoint $checkpoint): array
     {
-        foreach ($connection->query('SHOW BINARY LOGS') as $log) {
+        $logs = $connection->query('SHOW BINARY LOGS');
+        foreach ($logs as $log) {
             if ($log['Log_name'] === $checkpoint->file) {
                 if ((int) $log['File_size'] < $checkpoint->position) {
                     throw new CheckpointException(CheckpointError::INVALID_POSITION, '断点超出 binlog 文件长度');
                 }
-                return;
+                return $logs;
             }
         }
         throw new CheckpointException(CheckpointError::BINLOG_PURGED, "源库已缺失断点文件 {$checkpoint->file}，无法续读");

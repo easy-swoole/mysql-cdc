@@ -87,14 +87,14 @@ final class XaStore
         return unpack('Cversion/Nprepared_at/Nevent_count', $header);
     }
 
-    public static function restore(PDO $db, Transaction $commit): Transaction
+    public static function restore(PDO $db, Transaction $end): Transaction
     {
         $select = $db->prepare('SELECT prepare_gtid, payload FROM cdc_xa_transaction WHERE xid = ?');
-        $select->execute([$commit->getXaId()]);
+        $select->execute([$end->getXaId()]);
         $record = $select->fetch(PDO::FETCH_ASSOC);
         if ($record === false) {
             throw new CheckpointException(CheckpointError::XA_NOT_FOUND,
-                "缺少 XA PREPARE {$commit->getXaId()}，可能早于订阅起点或待决记录已丢失");
+                "缺少 XA PREPARE {$end->getXaId()}，可能早于订阅起点或待决记录已丢失");
         }
         $gtid = $record['prepare_gtid'];
         $header = substr($record['payload'], 0, self::HEADER_SIZE);
@@ -102,7 +102,7 @@ final class XaStore
         $digest = substr($record['payload'], self::HEADER_SIZE, self::DIGEST_SIZE);
         $payload = substr($record['payload'], self::HEADER_SIZE + self::DIGEST_SIZE);
         unset($record, $select);
-        if (!hash_equals($digest, self::digest($commit->getXaId(), $gtid, $header, $payload))) {
+        if (!hash_equals($digest, self::digest($end->getXaId(), $gtid, $header, $payload))) {
             throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段校验失败');
         }
         try {
@@ -136,7 +136,7 @@ final class XaStore
         } catch (\Throwable $error) {
             throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段解码失败', $error);
         }
-        return $commit->withPreparedEvents($events, $gtid);
+        return $end->withPreparedEvents($events, $gtid);
     }
 
     private static function digest(string $xid, ?string $gtid, string $header, string $payload): string

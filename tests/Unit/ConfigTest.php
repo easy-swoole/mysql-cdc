@@ -15,6 +15,8 @@ final class ConfigTest extends TestCase
 {
     #[TestWith([['serverId' => '1']])]
     #[TestWith([['sqlitePath' => null]])]
+    #[TestWith([['allowPartialRowImages' => 'true']])]
+    #[TestWith([['checkCascadingForeignKeys' => 0]])]
     #[TestWith([['checkPendingXa' => 1]])]
     #[TestWith([['compress' => 'true']])]
     public function testRejectsInvalidOptionTypes(array $options): void

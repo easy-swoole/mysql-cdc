@@ -4,72 +4,19 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
-use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
-use EasySwoole\MysqlCdc\Storage\CheckpointStore;
-use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
-use PDO;
-use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
-final class SubscriptionSessionTest extends TestCase
+final class SubscriptionSessionTest extends SubscriptionTestCase
 {
-    private CheckpointStore $store;
-    private Checkpoint $initial;
-    private SubscriptionSession $session;
-
-    protected function setUp(): void
-    {
-        $this->session = new SubscriptionSession();
-        $this->store = new CheckpointStore(tempnam(sys_get_temp_dir(), 'cdc-session-'));
-        $this->initial = new Checkpoint('source', 'test', 'log.1', 157, [],
-            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
-        $this->store->initialize($this->initial);
-        $db = new PDO('sqlite:' . $this->store->path);
-        $db->exec('CREATE TABLE writes (pos INTEGER);
-            CREATE TRIGGER track AFTER UPDATE ON cdc_checkpoint
-            BEGIN INSERT INTO writes VALUES (new.binlog_position); END');
-    }
-
-    protected function tearDown(): void
-    {
-        $this->store->close();
-        foreach (['', '-wal', '-shm'] as $suffix) {
-            $file = $this->store->path . $suffix;
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-    }
-
-    private function writes(): array
-    {
-        $db = new PDO('sqlite:' . $this->store->path);
-        return $db->query('SELECT pos FROM writes ORDER BY rowid')->fetchAll(PDO::FETCH_COLUMN);
-    }
-
-    private static function event(EventType $type, string $body, int $next, int $flags = 0): Event
-    {
-        $raw = pack('VCVVVv', 123, $type->value, 1, 19 + strlen($body), $next, $flags) . $body;
-        return (new EventDecoder(Checksum::NONE))->decode($raw);
-    }
-
-    private static function query(int $end, string $sql = 'DROP TABLE other.t'): Event
-    {
-        return self::event(EventType::QUERY, pack('VVCvv', 1, 0, 4, 0, 0) . "test\0" . $sql, $end);
-    }
-
-    private function consume(iterable $events): void
-    {
-        $this->session->run($this->initial, $events, $this->store, static function (): void {
-            self::fail('空事务、心跳和轮转不能交付');
-        });
-    }
-
     public function testBatchSizeAndCleanEnd(): void
     {
         $events = (function () {
@@ -92,6 +39,58 @@ final class SubscriptionSessionTest extends TestCase
             self::assertSame([300], $this->writes());
         })());
         self::assertSame(300, $this->store->load()->position);
+        self::assertSame(hash('sha256', $this->initial->historyDigest . self::query(300)->raw), $this->store->load()->historyDigest);
+    }
+
+    public function testIdleHeartbeatsDoNotWriteAndAllowStop(): void
+    {
+        $this->consume((function () {
+            yield self::event(EventType::HEARTBEAT, 'log.1', 800);
+            yield self::event(EventType::HEARTBEAT_V2, 'log.1', 800);
+            $this->session->stop();
+            yield self::event(EventType::HEARTBEAT, 'log.1', 800);
+            self::fail('收到停止请求后不能继续读取');
+        })());
+        self::assertSame([], $this->writes());
+        self::assertEquals($this->initial, $this->store->load());
+    }
+
+    public function testHistoryIgnoresHeartbeatPositionsButRejectsRealGaps(): void
+    {
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $decoder = new EventDecoder(Checksum::CRC32);
+        $rotate = $decoder->decode(hex2bin($lines[12]));
+        $format = $decoder->decode(hex2bin($lines[13]));
+        $first = self::event(EventType::IGNORABLE, str_repeat('a', 300 - $format->nextPosition - 19), 300);
+        $last = self::event(EventType::IGNORABLE, str_repeat('b', 181), 500);
+        $beat = self::event(EventType::HEARTBEAT, 'binlog.000003', 800);
+        $v2 = self::event(EventType::HEARTBEAT_V2, 'binlog.000003', 800);
+        $stream = static function (array $events) {
+            yield from $events;
+            self::fail('不应预读下一条事件');
+        };
+        $scan = static fn(array $events, int $end) => BinlogHistory::prefix(
+            $stream($events), 'binlog.000003', $end, $end, 1.0
+        )[0];
+        self::assertSame($scan([$rotate, $format], 4), $scan([$rotate, $beat, $format], 4));
+        self::assertSame($scan([$rotate, $format, $first, $last], 500),
+            $scan([$rotate, $format, $first, $beat, $v2, $last], 500));
+        try {
+            $gap = self::event(EventType::IGNORABLE, str_repeat('b', 181), 501);
+            $scan([$rotate, $format, $first, $beat, $gap], 500);
+            self::fail('物理事件断档不能通过');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+        }
+
+        $stalled = (static function () use ($rotate, $format, $first, $beat) {
+            yield from [$rotate, $format, $first];
+            usleep(5000);
+            yield $beat;
+        })();
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('物理事件停在 300');
+        BinlogHistory::prefix($stalled, 'binlog.000003', 500, 500, 0.001);
     }
 
     public function testStopDuringAssemblyOnlyFlushesPreviousEmptyTransaction(): void
@@ -106,6 +105,7 @@ final class SubscriptionSessionTest extends TestCase
         })());
         self::assertSame([300], $this->writes());
         self::assertSame([], $this->store->load()->tables);
+        self::assertSame(hash('sha256', $this->initial->historyDigest . self::query(300)->raw), $this->store->load()->historyDigest);
     }
 
     public function testCallbackAndDdlAbsorbPriorEmptyTransactionsAtomically(): void
@@ -122,15 +122,36 @@ final class SubscriptionSessionTest extends TestCase
 
     public function testRealRotationUsesBodyAndSkipsSyntheticRotations(): void
     {
-        $this->consume([
-            self::event(EventType::ROTATE, pack('P', 157) . 'log.1', 0, 32),
-            self::query(300),
-            self::event(EventType::ROTATE, pack('P', 27) . 'log.2', 360),
-            self::event(EventType::ROTATE, pack('P', 27) . 'log.2', 0, 32),
-        ]);
-        self::assertSame([27], $this->writes());
-        self::assertSame('log.2', $this->store->load()->file);
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $decoder = new EventDecoder(Checksum::CRC32);
+        $this->consume((function () use ($lines, $decoder) {
+            yield self::event(EventType::ROTATE, pack('P', 157) . 'log.1', 0, 32);
+            yield self::query(300);
+            yield $decoder->decode(hex2bin($lines[11]));
+            yield $decoder->decode(hex2bin($lines[12]));
+            self::assertSame([], $this->writes(), '要先验证新文件头');
+            yield $decoder->decode(hex2bin($lines[13]));
+        })());
+        self::assertSame([4], $this->writes());
+        self::assertSame('binlog.000003', $this->store->load()->file);
         self::assertSame(123, $this->store->load()->eventTimestamp);
+        self::assertNotNull($this->store->load()->historyDigest);
+    }
+
+    public function testSyntheticJumpWithoutEvidenceCannotAdvance(): void
+    {
+        try {
+            $this->consume([self::event(EventType::ROTATE, pack('P', 4) . 'log.3', 0, 32)]);
+            self::fail('未知跨文件跳转必须停止');
+        } catch (CheckpointException $error) {
+            self::assertSame([], $this->writes());
+        }
+    }
+
+    public function testRotationCannotSkipUnverifiedPrefix(): void
+    {
+        $this->expectException(CheckpointException::class);
+        $this->consume([self::event(EventType::ROTATE, pack('P', 27) . 'log.2', 360)]);
     }
 
     public function testRotationInOpenTransactionCannotAdvance(): void

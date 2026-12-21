@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionStatus;
 
 /** @internal 每条复制流独占。只保留当前事务，不在语句结束或心跳时交付。 */
 final class TransactionAssembler
@@ -44,7 +45,7 @@ final class TransactionAssembler
                 if (!$this->xaEnded || $data->xaId !== $this->xaId) {
                     throw new BinlogException('XA_PREPARE 与当前分支不匹配');
                 }
-                return $this->commit($event, $file, null, $data->onePhase ? XaPhase::ONE_PHASE : XaPhase::PREPARE);
+                return $this->complete($event, $file, null, $data->onePhase ? XaPhase::ONE_PHASE : XaPhase::PREPARE);
             case EventType::GTID_TAGGED:
             case EventType::GTID:
             case EventType::ANONYMOUS_GTID:
@@ -81,13 +82,11 @@ final class TransactionAssembler
                     if (!$this->begun) {
                         throw new BinlogException("{$control} 缺少 BEGIN");
                     }
-                    if ($control === 'ROLLBACK') {
-                        if ($this->hasDdl) {
-                            throw new BinlogException('含 DDL 的事务回滚，无法继续使用临时结构');
-                        }
-                        $this->changes = [];
+                    if ($control === 'ROLLBACK' && $this->hasDdl) {
+                        throw new BinlogException('含 DDL 的事务回滚，无法继续使用临时结构');
                     }
-                    return $this->commit($event, $file, null);
+                    return $this->complete($event, $file, null, status: $control === 'ROLLBACK'
+                        ? TransactionStatus::ROLLED_BACK : TransactionStatus::COMMITTED);
                 }
                 if ($ddl !== null) {
                     $this->changes[] = $ddl;
@@ -95,7 +94,7 @@ final class TransactionAssembler
                 }
                 // ROW 模式的 CREATE TABLE ... SELECT 在 BEGIN 与 XID 之间还会出现建表 QUERY。
                 if (!$this->begun) {
-                    return $this->commit($event, $file, $data->ddlXid);
+                    return $this->complete($event, $file, $data->ddlXid);
                 }
                 break;
             case EventType::ROWS_QUERY:
@@ -117,7 +116,7 @@ final class TransactionAssembler
                 if (!$this->begun || $this->xaId !== null) {
                     throw new BinlogException('XID 缺少普通事务 BEGIN');
                 }
-                return $this->commit($event, $file, $data->xid);
+                return $this->complete($event, $file, $data->xid);
         }
         return null;
     }
@@ -139,6 +138,9 @@ final class TransactionAssembler
             return null;
         }
         if ($this->begun) {
+            if ($parts[1] === 'ROLLBACK' && $this->xaEnded && $id === $this->xaId) {
+                return $this->complete($event, $file, null, XaPhase::DIRECT_ROLLBACK);
+            }
             throw new BinlogException('当前事务尚未结束，无法开始另一段 XA');
         }
         $this->xaId = $id;
@@ -146,7 +148,7 @@ final class TransactionAssembler
             $this->begun = true;
             return null;
         }
-        return $this->commit($event, $file, null, $parts[1] === 'COMMIT' ? XaPhase::COMMIT : XaPhase::ROLLBACK);
+        return $this->complete($event, $file, null, $parts[1] === 'COMMIT' ? XaPhase::COMMIT : XaPhase::ROLLBACK);
     }
 
     private static function position(Event $event): int
@@ -158,13 +160,15 @@ final class TransactionAssembler
         return $start;
     }
 
-    private function commit(Event $end, string $file, int|string|null $xid, ?XaPhase $phase = null): Transaction
-    {
+    private function complete(
+        Event $end, string $file, int|string|null $xid, ?XaPhase $phase = null,
+        TransactionStatus $status = TransactionStatus::COMMITTED,
+    ): Transaction {
         if ($end->nextPosition <= $this->start) {
             throw new BinlogException('无效的事务结束位置');
         }
         $transaction = new Transaction($this->gtid, $xid, $end->serverId, $this->serverUuid,
-            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes, $phase, $this->xaId);
+            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes, $phase, $this->xaId, status: $status);
         $this->xaId = null;
         $this->xaEnded = false;
         $this->start = $this->gtid = $this->sql = null;

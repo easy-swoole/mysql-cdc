@@ -1,0 +1,303 @@
+# MySQL CDC 设计说明
+
+**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php)
+
+> 本文描述当前实现，标有「提案」的接口尚未定稿。回滚、分区交换和断点校验已补充离线回归，MySQL 实例复验范围见 [RFC 验证记录](RFC.md#baseline)。
+
+一次订阅对应一个源实例、一个数据库和一个本地 SQLite 文件。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
+
+**恢复的基本要求**是从上一次本地提交继续时，能解释下一条日志，也能完成所有已经读过但尚未结束的 XA 分支。为此，位点、有序表结构和待决 XA 必须一起恢复。
+
+## 1. 从复制流到业务回调
+
+```mermaid
+flowchart TD
+    A["MysqlCdc 持有订阅锁"] --> B["Bootstrap 建立或恢复断点"]
+    B --> C["ReplicationConnection 校验文件历史并续读"]
+    C --> D["EventDecoder 解码物理事件"]
+    D --> E{"读取入口"}
+    E -->|events| F["实例级 Binlog Event"]
+    E -->|rows 或 subscribe| G["SchemaDecoder 应用 DDL 并映射行"]
+    G -->|rows| H["逐行返回 NamedRow"]
+    G -->|subscribe| I["TransactionAssembler 识别事务边界"]
+    I --> J["SubscriptionSession 管理交付与确认"]
+    J --> K["CheckpointStore 原子保存恢复状态"]
+```
+
+| 入口 | 使用者得到什么 | 何时更新 SQLite |
+|---|---|---|
+| `initialize()` | 经校验的起点和对应结构，返回后释放锁 | 首次采集或 RESET 成功后 |
+| `events()` | 实例级原始事件，含其他库、控制事件及校验码 | 可建立起点，迭代不确认进度 |
+| `rows()` | 订阅库的具名行，可能来自最终回滚的事务 | 同上，DDL 仅在本次迭代内演进 |
+| `subscribe($callback)` | 按结束段顺序交付的 `Transaction`，内含有序业务 `Event` | 业务确认、XA 各阶段、空事务刷新和已验证的轮转 |
+
+[协议适配层](src/Protocol/ReplicationConnection.php) 复用 mysqli 的连接、认证、TLS、网络压缩和报文读取。CDC 自己负责复制命令、校验码、事件解析、事务和恢复。采集连接只在启动阶段使用，日常应用 DDL 无需额外的 MySQL 连接。
+
+### 并发边界
+
+[MysqlCdc](src/MysqlCdc.php) 在可能切换协程前标记实例占用。[SubscriptionLock](src/Storage/SubscriptionLock.php) 在规范化后的 SQLite 路径旁打开 `.lock` 文件，以非阻塞排他锁协调不同实例和本机进程。锁覆盖启动、消费、业务回调和确认。锁竞争抛出 `SubscriptionLockedException`。
+
+- 生成器从开始迭代到结束或释放期间持锁。进程退出且文件句柄全部关闭后可重新取得锁。残留的锁文件可以复用，运行中不能删除。
+- `getCheckpoint()` 和 `getPendingXaTransactions()` 可只读查询已落盘状态。分别调用时可能跨过一次提交。
+- 每个复制客户端使用独立的非零 `serverId`，且不能等于源端 ID。不同订阅用不同路径。该锁仅协调共享本地锁文件的消费者，不提供跨主机选主。
+
+## 2. 启动和恢复
+
+```mermaid
+flowchart TD
+    A{"启动模式"} -->|RESET| B["采集前取得 P0"]
+    A -->|AUTO 或 RESUME| C{"本地断点"}
+    C -->|无且 AUTO| B
+    C -->|无且 RESUME| N["NOT_FOUND"]
+    C -->|损坏或版本不兼容| X["停止，保留本地状态"]
+    C -->|存在| D["核对源、库名、大小写模式<br/>文件及位置"]
+    B --> E["按配置检查 XA 和外键<br/>读取元数据后取得 P1"]
+    E --> F{"同一文件且未回退<br/>窗口内事件均安全？"}
+    F -->|否| X
+    F -->|是| G["原子保存 P0、历史摘要及初始结构"]
+    D -->|不一致| X
+    D -->|一致| H{"断点文件前缀与摘要一致？"}
+    H -->|否| X
+    H -->|是| I["从断点加载历史结构"]
+    G --> J["返回起点或进入复制流"]
+    I --> J
+```
+
+### 为什么保存 P0
+
+[Bootstrap](src/Bootstrap.php) 在读表结构前后各采样一次。采集连接克隆调用方配置，固定使用 utf8mb4，并设置会话引号和转义规则。通过字典和 `SHOW CREATE TABLE` 取得列序、类型、字符集、生成列、索引顺序、引擎与库表排序规则。
+
+若 P0 至 P1 只有可识别的普通 ROW 事务，窗口内表结构未改变。保存 P0 可以交付采集期间的写入。保存 P1 会漏掉这些写入。[BinlogHistory](src/Binlog/BinlogHistory.php) 对整个实例的窗口做保守判断，遇到 DDL、XA、未知事件、跨文件或回退就停止此次采集。失败后需重新尝试。
+
+两个可选检查均默认关闭，只在首次采集和 RESET 时执行。
+
+- `setCheckPendingXa(true)` 执行实例级 `XA RECOVER`，需要 `XA_RECOVER_ADMIN`。任一库存在待决分支就拒绝采集。关闭时若准备段早于起点，后续遇到未知结束段会停止。
+- `setCheckCascadingForeignKeys(true)` 拒绝目标库已有的 CASCADE、SET NULL 外键。检查不覆盖以后新增的外键，组件不合成源端没有记录的级联行。
+
+Group Replication 的采集窗口尚未专项验证。运行时能识别某类事件，不代表它足以证明采集前后结构一致。当前窗口遇到 `TRANSACTION_CONTEXT`、`VIEW_CHANGE` 或 `IGNORABLE` 会停止采集。先保留原断点，后续按 [V06](RFC.md#capacity) 取得实际事件序列再决定放行范围。
+
+### 为什么恢复要重读文件头
+
+同一源可能重置日志并复用文件名和字节位置。仅校验 UUID、文件名和长度，可能把旧列序套在另一段历史上。当前做法如下。
+
+1. 先查日志清单和大小。缺文件报 `BINLOG_PURGED`，超出范围报 `INVALID_POSITION`。恢复时允许目标库已经被删除，以便按序处理后续 DROP 和重建。
+2. 从该文件位置 4 起检查事件长度、边界和适用的 CRC32。格式描述中的文件使用标记会随关闭变化，计算摘要时清除此位。模拟轮转和心跳不参与摘要。
+3. 按事件计算 `SHA256(上一次摘要的十六进制文本 || 当前事件字节)`，首项的前值为空串。文件起点 4 特殊处理，以格式描述为锚。摘要不符报 `HISTORY_MISMATCH`。
+4. 独立 `initialize(RESUME)` 用临时复制连接校验。流式恢复在实际复制连接上先校验再续读，输出初始模拟轮转和格式描述，跳过已确认的业务事件。首次采集后进入流也会重新校验起点。
+
+**成本与边界**　校验开销随当前文件已读字节数增长，历史行无需重新映射。只校验当前文件已读部分。若日志重建后这部分字节完全相同，尤其断点刚到位置 4 时，摘要无法区分两次历史。源端未写入日志的 DDL 也无法据此发现。
+
+### 断点校验与心跳
+
+将本地记录有效性和远端日志连续性分两步判断。对持久化的 v5 断点，`history_digest` 必须是 64 个小写十六进制字符。`getCheckpoint()` 及恢复加载先检查格式，缺失或非法报 `INVALID_SCHEMA`。格式正确但源端计算结果不同才报 `HISTORY_MISMATCH`。禁止从当前源端补造旧摘要。
+
+[ReplicationConnection](src/Protocol/ReplicationConnection.php) 使用复制心跳。请求间隔为 `min(timeout / 2, 上限)` 秒，`subscribe()` 上限 1 秒，`events()` 和 `rows()` 上限 30 秒。以默认 15 秒读超时为例，分别请求 1 秒和 7.5 秒。调度和网络延迟会影响实际到达时间。读取超时向上传播，由调用方决定何时续读。
+
+- 追平日志后，心跳可唤醒停止检查和已确认空事务的到期刷新。没有待刷新的事务时不写 SQLite。心跳自身不触发业务回调，也不能结束事务。
+- 历史扫描与实时跟踪统一排除 `HEARTBEAT`、`HEARTBEAT_V2`。在检查物理事件位置之前识别心跳，同步排除在复制层的扫描进度计算之外。不能把心跳报告的位置当作已验证字节，也不能让心跳掩盖真实事件断档。
+- 只在验证固定历史前缀时记录最后一次物理进展时间。连续收到心跳却没有读到目标位置时，在心跳到达时检查距上一次物理进展的时间。达到配置的读取超时后抛出 `RuntimeException`，报告目标位置和最后的物理位置，保留断点。总扫描耗时可以超过一次读取超时。追平后的正常空闲订阅不适用此上限。
+
+首次 AUTO 或 RESET 直接进入订阅时，临时连接读到 P1，正式连接再次校验到 P0。两次扫描覆盖的公共前缀约为 `P0 - 4` 字节，详见 [V01](RFC.md#capacity)。如果将来复用同一连接，需要保留 P0 到 P1 的完整事件并从 P0 交付，不能直接从 P1 开始。
+
+### 文件轮转
+
+轮转必须处在事务边界。真实 ROTATE 声明目标文件。源端正常重启可能只留下 STOP，再由复制连接发出模拟轮转。缺少 STOP 时，仅当启动时的日志清单证明旧文件大小等于已读位置且目标是紧邻后继，才接受该模拟跳转。
+
+目标必须从位置 4 开始。验证目标格式描述及其结束位置后，才提交新文件、位置 4 和新摘要。保留最近确认的事务时间、表结构和待决 XA。若此前失败，仍需源端保留旧断点文件。参见 [S02、S07、S12](RFC.md#scenarios)。
+
+## 3. DDL 和历史字段映射
+
+```mermaid
+flowchart TD
+    A["从断点还原 SchemaRepository"] --> B{"下一事件"}
+    B -->|相关 DDL| C["结合版本、SQL_MODE<br/>和默认库解析语句"]
+    C --> D["整条语句成功后更新内存结构<br/>生成 SchemaChange"]
+    D --> E["加入当前事务或单独交付 DDL"]
+    B -->|TABLE_MAP| F["按库表找到当时结构<br/>绑定 table_id 和列序"]
+    F --> G["Layout 校验列数、类型<br/>及可见的可选元数据"]
+    G --> H["RowDecoder 按列位图<br/>和 NULL 位图读取值"]
+    H --> I["按原始列序生成具名行"]
+    E --> J["订阅确认时原子保存<br/>受影响的结构和位点"]
+    I --> K["返回具名行或加入事务"]
+    C -->|无法确定范围或语义| X["停止，保留已确认结构"]
+    G -->|不一致| X
+```
+
+[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 按实际对象名判定订阅范围。限定库名优先于 QUERY 默认库。确定属于外库的操作可以过滤。跨订阅边界迁表、从外库 LIKE 复制未知结构、涉及本库的非 ASCII DDL 缺少 UTF-8 写入上下文时停止。
+
+[DdlParser](src/Schema/Parser/DdlParser.php) 负责语法，[SchemaRepository](src/Schema/SchemaRepository.php) 负责按序演进结构。[SchemaDecoder](src/Binlog/SchemaDecoder.php) 把当前表定义绑定到语句使用的 table_id。语句结束及轮转时清除映射，已演进的结构继续保留。独立 DDL 在 QUERY 结束时交付，事务内的 `CREATE TABLE ... SELECT` 等到事务结束才一起确认。
+
+**同类型列重排示例**　假设用户停订时保存了 V1，之后源端已演进到 V3。下表列出恢复时每一步的解释。
+
+| 日志顺序 | 当前有序列 | 事件内容 | 预期结果 |
+|---|---|---|---|
+| 1 | V1 · id, a, b | INSERT 值为 1, 10, 20 | id=1，a=10，b=20 |
+| 2 | V1 → V2 | MODIFY b INT AFTER id | 确认后保存 id, b, a |
+| 3 | V2 · id, b, a | UPDATE 后镜像为 1, 21, 10 | b=21，a=10 |
+| 4 | V2 → V3 | RENAME COLUMN a TO amount | 确认后保存 id, b, amount |
+| 5 | V3 · id, b, amount | INSERT 值为 2, 30, 40 | b=30，amount=40 |
+
+若步骤 2 的回调失败，磁盘仍为 V1，重启重放这条 ALTER。若步骤 2 已确认，直接从 V2 解释步骤 3。只保留最后确认的结构即可续读，无需查询源库最新表定义。MINIMAL 缺少列名时，列数和类型相同也无法独立证明列序正确。
+
+[Layout](src/Binlog/Field/Layout.php) 在 FULL 提供列名、ENUM 或 SET 成员时额外核对，具名行使用历史定义中的成员。部分字符集转换需要 iconv。稀疏行按原列序号读取，缺列不占键，SQL NULL 保留键。行镜像策略见 [RFC 的支持范围](RFC.md#scope)。
+
+### 字段值与成员校验
+
+[Field](src/Binlog/Field/Field.php) 按物理类型读取值，历史定义补充符号、列名和成员。文本列保留源端字节。元数据采集使用 utf8mb4，不会自动转码行内的所有文本。数值精度、时区、二进制填充与 NULL 的具体断言见 [RFC 字段示例](RFC.md#values)。
+
+FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码的字符集，先用 `iconv` 转为 UTF-8，再按成员顺序与历史定义比较。即使原始字节相同也不能跳过有语义差异的转码。无法转换或成员不符时抛 `BinlogException`，不覆盖历史定义或推进位点。无历史结构的底层行解码仍按可用元数据返回成员或编号。
+
+<a id="ddl-impact"></a>
+
+### DDL 的数据影响
+
+表结构相同也可能有大量数据变动。`TRUNCATE TABLE`、删除表或库、删除或清空分区、交换分区时，保留原始 DDL，不能据此合成逐行 INSERT 或 DELETE。调用方应处理 DDL，或在无法同步时抛异常阻止确认。`getSchemaChanges()` 表达结构变化，不能用它推算受影响行数。
+
+[PartitionParser](src/Schema/Parser/PartitionParser.php) 保存分区名和交换表名。[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 分别按 QUERY 默认库补全两端库名，判定订阅范围。双方都在订阅库内时，必须能从历史快照取得两张表。单独使用 SchemaRepository 演进列定义时，交换不改变列结构，无需加载另一张表。
+
+例如 `ALTER TABLE shop.orders EXCHANGE PARTITION p0 WITH TABLE staging` 的默认库为 shop。交付的一条 DDL 通过 `getSql()` 保留原文，`getTable()` 为 `null`。调用 `getSchemaChanges()` 得到两个 [SchemaChange](src/SchemaChange.php)，依次为 `shop.orders` 和 `shop.staging`。第一项的 `partition` 为 `'p0'`，第二项为 `null`。两张表各自的前后结构相同，确认时无需重写表定义。
+
+```mermaid
+flowchart TD
+    A["EXCHANGE PARTITION"] --> B["解析分区名、分区表和交换表"]
+    B --> C{"能确定双方归属？"}
+    C -->|否| X["停止并保留原断点"]
+    C -->|是| D{"订阅库内有几张表？"}
+    D -->|两张| E["交付一条 DDL，保留双方和分区"]
+    D -->|一张| X
+    D -->|零张| F["按外库空事务处理"]
+    E -->|回调成功| G["确认 DDL 结束位置"]
+    E -->|回调失败| X
+```
+
+**提案**　后续可用 `getDdlOperations()` 提供按语句顺序排列的操作列表，每项描述操作类型、目标库表、分区名和可选的交换表。多子句 ALTER 可以有多个操作。API 名称与返回类型尚未确定，当前可取 `getSql()`。验收先约定可观察的数据和行为，见 [RFC DDL 示例](RFC.md#ddl-examples)。
+
+[顶层 QUERY 识别](src/Schema/Parser/DdlParser.php) 按对象关键字组合判断。`CREATE SPATIAL REFERENCE SYSTEM` 不改变订阅库表，按无相关事件处理。`CREATE SPATIAL INDEX`、`CREATE FULLTEXT INDEX` 和 `CREATE UNIQUE INDEX` 仍进入索引解析。已经识别为相关表结构语句却解析失败时必须停止。
+
+<a id="transaction-status"></a>
+
+## 4. 事务结果、交付和 XA
+
+`subscribe()` 按 binlog 结束段顺序交付包含订阅库事件的事务。提交和回滚共用一个回调，**不提供回滚过滤开关**。CDC 保留日志中实际出现的行及原顺序，调用方根据事务结果、事件类型和历史表结构决定是否处理。
+
+[TransactionAssembler](src/Binlog/TransactionAssembler.php) 保留本段行并判断结束方式。[SubscriptionSession](src/SubscriptionSession.php) 和 [CheckpointStore](src/Storage/CheckpointStore.php) 共用 `XaPhase::usesPreparedBranch()`，只对独立的两阶段结束段执行恢复与清理。含 DDL 的普通事务如果出现回滚，内存结构已发生变化，当前会停止并保留旧断点。
+
+### 公开结果与内部阶段
+
+```php
+enum TransactionStatus: string
+{
+    case COMMITTED = 'COMMITTED';
+    case ROLLED_BACK = 'ROLLED_BACK';
+}
+```
+
+[Transaction](src/Transaction.php) 提供 `getStatus(): TransactionStatus`、`isCommitted(): bool` 和 `isRolledBack(): bool`。两个判断方法从同一状态派生。内部 [XaPhase](src/Binlog/XaPhase.php) 区分准备、单阶段提交、本段直接回滚和两阶段结束。`PREPARE` 没有最终结果，不能标成已提交或已回滚，也不进入业务回调。
+
+| 观察到的日志边界 | 交付内容 | 结果 |
+|---|---|---|
+| 普通 XID、COMMIT，成功的独立 DDL，单阶段 XA 提交 | 按原顺序交付本段的订阅库事件 | `COMMITTED` |
+| 普通 ROLLBACK | 保留本段实际记录的订阅库行及原始前后镜像 | `ROLLED_BACK` |
+| 两阶段 XA PREPARE | 只持久化准备段和位点 | 等待最终决定 |
+| 本段 XA END 后直接 ROLLBACK，未经过 PREPARE | 核对分支标识，保留本段内存中的行，无需查找或删除准备段 | `ROLLED_BACK` |
+| 独立的 XA COMMIT 或 XA ROLLBACK 结束段 | 按完整分支标识从 SQLite 恢复准备段的行、顺序和历史结构 | 分别为 `COMMITTED`、`ROLLED_BACK` |
+| 已确认没有订阅库事件的结束段 | 无回调，仍按对应事务类型确认进度 | 无公开结果 |
+
+状态描述日志段的结束方式。非事务表的修改可能在回滚后仍生效，也可能出现在独立的日志段。调用方可从 DML 事件的 `getSchema()->engine` 读取当时的引擎。CDC 不按引擎删行、不交换前后镜像、不生成反向 DML，也不拼接独立的日志段。源端未记录的回滚无法交付。语句结束、心跳、XA END 和回滚到保存点均不代表最终结果。
+
+### 如何区分两条 XA 回滚路径
+
+先检查当前日志段的状态，再决定是否访问 [XaStore](src/Storage/XaStore.php)。状态判断不能依赖 SQLite 查找是否成功。
+
+1. 当前段有 XA START 和匹配的 XA END，未 PREPARE 就读到同一标识的 XA ROLLBACK。组装器直接结束本段，`getPrepareGtid()` 为 `null`。只确认当前位点和摘要，不调用 `restore()` 或 `forget()`。缺少 END 或标识不一致则停止。
+2. 读到独立的 XA 结束段，当前没有活动分支。必须恢复已持久化的准备段。记录存在且订阅行数为零才可跳过回调。缺失报 `XA_NOT_FOUND`，校验失败报 `INVALID_XA`。这两种失败都不能转为第一条路径。
+3. 起点之前已准备的分支也遵守第二条规则。`XA RECOVER` 可以发现分支标识，无法补出准备段的行与涉库范围。即使怀疑仅涉及外库也不能直接跳过。[S16](RFC.md#scenarios)、[S24](RFC.md#rollback-cases)、[S25](RFC.md#review-cases) 分别检查起点、记录完整性和本段状态。
+
+### 从结束段到本地确认
+
+```mermaid
+flowchart TD
+    A{"两阶段 XA 准备？"} -->|是| C["校验并保存准备段和位点<br/>无业务回调"]
+    A -->|否| B{"事件来自哪一段？"}
+    B -->|普通或单阶段| M["使用本段事件"]
+    B -->|本段 XA 直接回滚| T{"已 END 且标识相同？"}
+    T -->|是| M
+    T -->|否| X["停止，保留原断点"]
+    B -->|独立 XA 结束段| D["按完整 XA 标识<br/>恢复并校验准备段"]
+    D -->|缺失或损坏| X
+    D -->|有效| E{"有订阅库事件？"}
+    M --> E
+    E -->|无| F["普通空事务可批量确认<br/>XA 立即确认"]
+    E -->|有| G["按结束标记确定状态<br/>校验镜像并同步回调"]
+    G -->|抛异常| X
+    G -->|正常返回| H["原子更新位点及摘要<br/>两阶段 XA 同时删除准备段"]
+    H -->|写入失败| X
+```
+
+- 两种最终结果执行相同的行镜像检查和确认规则。遇到未知事务边界、无法安全处理的结构变化或镜像校验失败时停止。独立 XA 结束段缺失准备记录时不能当成空分支。
+- 回调期间持有订阅锁，不持有 SQLite 写事务。回调内读取的是上次已提交的断点。正常返回包括直接 `return` 和返回 `false`，都允许确认。需要拒绝确认时抛异常。回调不能返回生成器，也不应把尚未完成的工作交给其他协程后立即返回。
+- 有事件的事务在回调成功后立即确认。两阶段 XA 只在结束段确认时删除准备段。外库 XA 也保存空的准备记录，以便识别结束段。
+- 普通空事务只在内存保留最后一笔，累计 1,000 笔或首笔等待满 1 秒后在事件或心跳上刷新。也可合并到下一次立即确认或已验证的轮转。用完整事务结束时冻结的摘要，不能混入下一事务的部分字节。
+- 回调中调用 `stop()` 后正常返回会先确认本笔。其他协程请求停止时，下一次处理事件可退出，正常退出会刷新已完成的空事务，丢弃尚未交付的部分。停止不会抢占执行中的回调。
+
+仅同步已提交事务的调用方可以直接过滤回滚。下面的示例假设业务允许忽略所有回滚段。涉及非事务表时，应根据实际业务规则逐行判断。
+
+```php
+$cdc->subscribe(function (Transaction $tx) use ($sync) {
+    if ($tx->isRolledBack()) {
+        return;
+    }
+    $sync($tx);
+});
+```
+
+### 为什么可以越过待决 XA 推进位点
+
+[XaStore](src/Storage/XaStore.php) 用完整的 `gtrid + bqual + formatID` 关联同一分支。PREPARE 持久化当时的表定义、前后镜像、SQL 引用和准备段信息。单阶段 XA 直接按提交处理，不生成待决记录。
+
+假设 A、D 都包含订阅库行，下面用同一源的 GTID 序号简写日志顺序。P100 等表示该段结束后的文件位置，恢复使用文件和位置。
+
+| 日志段 | 业务回调 | 本地提交后的位点 | SQLite 待决分支 |
+|---|---|---|---|
+| 100 · PREPARE A | 无 | P100 | A |
+| 101 · 普通 B | B | P101 | A |
+| 102 · 普通 C | C | P102 | A |
+| 103 · PREPARE D | 无 | P103 | A、D |
+| 104 · 普通 E | E | P104 | A、D |
+| 105 · COMMIT A | A · `COMMITTED` | P105 | D |
+| 106 · ROLLBACK D | D · `ROLLED_BACK` | P106 | 空 |
+
+若 P104 提交后进程被强杀，恢复时校验 P104，读取 105，再从 SQLite 取回 A 的行和原始结构。B、C、E 都无需再次交付。若 106 的回调抛异常，位点停在 P105，D 仍待决。重启重试 D 的回滚回调，正常返回后才确认 P106 并移除 D。只要断点文件及后续日志完整，准备段所在的更早文件可以已被清理。若待决状态只在内存中，恢复就需要回退到最早的未决分支之前并处理已交付的中间事务。
+
+[Transaction](src/Transaction.php) 对 XA 提交与回滚均用 `getGtid()` 和文件位置标识结束段，`getPrepareGtid()` 保留准备段 GTID，`getXaId()` 返回 XA 分支标识。匿名事务可能没有 GTID。`getXid()` 表示日志事务标识，不能用来关联 XA 两段。
+
+## 5. SQLite 提交和崩溃恢复
+
+[CheckpointStore](src/Storage/CheckpointStore.php) 使用本地 SQLite、WAL 和 `synchronous=FULL`。更新位点时按源 UUID、旧文件名和旧位置匹配唯一记录。匹配失败回滚整次写入，防止过期的内存状态覆盖已提交进度。
+
+| 表 | 保存的内容 | 更新时机 |
+|---|---|---|
+| `cdc_checkpoint` | 单行，源、订阅库、下一读取位置、历史摘要、时间、大小写模式和库级元数据 | 每次实际确认 |
+| `cdc_schema` | 每表一行，有序列定义、索引和解码元数据 | 初始化、重置及受影响的 DDL。普通 DML 不重写 |
+| `cdc_xa_transaction` | 每个待决分支一行，准备段 GTID、位点、版本头、校验摘要和二进制载荷 | 两阶段 PREPARE 插入，结束段确认时删除 |
+
+断点格式为 v5，XA 载荷格式为 v1。旧断点缺少历史摘要，拒绝直接续读。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
+
+| 中断时刻 | 下次恢复会发生什么 |
+|---|---|
+| 读到一半或 DDL 只在内存中生效 | 从旧位点重新组装，使用旧表结构 |
+| PREPARE 写入中断 | 准备段与位点一起回滚或一起提交，恢复时分别重读或等待结束段 |
+| 业务已写入下游，本地尚未提交 | 可能重复回调。两阶段 XA 保留准备段，本段直接回滚从旧位点重新组装 |
+| XA COMMIT 或 XA ROLLBACK 已在本地确认 | 位点已越过结束段，待决记录已经删除 |
+| 只收到目标文件名，还未验证文件头 | 仍从旧文件恢复，不能提前清理旧文件 |
+
+本地提交与外部业务写入没有共同事务。下游可在自己的业务事务中同时登记结束段 GTID 和处理结果。匿名事务可在同一连续日志历史内用源 UUID、文件名和结束位置识别。源端重建或显式重置后，需要重新核实去重范围。
+
+**破坏性操作**　`clear()` 不连接 MySQL，清空三表记录并保留数据库和锁文件。成功的 RESET 以新快照替换旧状态，也会清空本地待决 XA。当前没有额外的本地待决保护。出现缺失日志、缺少准备段或磁盘故障时，应保留恢复现场，按 [RFC 故障定位](RFC.md#diagnosis) 排查。
+
+## 6. 资源边界
+
+- 正常运行的内存主要由订阅库结构、当前语句映射和当前事务决定。单笔大事务必须完整组装。XA 序列化、恢复期间还会产生载荷副本。
+- 待决分支持久化后不必全部驻留内存。SQLite 文件和 WAL 需要预留空间。等待时间不代表回滚，禁止依据年龄丢弃分支。
+- 串行回调会把下游等待时间计入消费延迟。回调再访问源库时可能遇到待决 XA 持有的行锁。回调失败应向上传播，保留可重试的断点。
+- 文件前缀校验、大事务峰值和积压分支的验证计划见 [RFC 容量验证](RFC.md#capacity)。当前未承诺生产吞吐量。

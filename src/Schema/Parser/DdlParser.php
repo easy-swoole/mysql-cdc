@@ -36,7 +36,8 @@ final class DdlParser
         }
         $head = clone $s;
         $ddl = match (true) {
-            $head->take('CREATE') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX', 'UNIQUE', 'SPATIAL', 'FULLTEXT'),
+            $head->take('CREATE') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX')
+                || $head->starts('UNIQUE', 'INDEX') || $head->starts('SPATIAL', 'INDEX') || $head->starts('FULLTEXT', 'INDEX'),
             $head->take('ALTER') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'IGNORE'),
             $head->take('DROP') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX'),
             $head->take('RENAME') => $head->isWord('TABLE', 'TABLES'),

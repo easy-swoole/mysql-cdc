@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
@@ -92,12 +93,12 @@ class MysqlCdc
     }
 
     /**
-     * 串行回调。正常返回即确认，异常直接传给调用方，未确认的事务在恢复时重读。
+     * 有订阅事件的提交与回滚均串行回调。正常返回即确认，异常直接传给调用方，未确认的事务在恢复时重读。
      * @param callable(Transaction):void $callback
      */
     public function subscribe(callable $callback, StartupMode $mode = StartupMode::AUTO): void
     {
-        $subscription = new SubscriptionSession();
+        $subscription = new SubscriptionSession($this->config->isAllowPartialRowImages());
         foreach ($this->session($mode, $subscription) as [$checkpoint, $events, $store]) {
             $subscription->run($checkpoint, $events, $store, $callback);
         }
@@ -122,7 +123,7 @@ class MysqlCdc
         $this->subscription = $subscription;
         $connection = null;
         try {
-            $checkpoint = Bootstrap::initialize($config, $store, $mode);
+            $checkpoint = Bootstrap::initialize($config, $store, $mode, $subscription?->history ?? new BinlogHistory());
             $config->setDatabase('');
             $connection = new ReplicationConnection($config);
             // 订阅依靠心跳检查停止请求和空事务刷新期限，原始流沿用原心跳周期。

@@ -90,7 +90,18 @@ final class Event
         return $this->after;
     }
 
-    /** INSERT 和 DELETE 返回镜像中的字段。UPDATE 仅比较同时存在的新旧值。 */
+    /** 不适用的镜像返回 false，例如 INSERT 的前镜像。SQL NULL 计入已记录列。 */
+    public function isBeforeImageComplete(): bool
+    {
+        return $this->before !== null && count($this->before) === count($this->schema->columns());
+    }
+
+    public function isAfterImageComplete(): bool
+    {
+        return $this->after !== null && count($this->after) === count($this->schema->columns());
+    }
+
+    /** UPDATE 后镜像独有的字段也列入变更，缺失旧值时无法判断是否等值写入。 */
     public function getChangedColumns(): array
     {
         if ($this->type !== EventType::UPDATE) {
@@ -98,7 +109,7 @@ final class Event
         }
         $changed = [];
         foreach ($this->after as $name => $value) {
-            if (array_key_exists($name, $this->before) && $value !== $this->before[$name]) {
+            if (!array_key_exists($name, $this->before) || $value !== $this->before[$name]) {
                 $changed[] = $name;
             }
         }

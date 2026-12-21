@@ -39,4 +39,9 @@ enum EventType: int
     case TRANSACTION_PAYLOAD = 40;
     case HEARTBEAT_V2 = 41;
     case GTID_TAGGED = 42;
+
+    public function isHeartbeat(): bool
+    {
+        return $this === self::HEARTBEAT || $this === self::HEARTBEAT_V2;
+    }
 }

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Parser;
 
+use EasySwoole\MysqlCdc\Schema\Statement\PartitionExchange;
+
 /**
  * @internal 分区表达式不参与列映射。只在已知语法位置消费括号，不能吞掉后续列操作。
  * 本类仅处理结构，交换或清空分区导致的数据变化由事件消费方处理。
@@ -59,6 +61,20 @@ final class PartitionParser
         $body->finish();
     }
 
+    public static function exchange(TokenStream $s): PartitionExchange
+    {
+        $s->expect('EXCHANGE');
+        $s->expect('PARTITION');
+        $partition = $s->identifier();
+        $s->expect('WITH');
+        $s->expect('TABLE');
+        $table = $s->tableName();
+        if ($s->takeAny('WITH', 'WITHOUT')) {
+            $s->expect('VALIDATION');
+        }
+        return new PartitionExchange($partition, $table);
+    }
+
     /** 分区维护的逗号连接分区名，须在普通 ALTER 子句切分之前识别。 */
     public static function maintenance(TokenStream $s): bool
     {
@@ -77,15 +93,6 @@ final class PartitionParser
         } elseif ($s->take('COALESCE')) {
             $s->expect('PARTITION');
             $s->uint(positive: true, message: '非法分区数量');
-        } elseif ($s->take('EXCHANGE')) {
-            $s->expect('PARTITION');
-            $s->identifier();
-            $s->expect('WITH');
-            $s->expect('TABLE');
-            $s->qualifiedName();
-            if ($s->takeAny('WITH', 'WITHOUT')) {
-                $s->expect('VALIDATION');
-            }
         } elseif ($s->starts('ADD', 'PARTITION')) {
             $s->next();
             $s->next();

@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\EventType;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
@@ -15,6 +16,7 @@ use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PDO;
+use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
@@ -110,6 +112,54 @@ final class XaTest extends MySqlTestCase
         }, StartupMode::RESUME);
         self::assertSame($received->getEndPosition(), $this->cdc->getCheckpoint()->position);
         return $received;
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testPartialXaImagesAreCheckedAtPrepareAndAfterRestart(bool $commit): void
+    {
+        $this->runXa(function () use ($commit): void {
+            $this->sql->query("INSERT INTO {$this->table} VALUES (1, 'old')");
+            $initial = $this->cdc->initialize();
+            $this->sql->query('SET SESSION binlog_row_image=MINIMAL');
+            $this->sql->query("XA START {$this->a}");
+            $this->sql->query("UPDATE {$this->table} SET v=NULL WHERE id=1");
+            $this->sql->query("XA END {$this->a}");
+            $this->sql->query("XA PREPARE {$this->a}");
+            $this->pending[$this->a] = true;
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2,'next')");
+            $this->resolve($this->a, $commit);
+
+            $this->assertPartialXaRejected(0);
+            self::assertEquals($initial, $this->cdc->getCheckpoint());
+            $this->config->setAllowPartialRowImages(true);
+            self::assertSame(2, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+
+            // 准备段已落盘。恢复时切回严格模式，不能交付缺列的 XA 结束段。
+            $this->assertPartialXaRejected(1);
+            $this->config->setAllowPartialRowImages(true);
+            $tx = $this->nextTransaction();
+            self::assertTrue($tx->isXa());
+            self::assertSame($commit, $tx->isCommitted());
+            self::assertSame(['id' => 1], $tx->getEvents()[0]->getBefore());
+            self::assertSame(['v' => null], $tx->getEvents()[0]->getAfter());
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    private function assertPartialXaRejected(int $pending): void
+    {
+        $this->config->setAllowPartialRowImages(false);
+        $this->cdc = new MysqlCdc($this->config);
+        $saved = $this->cdc->getCheckpoint();
+        try {
+            $this->cdc->subscribe(static fn() => self::fail('严格模式不得交付部分行镜像'), StartupMode::RESUME);
+            self::fail('严格模式必须停止');
+        } catch (BinlogException $error) {
+            self::assertStringContainsString('行镜像不完整', $error->getMessage());
+        }
+        self::assertEquals($saved, $this->cdc->getCheckpoint());
+        self::assertCount($pending, $this->savedIds());
     }
 
     /** 子进程确认普通事务后保持读取，父进程观察 SQLite 的真实提交再发送 SIGKILL。 */
@@ -219,8 +269,15 @@ PHP;
             self::assertSame("X'61',X'',0", $one->getXaId());
             self::assertNull($one->getPrepareGtid());
             self::assertSame(3, $one->getEvents()[0]->getAfter()['id']);
+            self::assertTrue($one->isCommitted());
             self::assertSame([$this->a, $this->b], $this->savedIds());
+            $rollback = $this->nextTransaction();
+            self::assertTrue($rollback->isRolledBack());
+            self::assertSame($this->b, $rollback->getXaId());
+            self::assertSame(2, $rollback->getEvents()[0]->getAfter()['id']);
+            self::assertSame([$this->a], $this->savedIds());
             $tx = $this->nextTransaction();
+            self::assertTrue($tx->isCommitted());
             self::assertSame($this->a, $tx->getXaId());
             self::assertSame(1, $tx->getEvents()[0]->getAfter()['id']);
             self::assertSame([], $this->savedIds());
@@ -229,13 +286,15 @@ PHP;
         });
     }
 
-    /** 回调失败、保存 PREPARE 失败和确认 COMMIT 失败均应能重试，不能提前丢弃分支。 */
-    public function testPrepareAndCommitAreAtomicWithCheckpoint(): void
+    /** 回调失败、保存 PREPARE 失败和确认结束段失败均应能重试，不能提前丢弃分支。 */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testPrepareAndCommitAreAtomicWithCheckpoint(bool $commit): void
     {
-        $this->runXa(function (): void {
+        $this->runXa(function () use ($commit): void {
             $initial = $this->cdc->initialize();
             $this->prepare($this->a, 1);
-            $this->resolve($this->a, true);
+            $this->resolve($this->a, $commit);
             $db = $this->local();
             $trigger = "CREATE TRIGGER fail_ack AFTER UPDATE ON cdc_checkpoint
                 BEGIN SELECT RAISE(ABORT, '模拟位点提交失败'); END";
@@ -265,6 +324,7 @@ PHP;
             } catch (RuntimeException $error) {
                 self::assertSame($failure, $error);
             }
+            self::assertSame($commit, $failed->isCommitted());
             $prepared = $this->cdc->getCheckpoint();
             self::assertSame($failed->getStartPosition(), $prepared->position);
             self::assertSame([$this->a], $this->savedIds());
@@ -272,7 +332,7 @@ PHP;
             $db->exec($trigger);
             try {
                 $this->nextTransaction();
-                self::fail('COMMIT 的位点提交应当失败');
+                self::fail('结束段的位点提交应当失败');
             } catch (CheckpointException $error) {
                 self::assertStringContainsString('模拟位点提交失败', $error->getMessage());
             }
@@ -435,12 +495,14 @@ PHP;
         });
     }
 
-    public function testPreparedBeforeSubscriptionCannotBeSilentlySkipped(): void
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testPreparedBeforeSubscriptionCannotBeSilentlySkipped(bool $commit): void
     {
-        $this->runXa(function (): void {
+        $this->runXa(function () use ($commit): void {
             $this->prepare($this->a, 1);
             $initial = $this->cdc->initialize();
-            $this->resolve($this->a, true);
+            $this->resolve($this->a, $commit);
             $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
             try {
                 $this->cdc->subscribe(static function (): void {
@@ -474,22 +536,24 @@ PHP;
                 $index = ($i * 13) % 32 + 1;
                 $commit = $index % 4 !== 0;
                 $this->resolve($ids[$index], $commit);
-                if ($commit) {
-                    $expected[] = $index;
-                }
+                $expected[] = $index;
             }
             $this->sql->query("INSERT INTO {$this->table} VALUES (9999, NULL)");
             $expected[] = 9999;
-            $actual = [];
+            $actual = $applied = [];
             do {
                 $cdc = new MysqlCdc($this->config);
-                $cdc->subscribe(function (Transaction $tx) use ($cdc, &$actual, $expected, $ids): void {
+                $cdc->subscribe(function (Transaction $tx) use ($cdc, &$actual, &$applied, $expected, $ids): void {
                     self::assertCount(1, $tx->getEvents());
                     $event = $tx->getEvents()[0];
                     self::assertSame(EventType::INSERT, $event->getType());
                     $id = $event->getAfter()['id'];
                     self::assertSame($expected[count($actual)], $id);
                     self::assertSame($ids[$id] ?? null, $tx->getXaId());
+                    self::assertSame(isset($ids[$id]) && $id % 4 === 0, $tx->isRolledBack());
+                    if ($tx->isCommitted()) {
+                        $applied[] = $id;
+                    }
                     $actual[] = $id;
                     if (count($actual) % 4 === 0 || $id === 9999) {
                         $cdc->stop();
@@ -501,9 +565,11 @@ PHP;
             } while (end($actual) !== 9999);
             self::assertSame($expected, $actual);
             self::assertSame([], $this->savedIds());
-            sort($actual);
+            self::assertCount(37, $actual);
+            self::assertCount(29, $applied);
+            sort($applied);
             $source = $this->sql->query("SELECT id FROM {$this->table} ORDER BY id");
-            self::assertSame(array_map('intval', array_column($source, 'id')), $actual);
+            self::assertSame(array_map('intval', array_column($source, 'id')), $applied);
         });
     }
 }

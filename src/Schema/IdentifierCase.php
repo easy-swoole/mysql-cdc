@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema;
 
-/** @internal lower_case_table_names=1 使用 MySQL 的库表名小写规则。 */
+/** @internal 列名、索引名及 lower_case_table_names=1 下的库表名使用 MySQL 的小写规则。 */
 final class IdentifierCase
 {
     // MySQL 8.0.46、8.4.13 的 LOWER(ch COLLATE utf8mb3_general_ci) 非 ASCII 差异项。

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Protocol;
 
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
@@ -31,8 +32,36 @@ final class ReplicationConnection
         $this->stream->close();
     }
 
+    /** 非阻塞的临时复制连接只用于初始化，不占用常驻消费者的 server_id。 */
+    public function inspect(string $uuid, string $file, int $start, int $end): string
+    {
+        $events = $this->dump($uuid, $file, $start, 0, 1.0);
+        return BinlogHistory::prefix($events, $file, $start, $end, $this->config->getTimeout())[0];
+    }
+
     /** @return \Generator<int, Event> */
     public function events(Checkpoint $checkpoint, int $serverId, float $maxHeartbeat = 30.0): \Generator
+    {
+        $events = $this->dump($checkpoint->serverUuid, $checkpoint->file, $checkpoint->position, $serverId, $maxHeartbeat);
+        [$digest, $rotate, $format] = BinlogHistory::prefix(
+            $events, $checkpoint->file, $checkpoint->position, $checkpoint->position, $this->config->getTimeout()
+        );
+        if ($digest !== $checkpoint->historyDigest) {
+            throw BinlogHistory::mismatch($checkpoint->file, $checkpoint->position);
+        }
+        // 同一条复制连接直接继续，避免校验和消费之间再次切换日志。
+        yield $rotate;
+        yield $format;
+        while (true) {
+            $events->next();
+            if (!$events->valid()) {
+                throw new RuntimeException('Binlog 流提前结束');
+            }
+            yield $events->current();
+        }
+    }
+
+    private function dump(string $uuid, string $file, int $start, int $serverId, float $maxHeartbeat): \Generator
     {
         $timeout = $this->config->getTimeout();
         try {
@@ -46,16 +75,24 @@ final class ReplicationConnection
                 throw new RuntimeException('复制会话初始化失败');
             }
             ResultDecoder::parseOk($ok);
-            $decoder = new EventDecoder($this->verifySource($checkpoint->serverUuid));
+            $decoder = new EventDecoder($this->verifySource($uuid));
 
-            // COM_BINLOG_DUMP：下一读取位置、阻塞模式、客户端编号、日志文件名。
-            $this->send("\x12" . pack('VvV', $checkpoint->position, 0, $serverId) . $checkpoint->file);
+            // 从文件头按事件边界校验历史。历史行仅验证事件头和校验码，不解码字段。
+            $this->send("\x12" . pack('VvV', 4, (int) ($serverId === 0), $serverId) . $file);
+            $position = 4;
             while (true) {
                 $packet = $this->read();
+                if ($serverId === 0 && ($packet[0] ?? '') === "\xfe") {
+                    return;
+                }
                 if (($packet[0] ?? '') !== "\0") {
                     throw new RuntimeException('Binlog 流意外结束或收到未知响应');
                 }
-                yield $decoder->decode(substr($packet, 1));
+                $event = $decoder->decode(substr($packet, 1), $position < $start);
+                if (!$event->type->isHeartbeat()) {
+                    $position = max($position, $event->nextPosition);
+                }
+                yield $event;
             }
         } finally {
             $this->close();

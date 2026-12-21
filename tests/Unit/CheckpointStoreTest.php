@@ -49,12 +49,12 @@ final class CheckpointStoreTest extends TestCase
         $schema = new SchemaRepository();
         $schema->apply('db', 'CREATE TABLE 表 (名称 TEXT)');
         $snapshot = $schema->snapshot('db');
-        $first = new Checkpoint('u', 'db', 'binlog.000001', 4, $snapshot['tables'], $snapshot['metadata'], 1);
+        $first = new Checkpoint('u', 'db', 'binlog.000001', 4, $snapshot['tables'], $snapshot['metadata'], 1, historyDigest: hash('sha256', 'initial'));
         $store->initialize($first);
 
         $this->expectException(CheckpointException::class);
         try {
-            $store->initialize(new Checkpoint('u', 'db', 'binlog.000002', 8, $snapshot['tables'], $snapshot['metadata'], 1));
+            $store->initialize(new Checkpoint('u', 'db', 'binlog.000002', 8, $snapshot['tables'], $snapshot['metadata'], 1, historyDigest: hash('sha256', 'initial')));
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
             self::assertInstanceOf(PDOException::class, $error->getPrevious());
@@ -72,9 +72,30 @@ final class CheckpointStoreTest extends TestCase
         $schema->apply('shop', OrdersSchema::ALTER);
         $snapshot = $schema->snapshot('shop');
         (new CheckpointStore($this->path))->initialize(new Checkpoint(
-            'source', 'shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata'], 0,
+            'source', 'shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata'], 0, historyDigest: hash('sha256', 'initial'),
         ));
         return $snapshot;
+    }
+
+    public function testInvalidHistoryDigestStopsLocalReadAndResume(): void
+    {
+        $this->saveOrders();
+        $db = new PDO('sqlite:' . $this->path);
+        $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop', 'serverId' => 12]));
+        foreach ([null, '', 'abc', str_repeat('g', 64), str_repeat('A', 64), str_repeat('f', 64) . "\n"] as $digest) {
+            $db->prepare('UPDATE cdc_checkpoint SET history_digest = ?')->execute([$digest]);
+            foreach ([fn() => $cdc->getCheckpoint(), fn() => $cdc->subscribe(
+                static fn() => self::fail('摘要损坏不能交付'), StartupMode::RESUME
+            )] as $read) {
+                try {
+                    $read();
+                    self::fail('摘要损坏不能继续');
+                } catch (CheckpointException $error) {
+                    self::assertSame(CheckpointError::INVALID_SCHEMA, $error->reason);
+                }
+            }
+            self::assertSame($digest, $db->query('SELECT history_digest FROM cdc_checkpoint')->fetchColumn());
+        }
     }
 
     public function testRestoredSchemaRetainsKeysAndCharset(): void
@@ -140,7 +161,7 @@ final class CheckpointStoreTest extends TestCase
         $db->exec("CREATE TRIGGER fail_reset AFTER INSERT ON cdc_checkpoint
             BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END");
         $replacement = new Checkpoint(
-            'new', 'shop', 'binlog.000099', 700, $snapshot['tables'], $snapshot['metadata'], 1, 123, 456, 444,
+            'new', 'shop', 'binlog.000099', 700, $snapshot['tables'], $snapshot['metadata'], 1, 123, 456, 444, hash('sha256', 'replacement'),
         );
         try {
             $store->initialize($replacement, true);
@@ -163,7 +184,7 @@ final class CheckpointStoreTest extends TestCase
         unset($snapshot['metadata']['tables']['orders']['indexes']);
         try {
             $store->initialize(new Checkpoint(
-                'source', 'shop', 'log', 4, $snapshot['tables'], $snapshot['metadata'], 0,
+                'source', 'shop', 'log', 4, $snapshot['tables'], $snapshot['metadata'], 0, historyDigest: hash('sha256', 'initial'),
             ), true);
             self::fail('不完整的表结构不应覆盖原断点');
         } catch (CheckpointException $error) {

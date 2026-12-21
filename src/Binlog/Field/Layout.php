@@ -66,10 +66,14 @@ final class Layout
                     $binary = $collation === 63;
                 }
             }
-            if ($type === FieldType::ENUM && isset($optional[6])) {
-                $members = self::members($enums);
-            } elseif ($type === FieldType::SET && isset($optional[5])) {
-                $members = self::members($sets);
+            if (($type === FieldType::ENUM && isset($optional[6]))
+                || ($type === FieldType::SET && isset($optional[5]))) {
+                $wire = self::members($type === FieldType::ENUM ? $enums : $sets);
+                if ($column === null) {
+                    $members = $wire;
+                } else {
+                    self::checkMembers($wire, $members, $columns[$i]->charset, $i);
+                }
             }
             $fields[] = new Field($type, $size, $scale, $unsigned, $binary, $members);
         }
@@ -166,6 +170,23 @@ final class Layout
             }
         }
         return $result;
+    }
+
+    /** FULL 中的成员按列字符集编码。具名行始终使用历史结构中的 UTF-8 名称。 */
+    private static function checkMembers(array $wire, array $members, ?string $charset, int $index): void
+    {
+        if (!in_array($charset, ['utf8mb4', 'utf8mb3', 'ascii', 'binary'], true)) {
+            $encoding = $charset === 'latin1' ? 'Windows-1252' : $charset;
+            foreach ($wire as $i => $value) {
+                if (!$encoding || !function_exists('iconv')
+                    || ($wire[$i] = @iconv($encoding, 'UTF-8', $value)) === false) {
+                    throw new BinlogException("列 {$index} 无法转换 {$charset} 枚举成员");
+                }
+            }
+        }
+        if ($wire !== $members) {
+            throw new BinlogException("列 {$index} 的 ENUM/SET 成员与 TABLE_MAP 不一致");
+        }
     }
 
     private static function members(Reader $input): array

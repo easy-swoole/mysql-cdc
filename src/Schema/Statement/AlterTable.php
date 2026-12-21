@@ -11,6 +11,7 @@ final class AlterTable implements DdlStatement
         public readonly TableName $table,
         public readonly array $operations,
         public readonly bool $optional = false,
+        public readonly ?PartitionExchange $exchange = null,
     ) {
     }
 }

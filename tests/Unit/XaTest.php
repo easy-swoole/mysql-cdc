@@ -13,6 +13,9 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionStatus;
 use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -46,7 +49,7 @@ final class XaTest extends TestCase
     {
         $rotate = $events[0]->data;
         return new Checkpoint('source', 'cdc_test', $rotate->file, $rotate->position, [],
-            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
+            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
     }
 
     #[TestWith(['xa80-anonymous'])]
@@ -72,7 +75,14 @@ final class XaTest extends TestCase
         foreach ((new SchemaDecoder($initial))->transactions(array_slice($events, 0, 29)) as $tx) {
             $old = $store->load();
             $phases[] = $tx->xaPhase;
-            $store->advance($tx, $old->file, $old->position, 0);
+            if ($tx->xaPhase === XaPhase::PREPARE) {
+                self::assertFalse($tx->isCommitted());
+                self::assertFalse($tx->isRolledBack());
+                $prepared[$tx->getXaId()] = $tx;
+            } else {
+                self::assertTrue($tx->isCommitted());
+            }
+            $store->advance($tx, $old->file, $old->position, 0, hash('sha256', (string) $tx->getEndPosition()));
         }
         self::assertSame([null, null, XaPhase::PREPARE, XaPhase::ONE_PHASE, XaPhase::PREPARE, null], $phases);
         $store = new CheckpointStore($this->path);
@@ -81,7 +91,13 @@ final class XaTest extends TestCase
         $tail = iterator_to_array((new SchemaDecoder($checkpoint))->transactions(array_slice($events, 29)));
         [$rollback, $commit] = $tail;
         self::assertSame(XaPhase::ROLLBACK, $rollback->xaPhase);
-        $store->advance($rollback, $checkpoint->file, $checkpoint->position, 0);
+        $rollback = $store->restoreXa($rollback);
+        self::assertTrue($rollback->isRolledBack());
+        self::assertFalse($rollback->isCommitted());
+        $branch = $prepared[$rollback->getXaId()];
+        self::assertSame($branch->getGtid(), $rollback->getPrepareGtid());
+        self::assertEquals($branch->getEvents(), $rollback->getEvents());
+        $store->advance($rollback, $checkpoint->file, $checkpoint->position, 0, hash('sha256', (string) $rollback->getEndPosition()));
         $restored = $store->restoreXa($commit);
         self::assertSame("X'00ab',X'cdff',456", $restored->getXaId());
         self::assertSame($events[35]->nextPosition - strlen($events[35]->raw), $restored->getStartPosition());
@@ -90,9 +106,35 @@ final class XaTest extends TestCase
         self::assertSame($gtid->tag ? "{$gtid->sid}:order_1:6" : null, $restored->getGtid());
         self::assertSame(['id' => 0, 'value' => "\x01\xff"], $restored->getEvents()[0]->getAfter());
         self::assertNull($restored->getEvents()[0]->getSql());
-        $store->advance($restored, $rollback->getBinlogFile(), $rollback->getEndPosition(), 0);
+        $store->advance($restored, $rollback->getBinlogFile(), $rollback->getEndPosition(), 0, hash('sha256', (string) $restored->getEndPosition()));
         $this->expectException(CheckpointException::class);
         $store->restoreXa($commit);
+    }
+
+    #[TestWith(['xa80-anonymous'])]
+    #[TestWith(['xa84-tagged'])]
+    #[TestWith(['xa84-tagged-crc32'])]
+    public function testDeliveryOrderAcrossRestartAndRotation(string $file): void
+    {
+        $events = self::stream($file);
+        $store = new CheckpointStore($this->path);
+        $store->initialize(self::initial($events));
+        $seen = [];
+        $deliver = static function (Transaction $tx) use (&$seen): void {
+            if (!$tx->isDdl()) {
+                $seen[] = [$tx->getEvents()[0]->getAfter()['id'], $tx->getStatus()];
+            }
+        };
+        (new SubscriptionSession())->run($store->load(), array_slice($events, 0, 29), $store, $deliver);
+        self::assertCount(2, $store->pendingXa());
+        $store->close();
+        (new SubscriptionSession())->run($store->load(), array_slice($events, 29), $store, $deliver);
+        self::assertSame([
+            [1, TransactionStatus::COMMITTED], [9, TransactionStatus::COMMITTED],
+            [2, TransactionStatus::ROLLED_BACK], [0, TransactionStatus::COMMITTED],
+        ], $seen);
+        self::assertSame([], $store->pendingXa());
+        self::assertSame($events[38]->nextPosition, $store->load()->position);
     }
 
     public function testMaximumTaggedTransactionNumber(): void
@@ -111,7 +153,7 @@ final class XaTest extends TestCase
         $store->initialize($initial);
         $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
         $prepare = $transactions[2];
-        $store->advance($prepare, $initial->file, $initial->position, 0);
+        $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
         $db = new PDO('sqlite:' . $this->path);
         $db->exec("UPDATE cdc_xa_transaction SET payload = X'11'");
         try {
@@ -123,7 +165,7 @@ final class XaTest extends TestCase
         self::assertSame($prepare->getEndPosition(), $store->load()->position);
         $store->initialize($initial, true);
         self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
-        $store->advance($prepare, $initial->file, $initial->position, 0);
+        $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
         $store->clear();
         self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
     }
@@ -140,7 +182,7 @@ final class XaTest extends TestCase
         $store->initialize($initial);
         $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
         $prepare = $transactions[2];
-        $store->advance($prepare, $initial->file, $initial->position, 0);
+        $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
         $header = pack('CNN', $version, $prepare->getTimestamp(), $count);
         $digest = hash('sha256', $prepare->getXaId() . "\0" . $prepare->getGtid() . "\0" . $header . $body, true);
         $db = new PDO('sqlite:' . $this->path);

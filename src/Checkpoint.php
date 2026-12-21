@@ -26,6 +26,8 @@ final class Checkpoint
         ?int $updatedAt = null,
         /** 最近确认的源端事务时间，首次采集时为空。 */
         public readonly ?int $eventTimestamp = null,
+        /** 当前文件至断点的事件链摘要，文件起点 4 由格式描述标识。 */
+        public readonly ?string $historyDigest = null,
     ) {
         $this->createdAt = $createdAt ?? time();
         $this->updatedAt = $updatedAt ?? $this->createdAt;

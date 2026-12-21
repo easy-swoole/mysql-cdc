@@ -27,6 +27,9 @@ final class AlterTableParser
             if ($s->peek() === null) {
                 throw $s->error('缺少 ALTER TABLE 子句');
             }
+            if ($s->isWord('EXCHANGE')) {
+                return new AlterTable($table, $operations, $optional, PartitionParser::exchange($s));
+            }
             if (PartitionParser::maintenance($s)) {
                 break;
             }

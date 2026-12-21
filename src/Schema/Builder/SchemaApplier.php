@@ -71,6 +71,9 @@ final class SchemaApplier
                 return [$tables, $collations];
             }
             $source = $this->lookup($tables, [$db, $name]);
+            if (!$statement->operations) {
+                return [$tables, $collations];
+            }
             $editor = new TableEditor($collations[$db] ?? $context->defaultCollation, $source);
             $tables[$db][$name] = $editor->build($statement->operations);
             // 同一 ALTER 只有最后一个改名目标生效，中间名称可以已被占用。

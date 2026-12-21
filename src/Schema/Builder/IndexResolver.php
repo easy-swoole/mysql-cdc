@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Schema\Builder;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Index;
+use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
 use EasySwoole\MysqlCdc\Schema\Table;
@@ -63,7 +64,7 @@ final class IndexResolver
     private function hasIndex(string $name): bool
     {
         foreach ($this->indexes as $key => $_) {
-            if (strcasecmp((string) $key, $name) === 0) {
+            if (IdentifierCase::lower((string) $key) === IdentifierCase::lower($name)) {
                 return true;
             }
         }
@@ -76,13 +77,13 @@ final class IndexResolver
         if (!$this->hasIndex($old)) {
             throw new SchemaException("索引不存在：{$old}");
         }
-        $this->indexNames[strtolower($old)] = $new;
+        $this->indexNames[IdentifierCase::lower($old)] = $new;
     }
 
     private function dropIndex(string $name): void
     {
         foreach ($this->indexes as $key => $_) {
-            if (strcasecmp((string) $key, $name) === 0) {
+            if (IdentifierCase::lower((string) $key) === IdentifierCase::lower($name)) {
                 unset($this->indexes[$key]);
                 return;
             }
@@ -146,7 +147,7 @@ final class IndexResolver
         foreach ($previous as $key => $index) {
             $bound = IndexBinder::bind($index, $targets, $replaced);
             if ($bound !== null) {
-                $name = $this->indexNames[strtolower((string) $key)] ?? (string) $key;
+                $name = $this->indexNames[IdentifierCase::lower((string) $key)] ?? (string) $key;
                 $this->install($name, $bound, $index->implicit);
             }
         }
@@ -177,7 +178,7 @@ final class IndexResolver
                 continue;
             }
             foreach ($index->columns as $name) {
-                if ($name === null || $columns[strtolower($name)]->nullable) {
+                if ($name === null || $columns[IdentifierCase::lower($name)]->nullable) {
                     continue 2;
                 }
             }

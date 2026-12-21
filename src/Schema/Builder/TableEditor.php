@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Schema\Builder;
 use EasySwoole\MysqlCdc\Schema\Column;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
 use EasySwoole\MysqlCdc\Schema\Index;
+use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
 use EasySwoole\MysqlCdc\Schema\Statement\CharsetOption;
@@ -36,7 +37,7 @@ final class TableEditor
             foreach ($source->columns() as $column) {
                 $slot = new ColumnSlot($column, $column);
                 $this->slots[] = $slot;
-                $this->original[strtolower($column->name)] = $slot;
+                $this->original[IdentifierCase::lower($column->name)] = $slot;
             }
         }
     }
@@ -77,7 +78,7 @@ final class TableEditor
 
     private function original(string $name, bool $optional = false): ?ColumnSlot
     {
-        $slot = $this->original[strtolower($name)] ?? null;
+        $slot = $this->original[IdentifierCase::lower($name)] ?? null;
         if ($slot && !$slot->dropped) {
             return $slot;
         }
@@ -157,7 +158,7 @@ final class TableEditor
             if ($slot->dropped) {
                 continue;
             }
-            $name = strtolower($slot->column->name);
+            $name = IdentifierCase::lower($slot->column->name);
             if (isset($byName[$name])) {
                 throw new SchemaException("字段名冲突：{$name}");
             }
@@ -171,7 +172,7 @@ final class TableEditor
             array_splice($order, array_search($slot, $order, true), 1);
             $position = 0;
             if ($after !== null) {
-                $target = $byName[strtolower($after)] ?? throw new SchemaException("字段不存在：{$after}");
+                $target = $byName[IdentifierCase::lower($after)] ?? throw new SchemaException("字段不存在：{$after}");
                 $offset = array_search($target, $order, true);
                 if ($offset === false) {
                     throw new SchemaException("字段不能位于自身之后：{$after}");
@@ -189,11 +190,11 @@ final class TableEditor
         $final = $replaced = [];
         foreach ($this->orderedSlots() as $slot) {
             $column = $slot->column;
-            $name = strtolower($column->name);
+            $name = IdentifierCase::lower($column->name);
             $final[$name] = $column;
             // 新增同名列排在改名的原列之前时，MySQL 会先把旧索引绑定到新列。
             if ($slot->original !== null) {
-                $targets[strtolower($slot->original->name)] ??= $column;
+                $targets[IdentifierCase::lower($slot->original->name)] ??= $column;
             } elseif (isset($this->original[$name]) && !isset($targets[$name])) {
                 $targets[$name] = $column;
                 $replaced[$name] = $this->original[$name]->original;

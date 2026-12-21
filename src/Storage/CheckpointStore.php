@@ -20,7 +20,7 @@ use PDOException;
 /** @internal 一个 SQLite 文件对应一个订阅。写操作由调用方持有订阅锁。 */
 final class CheckpointStore
 {
-    private const SCHEMA_VERSION = 4;
+    private const SCHEMA_VERSION = 5;
     private const JSON = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
     private ?PDO $writer = null;
     public readonly string $path;
@@ -117,7 +117,7 @@ final class CheckpointStore
             $checkpoint = new Checkpoint(
                 $row['server_uuid'], $row['db_name'], $row['binlog_file'], $row['binlog_position'],
                 $tables, $metadata, $schema['lowerCaseTableNames'],
-                $row['created_at'], $row['updated_at'], $row['event_timestamp'],
+                $row['created_at'], $row['updated_at'], $row['event_timestamp'], $row['history_digest'] ?? null,
             );
         } catch (PDOException $error) {
             throw $this->storageError($error);
@@ -166,22 +166,27 @@ final class CheckpointStore
                 schema_json TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                event_timestamp INTEGER
+                event_timestamp INTEGER,
+                history_digest TEXT
             )');
+            // 仅首次建立或明确重置时建列，旧版本断点不能凭当前日志补造历史摘要。
+            if (!in_array('history_digest', $db->query('PRAGMA table_info(cdc_checkpoint)')->fetchAll(PDO::FETCH_COLUMN, 1), true)) {
+                $db->exec('ALTER TABLE cdc_checkpoint ADD COLUMN history_digest TEXT');
+            }
             $db->exec('CREATE TABLE IF NOT EXISTS cdc_schema (
                 table_name TEXT PRIMARY KEY NOT NULL,
                 definition TEXT NOT NULL
             )');
             $insert = $replace ? 'INSERT OR REPLACE' : 'INSERT';
             $statement = $db->prepare("{$insert} INTO cdc_checkpoint
-                (id, server_uuid, db_name, binlog_file, binlog_position, schema_json, created_at, updated_at, event_timestamp)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)");
+                (id, server_uuid, db_name, binlog_file, binlog_position, schema_json, created_at, updated_at, event_timestamp, history_digest)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             $metadata = $checkpoint->schemaMetadata;
             unset($metadata['tables']);
             $statement->execute([
                 $checkpoint->serverUuid, $checkpoint->database, $checkpoint->file, $checkpoint->position,
                 self::header($checkpoint->lowerCaseTableNames, count($checkpoint->tables), $metadata),
-                $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp,
+                $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp, $checkpoint->historyDigest,
             ]);
             $db->exec('DELETE FROM cdc_xa_transaction');
             $db->exec('DELETE FROM cdc_schema');
@@ -218,23 +223,23 @@ final class CheckpointStore
     }
 
     /** 在回调之前取出准备段，回调期间不持有 SQLite 写事务。 */
-    public function restoreXa(Transaction $commit): Transaction
+    public function restoreXa(Transaction $end): Transaction
     {
         try {
             $db = $this->writer ??= $this->open(false);
-            return XaStore::restore($db, $commit);
+            return XaStore::restore($db, $end);
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }
     }
 
     /** 回调成功后调用。DML 只写位点，DDL 与受影响的表在同一事务内提交。 */
-    public function advance(Transaction $transaction, string $file, int $position, int $caseMode): void
+    public function advance(Transaction $transaction, string $file, int $position, int $caseMode, string $digest): void
     {
-        $this->write(function (PDO $db) use ($transaction, $file, $position, $caseMode): void {
+        $this->write(function (PDO $db) use ($transaction, $file, $position, $caseMode, $digest): void {
             if ($transaction->xaPhase === XaPhase::PREPARE) {
                 XaStore::prepare($db, $transaction);
-            } elseif ($transaction->xaPhase === XaPhase::COMMIT || $transaction->xaPhase === XaPhase::ROLLBACK) {
+            } elseif ($transaction->xaPhase?->usesPreparedBranch()) {
                 XaStore::forget($db, $transaction);
             }
             $metadata = null;
@@ -250,26 +255,27 @@ final class CheckpointStore
                 $metadata = self::header($caseMode, $count, $metadata);
             }
             self::updatePosition($db, $transaction->getServerUuid(), $file, $position,
-                $transaction->getBinlogFile(), $transaction->getEndPosition(), $transaction->getTimestamp(), $metadata);
+                $transaction->getBinlogFile(), $transaction->getEndPosition(), $transaction->getTimestamp(), $digest, $metadata);
         });
     }
 
     /** 轮转位置取自 ROTATE 事件体，保留最近一次确认的事务时间。 */
     public function rotate(
-        string $uuid, string $file, int $position, string $newFile, int $newPosition, ?int $timestamp,
+        string $uuid, string $file, int $position, string $newFile, int $newPosition, ?int $timestamp, string $digest,
     ): void {
-        $this->write(static function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp): void {
-            self::updatePosition($db, $uuid, $file, $position, $newFile, $newPosition, $timestamp);
+        $this->write(static function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest): void {
+            self::updatePosition($db, $uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest);
         });
     }
 
     /** 始终以最后一次实际落盘的位点校验写入，允许合并多个空事务。 */
     private static function updatePosition(
         PDO $db, string $uuid, string $file, int $position,
-        string $newFile, int $newPosition, ?int $timestamp, ?string $metadata = null,
+        string $newFile, int $newPosition, ?int $timestamp, string $digest, ?string $metadata = null,
     ): void {
-        $set = 'binlog_file = ?, binlog_position = ?, updated_at = ?, event_timestamp = ?';
-        $args = [$newFile, $newPosition, time(), $timestamp];
+        self::validateDigest($digest);
+        $set = 'binlog_file = ?, binlog_position = ?, updated_at = ?, event_timestamp = ?, history_digest = ?';
+        $args = [$newFile, $newPosition, time(), $timestamp, $digest];
         if ($metadata !== null) {
             $set .= ', schema_json = ?';
             $args[] = $metadata;
@@ -303,8 +309,16 @@ final class CheckpointStore
         }
     }
 
+    private static function validateDigest(?string $digest): void
+    {
+        if ($digest === null || !preg_match('/^[0-9a-f]{64}$/D', $digest)) {
+            throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点日志摘要缺失或格式错误');
+        }
+    }
+
     private function validate(Checkpoint $checkpoint): void
     {
+        self::validateDigest($checkpoint->historyDigest);
         $definitions = $checkpoint->schemaMetadata['tables'] ?? null;
         if (!is_array($definitions) || count($definitions) !== count($checkpoint->tables)) {
             throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点的列清单和表定义不一致');

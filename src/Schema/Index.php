@@ -41,7 +41,7 @@ final class Index
             return false;
         }
         foreach ($columns as $i => $name) {
-            if (isset($this->prefixes[$i]) || strcasecmp($this->columns[$i] ?? '', $name) !== 0) {
+            if (isset($this->prefixes[$i]) || IdentifierCase::lower($this->columns[$i] ?? '') !== IdentifierCase::lower($name)) {
                 return false;
             }
         }

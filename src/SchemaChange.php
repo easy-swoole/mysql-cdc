@@ -16,6 +16,8 @@ final class SchemaChange
         public readonly ?string $afterDatabase,
         public readonly ?string $afterTable,
         public readonly ?Table $afterSchema,
+        /** EXCHANGE PARTITION 主表的分区名，下一项为交换表。 */
+        public readonly ?string $partition = null,
     ) {
     }
 }

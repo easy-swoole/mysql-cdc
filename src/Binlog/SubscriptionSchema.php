@@ -65,6 +65,10 @@ final class SubscriptionSchema
             throw new SchemaException('非 ASCII 的 DDL 需要 UTF-8 客户端字符集');
         }
         $db = $this->context->normalize($this->context->database);
+        if ($statement instanceof AlterTable && $statement->exchange !== null) {
+            // 交换不改列定义，但订阅必须能提供双方在当前位点的历史结构。
+            $this->repository->getTable($db, $statement->exchange->table->name);
+        }
         $before = $this->repository->tables($db);
         $this->repository->applyStatement($query->database, $statement);
         $changes = $this->changes($db, $statement, $before, $this->repository->tables($db));
@@ -100,9 +104,14 @@ final class SubscriptionSchema
                     }
                 }
             }
+            $exchange = $ddl instanceof AlterTable ? $ddl->exchange : null;
             $exists = isset($before[$old]);
             $changes[] = new SchemaChange($exists ? $db : null, $exists ? $old : null, $before[$old] ?? null,
-                $db, $new, $after[$new] ?? null);
+                $db, $new, $after[$new] ?? null, $exchange?->partition);
+            if ($exchange !== null) {
+                $other = $name($exchange->table);
+                $changes[] = new SchemaChange($db, $other, $before[$other], $db, $other, $after[$other]);
+            }
         }
         return $changes;
     }
@@ -167,6 +176,9 @@ final class SubscriptionSchema
             return $pairs ? new RenameTable($pairs) : null;
         }
         if ($ddl instanceof AlterTable) {
+            if ($ddl->exchange !== null && $inside($ddl->table) !== $inside($ddl->exchange->table)) {
+                throw new SchemaException('不支持跨订阅库的 EXCHANGE PARTITION');
+            }
             foreach ($ddl->operations as $operation) {
                 if ($operation->type === AlterOperationType::RENAME_TABLE && $inside($ddl->table) !== $inside($operation->subject)) {
                     throw new SchemaException('不支持跨订阅库的 ALTER TABLE RENAME');

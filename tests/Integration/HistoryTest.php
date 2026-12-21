@@ -1,0 +1,191 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Integration;
+
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
+use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\Mysqli\Protocol\Connection;
+use PDO;
+
+final class HistoryTest extends MySqlTestCase
+{
+    private function withTable(callable $test): void
+    {
+        $this->config->setServerId(19025);
+        $this->config->setDatabase('cdc_test');
+        $this->config->setSqlitePath(tempnam(sys_get_temp_dir(), 'cdc-history-'));
+        $this->runInCoroutine(function () use ($test): void {
+            $sql = new Connection($this->config);
+            $sql->connect();
+            $t = 'history_' . bin2hex(random_bytes(4));
+            try {
+                $sql->query("CREATE TABLE {$t} (id INT PRIMARY KEY, 金额 INT, État INT,
+                    e ENUM('春','秋'), v ENUM('é','ö') CHARACTER SET latin1,
+                    s SET('é','ö') CHARACTER SET latin1, KEY Étape (État))");
+                $test($sql, new MysqlCdc($this->config), $t);
+            } finally {
+                $sql->query("DROP TABLE IF EXISTS {$t}");
+                $sql->close();
+                $this->removeCheckpoint();
+            }
+        });
+    }
+
+    private static function next(MysqlCdc $cdc): Transaction
+    {
+        $cdc->subscribe(static function (Transaction $tx) use ($cdc, &$received): void {
+            $received = $tx;
+            $cdc->stop();
+        }, StartupMode::RESUME);
+        return $received;
+    }
+
+    public function testNamesAndMembersSurviveRestartAndReorder(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $this->config->setCharset('latin1');
+            $cdc->initialize();
+            self::assertSame('latin1', $this->config->getCharset());
+            $sql->query("INSERT INTO {$t} VALUES (1,37,8,1,1,3)");
+            $sql->query("ALTER TABLE {$t} RENAME COLUMN état TO status, RENAME INDEX étape TO new_ix");
+            $sql->query("ALTER TABLE {$t} MODIFY status INT AFTER id");
+            $sql->query("INSERT INTO {$t} VALUES (2,80,370,2,2,1)");
+            $first = self::next($cdc)->getEvents()[0];
+            self::assertSame(['id'=>1, '金额'=>37, 'État'=>8, 'e'=>'春', 'v'=>'é', 's'=>'é,ö'], $first->getAfter());
+            self::assertTrue($first->isAfterImageComplete());
+            self::assertFalse($first->isBeforeImageComplete());
+            self::assertTrue(self::next($cdc)->isDdl());
+            self::assertTrue(self::next($cdc)->isDdl());
+            $event = self::next(new MysqlCdc($this->config))->getEvents()[0];
+            self::assertSame(['id'=>2, 'status'=>80, '金额'=>370, 'e'=>'秋', 'v'=>'ö', 's'=>'é'], $event->getAfter());
+            self::assertSame(['status'], $event->getSchema()->getIndexes()['new_ix']['columns']);
+        });
+    }
+
+    public function testIncompleteUpdateCannotAcknowledgeByDefault(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $sql->query("INSERT INTO {$t} VALUES (1,37,8,1,1,3)");
+            $initial = $cdc->initialize();
+            $sql->query('SET SESSION binlog_row_image=MINIMAL');
+            $sql->query("UPDATE {$t} SET 金额=22 WHERE id=1");
+            try {
+                self::next($cdc);
+                self::fail('默认必须拒绝部分行镜像');
+            } catch (BinlogException $error) {
+                self::assertStringContainsString('行镜像不完整', $error->getMessage());
+            }
+            self::assertEquals($initial, $cdc->getCheckpoint());
+            $this->config->setAllowPartialRowImages(true);
+            $event = self::next($cdc)->getEvents()[0];
+            self::assertFalse($event->isBeforeImageComplete());
+            self::assertFalse($event->isAfterImageComplete());
+            self::assertSame(['id'=>1], $event->getBefore());
+            self::assertSame(['金额'=>22], $event->getAfter());
+            self::assertSame(['金额'], $event->getChangedColumns());
+        });
+    }
+
+    public function testConcurrentDmlPreservesInitialDigestButDdlStopsCapture(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $initial = $cdc->initialize();
+            $status = version_compare($sql->query('SELECT VERSION() AS v')[0]['v'], '8.4', '>=')
+                ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
+            $sql->query("INSERT INTO {$t} VALUES (1,37,8,1,1,3)");
+            $sql->query("UPDATE {$t} SET 金额=38 WHERE id=1");
+            $end = (int) $sql->query($status)[0]['Position'];
+            $reader = new ReplicationConnection($this->config);
+            self::assertSame($initial->historyDigest, $reader->inspect(
+                $initial->serverUuid, $initial->file, $initial->position, $end));
+            $sql->query("ALTER TABLE {$t} ADD note TEXT");
+            try {
+                $reader->inspect($initial->serverUuid, $initial->file, $initial->position,
+                    (int) $sql->query($status)[0]['Position']);
+                self::fail('不能发布跨 DDL 的首次快照');
+            } catch (BootstrapException $error) {
+                self::assertStringContainsString('DDL', $error->getMessage());
+            }
+            self::assertEquals($initial, $cdc->getCheckpoint());
+            self::assertSame(37, self::next($cdc)->getEvents()[0]->getAfter()['金额']);
+            self::assertSame(38, self::next($cdc)->getEvents()[0]->getAfter()['金额']);
+            self::assertTrue(self::next($cdc)->isDdl());
+        });
+    }
+
+    public function testCascadingForeignKeyCheckDoesNotReplaceOldCheckpoint(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $this->config->setCheckCascadingForeignKeys(true);
+            $saved = $cdc->initialize();
+            $sql->query("CREATE TABLE {$t}_child (id INT PRIMARY KEY, parent INT,
+                FOREIGN KEY(parent) REFERENCES {$t}(id) ON DELETE CASCADE)");
+            try {
+                $cdc->initialize(StartupMode::RESET);
+                self::fail('必须报告级联外键');
+            } catch (BootstrapException $error) {
+                self::assertStringContainsString('级联外键', $error->getMessage());
+                self::assertEquals($saved, $cdc->getCheckpoint());
+            } finally {
+                $sql->query("DROP TABLE {$t}_child");
+            }
+        });
+    }
+
+    public function testValidDigestWithChangedLastDigitCannotResume(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $initial = $cdc->initialize();
+            $sql->query("INSERT INTO {$t} VALUES (9,37,8,1,1,3)");
+            $db = new PDO('sqlite:' . $this->config->getSqlitePath());
+            $update = $db->prepare('UPDATE cdc_checkpoint SET history_digest=?');
+            $changed = $initial->historyDigest;
+            $changed[-1] = $changed[-1] === '0' ? '1' : '0';
+            $update->execute([$changed]);
+            self::assertSame($changed, $cdc->getCheckpoint()->historyDigest);
+            try {
+                $cdc->subscribe(static fn() => self::fail('摘要不符不能交付'), StartupMode::RESUME);
+                self::fail('应拒绝恢复');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+            }
+            self::assertSame($changed, $cdc->getCheckpoint()->historyDigest);
+            $update->execute([$initial->historyDigest]);
+            self::assertSame(9, self::next($cdc)->getEvents()[0]->getAfter()['id']);
+        });
+    }
+
+    public function testReusedPositionStopsBeforeAnyCallback(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $initial = $cdc->initialize();
+            $sql->query("INSERT INTO {$t} VALUES (1,37,8,1,1,3)");
+            self::next($cdc);
+            $sql->query("INSERT INTO {$t} VALUES (2,38,9,2,2,1)");
+            $db = new PDO('sqlite:' . $this->config->getSqlitePath());
+            $db->prepare('UPDATE cdc_checkpoint SET binlog_position=?')->execute([$initial->position]);
+            foreach ([true, false] as $initialize) {
+                try {
+                    if ($initialize) {
+                        $cdc->initialize(StartupMode::RESUME);
+                    } else {
+                        $cdc->subscribe(static fn() => self::fail('错误历史不得交付'));
+                    }
+                    self::fail('位点与摘要不匹配');
+                } catch (CheckpointException $error) {
+                    self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+                }
+            }
+            self::assertSame($initial->position, $cdc->getCheckpoint()->position);
+        });
+    }
+}

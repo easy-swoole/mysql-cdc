@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Schema\Column;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Index;
+use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 
 /** @internal 按最终列映射重建索引成员和前缀。 */
@@ -26,7 +27,7 @@ final class IndexBinder
                 $members[] = null;
                 continue;
             }
-            $key = strtolower($name);
+            $key = IdentifierCase::lower($name);
             if (!array_key_exists($key, $targets)) {
                 throw new SchemaException("字段不存在：{$name}");
             }

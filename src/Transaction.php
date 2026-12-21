@@ -6,9 +6,11 @@ namespace EasySwoole\MysqlCdc;
 
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 
-/** 订阅回调只接收已提交的事务。两阶段 XA 的 GTID 和文件位置取最终提交段。 */
+/** 两阶段 XA 的 GTID 和文件位置取最终结束段。 */
 final class Transaction
 {
+    private readonly ?TransactionStatus $status;
+
     /** @param list<Event> $events */
     public function __construct(
         private readonly ?string $gtid,
@@ -24,7 +26,29 @@ final class Transaction
         public readonly ?XaPhase $xaPhase = null,
         private readonly ?string $xaId = null,
         private readonly ?string $prepareGtid = null,
+        TransactionStatus $status = TransactionStatus::COMMITTED,
     ) {
+        $this->status = match ($xaPhase) {
+            XaPhase::PREPARE => null,
+            XaPhase::ROLLBACK, XaPhase::DIRECT_ROLLBACK => TransactionStatus::ROLLED_BACK,
+            XaPhase::ONE_PHASE, XaPhase::COMMIT => TransactionStatus::COMMITTED,
+            null => $status,
+        };
+    }
+
+    public function getStatus(): TransactionStatus
+    {
+        return $this->status ?? throw new \LogicException('XA PREPARE 尚无最终结果');
+    }
+
+    public function isCommitted(): bool
+    {
+        return $this->status === TransactionStatus::COMMITTED;
+    }
+
+    public function isRolledBack(): bool
+    {
+        return $this->status === TransactionStatus::ROLLED_BACK;
     }
 
     public function getGtid(): ?string
@@ -48,7 +72,7 @@ final class Transaction
         return $this->prepareGtid;
     }
 
-    /** @internal 以已持久化的准备段补齐最终提交段的行镜像。 */
+    /** @internal 以已持久化的准备段补齐最终结束段的行镜像。 */
     public function withPreparedEvents(array $events, ?string $gtid): self
     {
         return new self($this->gtid, $this->xid, $this->serverId, $this->serverUuid, $this->binlogFile,

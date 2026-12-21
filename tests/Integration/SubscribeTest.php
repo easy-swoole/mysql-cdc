@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\EventType;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
@@ -64,6 +65,55 @@ final class SubscribeTest extends MySqlTestCase
         self::assertSame($transaction->getEndPosition(), $saved->position);
         self::assertSame($transaction->getTimestamp(), $saved->eventTimestamp);
         return $transaction;
+    }
+
+    public function testClockSampleAndMissingColumns(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $b): void {
+            $sql->query("CREATE TABLE {$b} (id INT PRIMARY KEY, ts TIMESTAMP(3), local_time DATETIME(3),
+                amount DECIMAL(12,4), payload JSON, note VARCHAR(8) NULL)");
+            $initial = $cdc->initialize();
+            $sql->query("SET SESSION time_zone = '+08:00'");
+            $sql->query("INSERT INTO {$b} VALUES
+                (7,'2025-01-01 00:15:00.123','2025-01-01 00:15:00.123',12.3,'null',NULL)");
+            $expected = ['id' => 7, 'ts' => '2024-12-31 16:15:00.123', 'local_time' => '2025-01-01 00:15:00.123',
+                'amount' => '12.3000', 'payload' => 'null', 'note' => null];
+            $tz = date_default_timezone_get();
+            try {
+                date_default_timezone_set('Asia/Shanghai');
+                foreach ($cdc->rows(StartupMode::RESUME) as $row) {
+                    self::assertSame($expected, $row->after);
+                    break;
+                }
+                self::assertEquals($initial, $cdc->getCheckpoint());
+                date_default_timezone_set('UTC');
+                $tx = self::nextTransaction($cdc);
+                self::assertCount(1, $tx->getEvents());
+                self::assertNull($tx->getEvents()[0]->getBefore());
+                self::assertSame($expected, $tx->getEvents()[0]->getAfter());
+            } finally {
+                date_default_timezone_set($tz);
+            }
+            $sql->query("UPDATE {$b} SET note='old' WHERE id=7");
+            self::nextTransaction($cdc);
+            $before = $cdc->getCheckpoint();
+            $sql->query('SET SESSION binlog_row_image=MINIMAL');
+            $sql->query("UPDATE {$b} SET note=NULL WHERE id=7");
+            try {
+                self::nextTransaction($cdc);
+                self::fail('默认不能确认缺列更新');
+            } catch (BinlogException $error) {
+                self::assertStringContainsString('行镜像不完整', $error->getMessage());
+            }
+            self::assertEquals($before, $cdc->getCheckpoint());
+            $this->config->setAllowPartialRowImages(true);
+            $event = self::nextTransaction($cdc)->getEvents()[0];
+            self::assertSame(['id' => 7], $event->getBefore());
+            self::assertSame(['note' => null], $event->getAfter());
+            self::assertSame(['note'], $event->getChangedColumns());
+            self::assertFalse($event->isBeforeImageComplete());
+            self::assertFalse($event->isAfterImageComplete());
+        });
     }
 
     public function testCommitGroupsStatementsAndOnlyWritesPositionForDml(): void

@@ -14,6 +14,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\TransactionStatus;
 use Generator;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -24,7 +25,7 @@ final class TransactionTest extends TestCase
     private static function checkpoint(): Checkpoint
     {
         return new Checkpoint('source', 'cdc_test', 'binlog.000002', 157, [],
-            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
+            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
     }
 
     private static function stream(string $file = 'mysql80-crc32'): array
@@ -72,15 +73,17 @@ final class TransactionTest extends TestCase
         return (new EventDecoder(Checksum::NONE))->decode(pack('VCVVVv', 1, 2, 1, 19 + strlen($body), $position, 0) . $body);
     }
 
-    #[TestWith(['COMMIT', 1])]
-    #[TestWith(['ROLLBACK', 0])]
-    public function testQueryBoundaryAndHeartbeat(string $sql, int $count): void
+    #[TestWith(['COMMIT', TransactionStatus::COMMITTED])]
+    #[TestWith(['ROLLBACK', TransactionStatus::ROLLED_BACK])]
+    public function testQueryBoundaryAndHeartbeat(string $sql, TransactionStatus $status): void
     {
         $events = self::stream();
         $stream = [...array_slice($events, 0, 8), $events[15], self::query($sql, 3000)];
         $transactions = iterator_to_array((new SchemaDecoder(self::checkpoint()))->transactions($stream));
         self::assertCount(2, $transactions);
-        self::assertCount($count, $transactions[1]->getEvents());
+        self::assertCount(1, $transactions[1]->getEvents());
+        self::assertSame($status, $transactions[1]->getStatus());
+        self::assertSame(['id' => 1, 's' => 'abc'], $transactions[1]->getEvents()[0]->getAfter());
         self::assertNull($transactions[1]->getXid());
         self::assertSame(3000, $transactions[1]->getEndPosition());
     }
@@ -129,12 +132,12 @@ final class TransactionTest extends TestCase
             foreach ($transactions as $tx) {
                 $before = $store->load();
                 try {
-                    $store->advance($tx, $initial->file, 99, 0);
+                    $store->advance($tx, $initial->file, 99, 0, hash('sha256', (string) $tx->getEndPosition()));
                     self::fail('旧消费者不应覆盖当前断点');
                 } catch (CheckpointException) {
                     self::assertEquals($before, $store->load());
                 }
-                $store->advance($tx, $initial->file, $position, 0);
+                $store->advance($tx, $initial->file, $position, 0, hash('sha256', (string) $tx->getEndPosition()));
                 $position = $tx->getEndPosition();
             }
             self::assertCount(3, $tx->getEvents()[0]->getSchemaChanges());

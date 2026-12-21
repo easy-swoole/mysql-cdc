@@ -1,0 +1,78 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Support;
+
+use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\EventDecoder;
+use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\SubscriptionSession;
+use PDO;
+use PHPUnit\Framework\TestCase;
+
+abstract class SubscriptionTestCase extends TestCase
+{
+    protected CheckpointStore $store;
+    protected Checkpoint $initial;
+    protected SubscriptionSession $session;
+
+    protected function setUp(): void
+    {
+        $this->session = new SubscriptionSession();
+        $this->store = new CheckpointStore(tempnam(sys_get_temp_dir(), 'cdc-session-'));
+        $this->initial = new Checkpoint('source', 'test', 'log.1', 157, [],
+            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
+        $this->store->initialize($this->initial);
+        $db = new PDO('sqlite:' . $this->store->path);
+        $db->exec('CREATE TABLE writes (pos INTEGER);
+            CREATE TRIGGER track AFTER UPDATE ON cdc_checkpoint
+            BEGIN INSERT INTO writes VALUES (new.binlog_position); END');
+    }
+
+    protected function tearDown(): void
+    {
+        $this->store->close();
+        foreach (['', '-wal', '-shm'] as $suffix) {
+            $file = $this->store->path . $suffix;
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+    }
+
+    protected function writes(): array
+    {
+        $db = new PDO('sqlite:' . $this->store->path);
+        return $db->query('SELECT pos FROM writes ORDER BY rowid')->fetchAll(PDO::FETCH_COLUMN);
+    }
+
+    protected static function event(EventType $type, string $body, int $next, int $flags = 0): Event
+    {
+        $raw = pack('VCVVVv', 123, $type->value, 1, 19 + strlen($body), $next, $flags) . $body;
+        return (new EventDecoder(Checksum::NONE))->decode($raw);
+    }
+
+    protected static function query(int $end, string $sql = 'DROP TABLE other.t'): Event
+    {
+        return self::event(EventType::QUERY, pack('VVCvv', 1, 0, 4, 0, 0) . "test\0" . $sql, $end);
+    }
+
+    protected static function insert(int $end, string $table, int $id, string $database = 'test'): array
+    {
+        $map = pack('Vvv', 1, 0, 1) . chr(strlen($database)) . $database . "\0"
+            . chr(strlen($table)) . $table . "\0\x01\x03\x00\x01";
+        $row = pack('VvvvCCCV', 1, 0, 1, 2, 1, 1, 0, $id);
+        return [self::event(EventType::TABLE_MAP, $map, $end - 50), self::event(EventType::WRITE_ROWS, $row, $end)];
+    }
+
+    protected function consume(iterable $events): void
+    {
+        $this->session->run($this->initial, $events, $this->store, static function (): void {
+            self::fail('空事务、心跳和轮转不能交付');
+        });
+    }
+}

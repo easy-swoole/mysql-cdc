@@ -24,7 +24,7 @@ final class Table
         }
         $seen = [];
         foreach ($columns as $i => $column) {
-            $name = strtolower($column->name);
+            $name = IdentifierCase::lower($column->name);
             if ($name === '' || isset($seen[$name]) || $column->position !== $i + 1) {
                 throw new SchemaException('字段名称重复、缺失或顺序异常');
             }
@@ -60,7 +60,7 @@ final class Table
     public function getColumn(string $name): array
     {
         foreach ($this->columns as $column) {
-            if (strcasecmp($column->name, $name) === 0) {
+            if (IdentifierCase::lower($column->name) === IdentifierCase::lower($name)) {
                 return $column->toArray();
             }
         }

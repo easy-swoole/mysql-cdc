@@ -95,6 +95,49 @@ final class RowDecoderTest extends TestCase
         self::assertSame([1 => 6, 9 => null], $changes[1]->after);
     }
 
+    #[TestWith(['7fffffffffffffff', PHP_INT_MAX])]
+    #[TestWith(['8000000000000000', '9223372036854775808'])]
+    #[TestWith(['ffffffffffffffff', '18446744073709551615'])]
+    public function testUnsignedBigintAndBit64UseSameBoundary(string $hex, int|string $value): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('d', 'CREATE TABLE t (a BIGINT UNSIGNED, b BIT(64))');
+        $bytes = hex2bin($hex);
+        $row = self::rows("\x03\x00" . strrev($bytes) . $bytes, 2);
+        foreach (['', "\x01\x01\x80\x04\x04\x01a\x01b"] as $optional) {
+            $map = self::map("\x08\x10", "\x00\x08", $optional);
+            $decoder = new RowDecoder($map->data, $repo->getTable('d', 't'));
+            self::assertSame([$value, $value], $decoder->decode($row)->current()->after);
+        }
+    }
+
+    public function testLatin1MembersDecodeToHistoricalUtf8Names(): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('d', "CREATE TABLE t (e ENUM('é','ö'), s SET('é','ö')) CHARACTER SET latin1");
+        $members = "\x05\x02\x01\xe9\x01\xf6";
+        foreach (['', "\x06{$members}\x05{$members}"] as $optional) {
+            $map = self::map("\xfe\xfe", "\xf7\x01\xf8\x01", $optional);
+            $decoder = new RowDecoder($map->data, $repo->getTable('d', 't'));
+            $values = $decoder->decode(self::rows("\x03\x00\x01\x03", 2))->current()->after;
+            self::assertSame(['é', 'é,ö'], $values);
+            self::assertSame('c3a9', bin2hex($values[0]));
+        }
+    }
+
+    #[TestWith(["'é','ö'", "\x02\x01\xf6\x01\xe9"])]
+    #[TestWith(["'é','ö'", "\x02\x02\xc3\xa9\x01\xf6"])]
+    #[TestWith(["'é'", "\x01\x02\xc3\xa9"])]
+    public function testLatin1MembersMustMatchAfterConversion(string $definition, string $wire): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('d', "CREATE TABLE t (e ENUM({$definition}) CHARACTER SET latin1)");
+        $map = self::map("\xfe", "\xf7\x01", "\x06" . chr(strlen($wire)) . $wire);
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('ENUM/SET');
+        new RowDecoder($map->data, $repo->getTable('d', 't'));
+    }
+
     public function testSignednessMayComeFromHistoricalTable(): void
     {
         $repo = new SchemaRepository();

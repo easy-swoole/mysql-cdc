@@ -12,6 +12,7 @@ enum CheckpointError
     case CASE_MODE_CHANGED;
     case BINLOG_PURGED;
     case INVALID_POSITION;
+    case HISTORY_MISMATCH;
     case INVALID_SCHEMA;
     case XA_NOT_FOUND;
     case INVALID_XA;
