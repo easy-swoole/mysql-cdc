@@ -57,7 +57,6 @@ final class SchemaDecoder
         $maps = [];
         foreach ($events as $event) {
             $data = $event->data;
-            $ddl = null;
             try {
                 switch ($event->type) {
                     case EventType::ROTATE:
@@ -74,8 +73,11 @@ final class SchemaDecoder
                         break;
                     case EventType::QUERY:
                         $maps = [];
-                        $ddl = $schema->apply($data, $version, $event->timestamp);
-                        break;
+                        $query = $schema->apply($data, $version, $event->timestamp);
+                        if ($assembler !== null) {
+                            yield $assembler->query($event, $file, $query) ?? $event;
+                        }
+                        continue 2;
                     case EventType::TABLE_MAP:
                         // 同一语句可以涉及多张表。保留外库映射，以区分未订阅和缺失的 ID。
                         $table = $schema->table($data);
@@ -124,7 +126,7 @@ final class SchemaDecoder
                         throw new BinlogException("不支持的行流事件类型：{$event->typeCode}");
                 }
                 if ($assembler !== null) {
-                    yield $assembler->accept($event, $file, $ddl) ?? $event;
+                    yield $assembler->accept($event, $file) ?? $event;
                 }
             } catch (SchemaException | BinlogException $error) {
                 throw new BinlogException("{$file} {$event->type->name} 下一位置 {$event->nextPosition}："

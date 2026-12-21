@@ -27,7 +27,7 @@ final class DdlParser
         return self::statement(Lexer::scan($sql, $serverVersion, $sqlMode));
     }
 
-    /** QUERY 还会记录事务控制语句及存储程序。按顶层关键字识别对象，不能匹配过程体内的 DDL。 */
+    /** 事务控制已由订阅层分类。仅对已识别且不影响表结构的语句返回 null。 */
     public static function parseQuery(string $sql, ?int $serverVersion, string $sqlMode): ?DdlStatement
     {
         $s = Lexer::scan($sql, $serverVersion, $sqlMode, allowCompound: true);
@@ -43,7 +43,45 @@ final class DdlParser
             $head->take('RENAME') => $head->isWord('TABLE', 'TABLES'),
             default => $head->isWord('TRUNCATE'),
         };
-        return $ddl ? self::statement($s) : null;
+        if ($ddl) {
+            return self::statement($s);
+        }
+        if (($s->peek() === null && $s->skippedVersion) || self::unrelatedObject($s)) {
+            return null;
+        }
+        throw $s->error('无法判断 QUERY 对订阅的影响：' . $s->peek());
+    }
+
+    /** 只识别顶层对象，避免把存储程序正文或视图定义中的关键字当成表操作。 */
+    private static function unrelatedObject(TokenStream $s): bool
+    {
+        if (!$s->takeAny('CREATE', 'ALTER', 'DROP')) {
+            return false;
+        }
+        if ($s->take('OR')) {
+            $s->expect('REPLACE');
+        }
+        if ($s->take('ALGORITHM')) {
+            $s->expect('=');
+            $s->identifier();
+        }
+        if ($s->take('DEFINER')) {
+            $s->expect('=');
+            $s->value();
+            if ($s->take('@')) {
+                $s->value();
+            } elseif ($s->take('(')) {
+                $s->expect(')');
+            }
+        }
+        if ($s->take('SQL')) {
+            $s->expect('SECURITY');
+            if (!$s->takeAny('DEFINER', 'INVOKER')) {
+                return false;
+            }
+        }
+        return $s->isWord('VIEW', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT')
+            || $s->starts('SPATIAL', 'REFERENCE', 'SYSTEM');
     }
 
     private static function statement(TokenStream $s): DdlStatement

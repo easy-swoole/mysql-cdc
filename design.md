@@ -2,7 +2,7 @@
 
 **开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php)
 
-> 本文描述当前实现，标有「提案」的接口尚未定稿。回滚、分区交换和断点校验已补充离线回归，MySQL 实例复验范围见 [RFC 验证记录](RFC.md#baseline)。
+> 本文描述 `323baf5` 之后的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
 
 一次订阅对应一个源实例、一个数据库和一个本地 SQLite 文件。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
@@ -97,6 +97,8 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 - 历史扫描与实时跟踪统一排除 `HEARTBEAT`、`HEARTBEAT_V2`。在检查物理事件位置之前识别心跳，同步排除在复制层的扫描进度计算之外。不能把心跳报告的位置当作已验证字节，也不能让心跳掩盖真实事件断档。
 - 只在验证固定历史前缀时记录最后一次物理进展时间。连续收到心跳却没有读到目标位置时，在心跳到达时检查距上一次物理进展的时间。达到配置的读取超时后抛出 `RuntimeException`，报告目标位置和最后的物理位置，保留断点。总扫描耗时可以超过一次读取超时。追平后的正常空闲订阅不适用此上限。
 
+心跳到达时才检查无进展时长。若心跳间隔稳定为 H，检测通常发生在 `timeout` 到 `timeout + H` 之间，网络延迟和协程调度可能继续推迟检测。无报文到达时走单次读取超时。两种超时均不推进断点，具体时序见 [S30](RFC.md#heartbeat-cases)。
+
 首次 AUTO 或 RESET 直接进入订阅时，临时连接读到 P1，正式连接再次校验到 P0。两次扫描覆盖的公共前缀约为 `P0 - 4` 字节，详见 [V01](RFC.md#capacity)。如果将来复用同一连接，需要保留 P0 到 P1 的完整事件并从 P0 交付，不能直接从 P1 开始。
 
 ### 文件轮转
@@ -106,6 +108,10 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 目标必须从位置 4 开始。验证目标格式描述及其结束位置后，才提交新文件、位置 4 和新摘要。保留最近确认的事务时间、表结构和待决 XA。若此前失败，仍需源端保留旧断点文件。参见 [S02、S07、S12](RFC.md#scenarios)。
 
 ## 3. DDL 和历史字段映射
+
+**解析边界。** CDC 消费 MySQL binlog 中的 QUERY 事件。源端负责 SQL 合法性检查，解析器负责提取会影响订阅的对象、列序、类型、索引和事务语义。手工拼接的 `RENAME TO …, EXCHANGE PARTITION …` 等非法组合不要求专门校验。独立调用 `SchemaRepository` 时，解析成功也不能证明 SQL 可在某个 MySQL 版本执行。见 [RFC 输入边界](RFC.md#ddl-scope)。
+
+对真实日志，必须区分“已知不影响订阅”和“无法判断影响”。前者可以跳过业务交付，后者停止消费。即使语句语法合法，也不能跳过损坏的事件、错误码或无法解释的结构变化。
 
 ```mermaid
 flowchart TD
@@ -141,11 +147,53 @@ flowchart TD
 
 [Layout](src/Binlog/Field/Layout.php) 在 FULL 提供列名、ENUM 或 SET 成员时额外核对，具名行使用历史定义中的成员。部分字符集转换需要 iconv。稀疏行按原列序号读取，缺列不占键，SQL NULL 保留键。行镜像策略见 [RFC 的支持范围](RFC.md#scope)。
 
+<a id="query-routing"></a>
+
+### QUERY 的分类与事务边界
+
+[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 先检查源端错误码，再将 QUERY 解析为订阅库 DDL 事件或内部枚举 [QueryKind](src/Binlog/QueryKind.php)。枚举区分事务控制、仅涉及外库的 `FILTERED` 和已知无影响的 `IGNORED`。无法确定语义时直接报错。[TransactionAssembler](src/Binlog/TransactionAssembler.php) 根据当前事务阶段处理分类结果，业务回调类型保持不变。
+
+```mermaid
+flowchart TD
+    A["读取 QUERY"] --> B{"事件完整且错误码为零？"}
+    B -->|否| X["停止，保留已确认状态"]
+    B -->|是| C{"结合版本和 SQL_MODE 识别语义"}
+    C -->|事务控制| D{"符合当前事务阶段？"}
+    D -->|否| X
+    D -->|是| E["按控制语句更新状态或结束本段"]
+    C -->|DDL| F{"按对象名判定范围"}
+    F -->|涉及订阅库且可处理| G["演进结构，生成 DDL 事件"]
+    F -->|仅外库| H["不生成业务事件"]
+    C -->|已知无影响| H
+    C -->|语句形式的数据变更或影响未知| X
+    F -->|范围不明或不支持的跨库操作| X
+    G --> I["按事务边界决定是否交付和确认"]
+    H --> I
+```
+
+- **控制语句**由事务组装器判断阶段。保存点操作只在活动事务或尚未 END 的 XA 分支中放行，既不结束事务，也不反向修改已读行。XA END 后继续校验分支标识和下一阶段。
+- **已识别的 DDL** 由订阅层解析默认库与显式库名，保留对象类型。外库 `CREATE TABLE … SELECT` 的建表和行可以被过滤，其外围事务仍须读到结束。跨订阅边界的交换按下文停止。
+- **已知无影响的语句** 按顶层对象识别，包括视图、存储过程、函数、触发器、事件和空间参考系的定义，以及被源版本条件排除的整条语句。无需执行或解析过程体内的 SQL。独立语句可按空事务确认，普通事务内忽略一条语句不能触发确认。XA 分支中只放行符合当前阶段的 XA 控制和保存点操作。
+- **无法确定影响的语句** 在独立 QUERY、普通事务和 XA 中均抛 `BinlogException`。已知但不支持的语句形式 DML 同样停止。错误应包含文件、位置和原因。任何分类都不能绕过当前阶段的限制，例如 XA END 后不得用无关语句替代准备或结束事件。
+
+`subscribe()` 检查 QUERY 语义和事务阶段。`rows()` 也检查 QUERY 语义，但不组装事务。`events()` 继续提供原始事件。首次采集期间仍使用第 2 节更严格的窗口检查。具体输入与预期见 [S35](RFC.md#query-cases)。
+
 ### 字段值与成员校验
 
 [Field](src/Binlog/Field/Field.php) 按物理类型读取值，历史定义补充符号、列名和成员。文本列保留源端字节。元数据采集使用 utf8mb4，不会自动转码行内的所有文本。数值精度、时区、二进制填充与 NULL 的具体断言见 [RFC 字段示例](RFC.md#values)。
 
 FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码的字符集，先用 `iconv` 转为 UTF-8，再按成员顺序与历史定义比较。即使原始字节相同也不能跳过有语义差异的转码。无法转换或成员不符时抛 `BinlogException`，不覆盖历史定义或推进位点。无历史结构的底层行解码仍按可用元数据返回成员或编号。
+
+**字符集映射。** [Layout](src/Binlog/Field/Layout.php) 校验 FULL 成员，[ColumnResolver](src/Schema/Builder/ColumnResolver.php) 解析 DDL 中的十六进制成员。两条路径需要转码时共用 [Charset::decodeMember()](src/Schema/Builder/Charset.php)，无 BOM 的多字节编码显式指定字节序。历史列定义来自结构快照，FULL 只提供校验依据。
+
+| MySQL 列字符集 | 解释 FULL 成员字节的方式 |
+|---|---|
+| `utf8`、`utf8mb3`、`utf8mb4`、`ascii` | 直接与历史成员比较，兼容旧快照的 utf8 名称 |
+| `binary` | 按字节比较 |
+| `utf16`、`utf16le`、`utf32`、`ucs2` | 依次使用 `UTF-16BE`、`UTF-16LE`、`UTF-32BE`、`UCS-2BE` |
+| `latin1`、`ujis`、`koi8r`、`koi8u` | 依次使用 `Windows-1252`、`EUC-JP`、`KOI8-R`、`KOI8-U` |
+
+其余字符集只有在能确认编码对应关系时才转换。若平台缺少所需转换能力、输入字节非法或转换后成员的顺序和值不符，抛 `BinlogException`。禁止忽略非法字节、近似替换或回退到原始字节比较。`Charset::DEFAULTS` 能推导默认排序规则，不代表当前平台能转换该字符集。MINIMAL 不含成员定义时直接按历史定义解码，普通文本字段保留原始字节。字节对照见 [S29](RFC.md#charset-cases)。
 
 <a id="ddl-impact"></a>
 
@@ -153,9 +201,21 @@ FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码�
 
 表结构相同也可能有大量数据变动。`TRUNCATE TABLE`、删除表或库、删除或清空分区、交换分区时，保留原始 DDL，不能据此合成逐行 INSERT 或 DELETE。调用方应处理 DDL，或在无法同步时抛异常阻止确认。`getSchemaChanges()` 表达结构变化，不能用它推算受影响行数。
 
+**事件归属。** [SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 在订阅范围过滤之前判断原语句是否只针对一张表。[Event::ddl()](src/Event.php) 仅为单表操作填充表名和结构。`getSchemaChanges()` 只列出订阅范围内的对象。`getDatabase()` 返回订阅库名。
+
+| 操作 | `getTable()` 与 `getSchema()` | `getSchemaChanges()` |
+|---|---|---|
+| CREATE / ALTER DATABASE | 均为 `null` | 空列表 |
+| DROP DATABASE | 均为 `null`，与表数量无关 | 每张原表一项，保留删除前结构 |
+| 单表 CREATE、ALTER、TRUNCATE | 表名及操作后结构。改名取新名 | 一项，含适用的前后结构 |
+| 单表 DROP TABLE | 原表名和删除前结构，原表不存在时无结构 | 一项，删除后的表名和结构为空 |
+| 多表 DROP TABLE、多个改名对、EXCHANGE PARTITION | 均为 `null`，即使过滤后只剩一项 | 按语句顺序列出涉及的订阅表或改名对 |
+
+`Event::$databaseCollation` 用于本地持久化，按内部属性处理。库级操作仍应交付原始 SQL。CDC 在处理数据库选项时只演进影响后续表定义的默认值，识别 ENCRYPTION 不代表需要保存加密配置。判断省略库名时要结合后续选项语法，保留实际名为 `encryption` 的库。省略库名的日志形式见 [S33](RFC.md#database-options)，仍待采样。
+
 [PartitionParser](src/Schema/Parser/PartitionParser.php) 保存分区名和交换表名。[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 分别按 QUERY 默认库补全两端库名，判定订阅范围。双方都在订阅库内时，必须能从历史快照取得两张表。单独使用 SchemaRepository 演进列定义时，交换不改变列结构，无需加载另一张表。
 
-例如 `ALTER TABLE shop.orders EXCHANGE PARTITION p0 WITH TABLE staging` 的默认库为 shop。交付的一条 DDL 通过 `getSql()` 保留原文，`getTable()` 为 `null`。调用 `getSchemaChanges()` 得到两个 [SchemaChange](src/SchemaChange.php)，依次为 `shop.orders` 和 `shop.staging`。第一项的 `partition` 为 `'p0'`，第二项为 `null`。两张表各自的前后结构相同，确认时无需重写表定义。
+例如 `ALTER TABLE shop.orders EXCHANGE PARTITION p0 WITH TABLE staging` 的默认库为 shop。交付的一条 DDL 通过 `getSql()` 保留原文，`getTable()` 为 `null`。调用 `getSchemaChanges()` 得到两个 [SchemaChange](src/SchemaChange.php)，依次为 `shop.orders` 和 `shop.staging`。第一项的 `partition` 为 `'p0'`，第二项为 `null`。分区标识符去掉 SQL 引号后保留日志中的大小写，`lower_case_table_names=1` 只对这里的库表名做折叠。两张表各自的前后结构相同，确认时无需重写表定义。
 
 ```mermaid
 flowchart TD
@@ -204,6 +264,8 @@ enum TransactionStatus: string
 | 已确认没有订阅库事件的结束段 | 无回调，仍按对应事务类型确认进度 | 无公开结果 |
 
 状态描述日志段的结束方式。非事务表的修改可能在回滚后仍生效，也可能出现在独立的日志段。调用方可从 DML 事件的 `getSchema()->engine` 读取当时的引擎。CDC 不按引擎删行、不交换前后镜像、不生成反向 DML，也不拼接独立的日志段。源端未记录的回滚无法交付。语句结束、心跳、XA END 和回滚到保存点均不代表最终结果。
+
+混合引擎事务的验证要分别保存源表最终行、实际日志组和 CDC 回调三份结果。对照每组的错误码、GTID、XA 标识和结束位点，不能仅从客户端发出的 ROLLBACK 推断回调次数。离线验证与实机采样分别见 [S21 至 S24](RFC.md#rollback-cases) 和 [S36](RFC.md#engine-cases)。
 
 ### 如何区分两条 XA 回滚路径
 

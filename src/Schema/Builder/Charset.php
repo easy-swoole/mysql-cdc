@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Schema\Builder;
 
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 
-/** @internal MySQL 8 默认排序规则及每字符最大字节数，用于推导 TEXT 长度。 */
+/** @internal MySQL 8 默认排序规则、字符宽度及枚举成员的编码转换。 */
 final class Charset
 {
     private const DEFAULTS = [
@@ -53,8 +53,32 @@ final class Charset
         'utf8mb4' => ['utf8mb4_0900_ai_ci', 4],
     ];
 
+    /** 十六进制 DDL 字面量和 FULL 中的成员使用相同的源编码，无法转换时返回 null。 */
+    public static function decodeMember(?string $charset, string $bytes): ?string
+    {
+        // 不依赖本机的编码别名和默认字节序。无法确认对应关系时不能按原字节比较。
+        $encoding = match ($charset) {
+            'utf16' => 'UTF-16BE', 'utf16le' => 'UTF-16LE', 'utf32' => 'UTF-32BE', 'ucs2' => 'UCS-2BE',
+            'ujis' => 'EUC-JP', 'koi8r' => 'KOI8-R', 'koi8u' => 'KOI8-U',
+            'ascii' => 'ASCII', 'latin1' => 'Windows-1252', 'latin2' => 'ISO-8859-2', 'latin5' => 'ISO-8859-9',
+            'latin7' => 'ISO-8859-13', 'greek' => 'ISO-8859-7', 'hebrew' => 'ISO-8859-8',
+            'euckr' => 'EUC-KR', 'sjis' => 'SHIFT_JIS', 'tis620' => 'TIS-620',
+            'big5', 'cp1250', 'cp1251', 'cp1256', 'cp1257', 'cp850', 'cp852', 'cp866', 'cp932',
+            'eucjpms', 'gb18030', 'gb2312', 'gbk', 'macroman' => $charset,
+            default => null,
+        };
+        if ($encoding === null || !function_exists('iconv')) {
+            return null;
+        }
+        $decoded = @iconv($encoding, 'UTF-8', $bytes);
+        return $decoded === false ? null : $decoded;
+    }
+
     public static function width(string $charset): int
     {
+        if ($charset === 'utf8') {
+            $charset = 'utf8mb3';
+        }
         return self::DEFAULTS[$charset][1] ?? throw new SchemaException("未知的字符集宽度：{$charset}");
     }
 

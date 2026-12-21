@@ -43,23 +43,32 @@ final class SubscriptionSchema
         return $this->subscribed($map->database) ? $this->repository->getTable($map->database, $map->table) : null;
     }
 
-    public function apply(Query $query, ?int $version, int $timestamp): ?ChangeEvent
+    public function apply(Query $query, ?int $version, int $timestamp): ChangeEvent|QueryKind
     {
         if ($query->errorCode !== 0) {
             throw new SchemaException("QUERY 带有源端错误码 {$query->errorCode}");
         }
-        if ($query->sql === 'BEGIN' || $query->sql === 'COMMIT' || $query->sql === 'ROLLBACK') {
-            return null;
+        $control = QueryKind::control($query->sql);
+        if ($control !== null) {
+            return $control;
         }
         $statement = DdlParser::parseQuery($query->sql, $version, self::mode($query->sqlMode));
         if ($statement === null) {
-            return null;
+            return QueryKind::IGNORED;
         }
         // 非 UTF-8 的显式库名无法可靠地与快照比较，不能据此过滤。
         $foreignEncoding = preg_match('/[\x80-\xff]/', $query->sql) && !self::utf8($query->clientCharset);
+        // 先确定原语句的对象。删库只剩一张表、跨库多表操作过滤后只剩一项，仍不是单表 DDL。
+        $singleTable = match (true) {
+            $statement instanceof CreateTable, $statement instanceof TruncateTable => true,
+            $statement instanceof AlterTable => $statement->exchange === null,
+            $statement instanceof DropTable => count($statement->tables) === 1,
+            $statement instanceof RenameTable => count($statement->pairs) === 1,
+            default => false,
+        };
         $statement = $this->scope($statement, $query->database, $foreignEncoding);
         if ($statement === null) {
-            return null;
+            return QueryKind::FILTERED;
         }
         if ($foreignEncoding) {
             throw new SchemaException('非 ASCII 的 DDL 需要 UTF-8 客户端字符集');
@@ -72,7 +81,8 @@ final class SubscriptionSchema
         $before = $this->repository->tables($db);
         $this->repository->applyStatement($query->database, $statement);
         $changes = $this->changes($db, $statement, $before, $this->repository->tables($db));
-        return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes, $this->repository->databaseCollation($db));
+        return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes,
+            $this->repository->databaseCollation($db), $singleTable);
     }
 
     /** 以语句中的表名配对，避免对同结构的表做内容比较或猜测改名关系。 */

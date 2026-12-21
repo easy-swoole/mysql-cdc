@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Binlog\Field;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Schema\Builder\Charset;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
 use EasySwoole\MysqlCdc\Schema\Table;
 
@@ -175,13 +176,10 @@ final class Layout
     /** FULL 中的成员按列字符集编码。具名行始终使用历史结构中的 UTF-8 名称。 */
     private static function checkMembers(array $wire, array $members, ?string $charset, int $index): void
     {
-        if (!in_array($charset, ['utf8mb4', 'utf8mb3', 'ascii', 'binary'], true)) {
-            $encoding = $charset === 'latin1' ? 'Windows-1252' : $charset;
+        if (!in_array($charset, ['utf8', 'utf8mb4', 'utf8mb3', 'ascii', 'binary'], true)) {
             foreach ($wire as $i => $value) {
-                if (!$encoding || !function_exists('iconv')
-                    || ($wire[$i] = @iconv($encoding, 'UTF-8', $value)) === false) {
-                    throw new BinlogException("列 {$index} 无法转换 {$charset} 枚举成员");
-                }
+                $wire[$i] = Charset::decodeMember($charset, $value)
+                    ?? throw new BinlogException("列 {$index} 无法转换 {$charset} 枚举成员");
             }
         }
         if ($wire !== $members) {

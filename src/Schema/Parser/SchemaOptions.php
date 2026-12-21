@@ -13,7 +13,13 @@ final class SchemaOptions
 {
     public static function startsDatabaseOption(TokenStream $s): bool
     {
-        return $s->isWord('DEFAULT', 'CHARACTER', 'CHAR', 'CHARSET', 'COLLATE', 'READ');
+        // ENCRYPTION 也可以是库名。省略库名时，选项后接等号或字符串值。
+        if ($s->isWord('ENCRYPTION')) {
+            $head = clone $s;
+            $head->next();
+            return $head->peek() === '=' || $head->token()?->type === TokenType::STRING;
+        }
+        return $s->isWord('DEFAULT', 'CHARACTER', 'CHAR', 'CHARSET', 'COLLATE') || $s->starts('READ', 'ONLY');
     }
 
     public static function database(TokenStream $s): CharsetOption

@@ -111,6 +111,56 @@ final class RowDecoderTest extends TestCase
         }
     }
 
+    #[TestWith(['utf16', '00e9', 'é'])]
+    #[TestWith(['utf16le', 'e900', 'é'])]
+    #[TestWith(['ucs2', '00e9', 'é'])]
+    #[TestWith(['utf32', '000000e9', 'é'])]
+    #[TestWith(['utf16', 'd83dde00', '😀'])]
+    #[TestWith(['ujis', 'c6fc', '日'])]
+    #[TestWith(['koi8r', 'f1', 'Я'])]
+    #[TestWith(['koi8u', 'b7', 'Ї'])]
+    #[TestWith(['utf8', 'c3a9', 'é'])]
+    #[TestWith(['utf8mb3', 'c3a9', 'é'])]
+    #[TestWith(['utf8mb4', 'c3a9', 'é'])]
+    public function testFullAndMinimalMembersUseHistoricalEncoding(string $charset, string $hex, string $label): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('d', "CREATE TABLE t (e ENUM('{$label}'), s SET(X'{$hex}')) CHARACTER SET {$charset}");
+        if ($charset === 'utf8') {
+            // 旧数据字典可保留 utf8_*，走快照加载路径，避免建表解析自动规范为 utf8mb3。
+            $snapshot = $repo->snapshot('d');
+            foreach ([0, 1] as $i) {
+                $snapshot['tables']['t'][$i]['COLLATION_NAME'] = 'utf8_general_ci';
+                $snapshot['tables']['t'][$i]['CHARACTER_SET_NAME'] = 'utf8';
+            }
+            $repo->load('d', $snapshot['tables'], $snapshot['metadata']);
+        }
+        $bytes = hex2bin($hex);
+        $members = chr(strlen($bytes) + 2) . "\x01" . chr(strlen($bytes)) . $bytes;
+        foreach (['', "\x06{$members}\x05{$members}"] as $optional) {
+            $map = self::map("\xfe\xfe", "\xf7\x01\xf8\x01", $optional);
+            $decoder = new RowDecoder($map->data, $repo->getTable('d', 't'));
+            $row = $decoder->decode(self::rows("\x03\x00\x01\x01", 2))->current();
+            self::assertSame([$label, $label], $row->after);
+        }
+    }
+
+    #[TestWith(['utf16', 'e900'])]
+    #[TestWith(['utf16le', '00e9'])]
+    #[TestWith(['utf32', '0000e9'])]
+    #[TestWith(['ucs2', '00'])]
+    #[TestWith(['dec8', 'e9'])]
+    public function testInvalidOrUnsupportedMemberBytesFailClosed(string $charset, string $hex): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('d', "CREATE TABLE t (s SET('é')) CHARACTER SET {$charset}");
+        $bytes = hex2bin($hex);
+        $optional = "\x05" . chr(2 + strlen($bytes)) . "\x01" . chr(strlen($bytes)) . $bytes;
+        $map = self::map("\xfe", "\xf8\x01", $optional);
+        $this->expectException(BinlogException::class);
+        new RowDecoder($map->data, $repo->getTable('d', 't'));
+    }
+
     public function testLatin1MembersDecodeToHistoricalUtf8Names(): void
     {
         $repo = new SchemaRepository();

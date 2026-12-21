@@ -32,7 +32,48 @@ final class TransactionAssembler
         $this->changes[] = ChangeEvent::row($row, $this->sql);
     }
 
-    public function accept(Event $event, string $file, ?ChangeEvent $ddl): ?Transaction
+    public function query(Event $event, string $file, ChangeEvent|QueryKind $query): ?Transaction
+    {
+        $this->start ??= self::position($event);
+        if ($query === QueryKind::XA) {
+            return $this->xa($event, $file, strtoupper(trim($event->data->sql, " \t\r\n;")));
+        }
+        if ($query === QueryKind::SAVEPOINT) {
+            if (!$this->begun || $this->xaEnded) {
+                throw new BinlogException('保存点操作缺少活动事务');
+            }
+            // ROW 日志中的行镜像已反映保存点回滚结果，保存点不结束事务。
+            return null;
+        }
+        if ($this->xaId !== null) {
+            throw new BinlogException('XA 分支中出现非 XA 控制语句');
+        }
+        if ($query === QueryKind::BEGIN) {
+            if ($this->begun) {
+                throw new BinlogException('事务重复 BEGIN');
+            }
+            $this->begun = true;
+            return null;
+        }
+        if ($query === QueryKind::COMMIT || $query === QueryKind::ROLLBACK) {
+            if (!$this->begun) {
+                throw new BinlogException("{$query->name} 缺少 BEGIN");
+            }
+            if ($query === QueryKind::ROLLBACK && $this->hasDdl) {
+                throw new BinlogException('含 DDL 的事务回滚，无法继续使用临时结构');
+            }
+            return $this->complete($event, $file, null, status: $query === QueryKind::ROLLBACK
+                ? TransactionStatus::ROLLED_BACK : TransactionStatus::COMMITTED);
+        }
+        if ($query instanceof ChangeEvent) {
+            $this->changes[] = $query;
+            $this->hasDdl = true;
+        }
+        // 外库和已知无影响的语句不增加业务事件，仍须遵守外围事务边界。
+        return $this->begun ? null : $this->complete($event, $file, $event->data->ddlXid);
+    }
+
+    public function accept(Event $event, string $file): ?Transaction
     {
         $data = $event->data;
         switch ($event->type) {
@@ -54,47 +95,6 @@ final class TransactionAssembler
                 if ($event->type !== EventType::ANONYMOUS_GTID) {
                     $tag = $data->tag === null ? '' : $data->tag . ':';
                     $this->gtid = "{$data->sid}:{$tag}{$data->gno}";
-                }
-                break;
-            case EventType::QUERY:
-                $this->start ??= self::position($event);
-                $control = strtoupper(trim($data->sql, " \t\r\n;"));
-                if (preg_match('/^XA\s/', $control)) {
-                    return $this->xa($event, $file, $control);
-                }
-                if ($this->xaId !== null) {
-                    // ROW 日志中的行镜像已反映保存点回滚结果，保存点不结束分支。
-                    if (!$this->xaEnded && preg_match(
-                        '/^(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+\S/', $control
-                    )) {
-                        break;
-                    }
-                    throw new BinlogException('XA 分支中出现非 XA 控制语句');
-                }
-                if ($control === 'BEGIN') {
-                    if ($this->begun) {
-                        throw new BinlogException('事务重复 BEGIN');
-                    }
-                    $this->begun = true;
-                    break;
-                }
-                if ($control === 'COMMIT' || $control === 'ROLLBACK') {
-                    if (!$this->begun) {
-                        throw new BinlogException("{$control} 缺少 BEGIN");
-                    }
-                    if ($control === 'ROLLBACK' && $this->hasDdl) {
-                        throw new BinlogException('含 DDL 的事务回滚，无法继续使用临时结构');
-                    }
-                    return $this->complete($event, $file, null, status: $control === 'ROLLBACK'
-                        ? TransactionStatus::ROLLED_BACK : TransactionStatus::COMMITTED);
-                }
-                if ($ddl !== null) {
-                    $this->changes[] = $ddl;
-                    $this->hasDdl = true;
-                }
-                // ROW 模式的 CREATE TABLE ... SELECT 在 BEGIN 与 XID 之间还会出现建表 QUERY。
-                if (!$this->begun) {
-                    return $this->complete($event, $file, $data->ddlXid);
                 }
                 break;
             case EventType::ROWS_QUERY:

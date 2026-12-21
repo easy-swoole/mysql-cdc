@@ -11,12 +11,43 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use RuntimeException;
 
 final class SubscriptionSessionTest extends SubscriptionTestCase
 {
+    public function testWrongByteOrderCannotAcknowledgeAndCorrectMapCanRetry(): void
+    {
+        $this->session->run($this->initial, [self::query(300,
+            'CREATE TABLE t (e ENUM(X\'00E9\') CHARACTER SET utf16)')], $this->store,
+            static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        $before = $this->store->load();
+        $events = static function (string $member): array {
+            $map = pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x01\xfe\x02\xf7\x01\x01"
+                . "\x06\x04\x01\x02" . $member;
+            $row = pack('VvvvCCCC', 1, 0, 1, 2, 1, 1, 0, 1);
+            return [self::query(400, 'BEGIN'), self::event(EventType::TABLE_MAP, $map, 500),
+                self::event(EventType::WRITE_ROWS, $row, 600), self::query(700, 'COMMIT')];
+        };
+        try {
+            (new SubscriptionSession())->run($before, $events("\xe9\x00"), $this->store,
+                static fn() => self::fail('成员字节序错误时不能交付'));
+            self::fail('应在 TABLE_MAP 处拒绝错误的成员定义');
+        } catch (BinlogException $error) {
+            self::assertStringContainsString('TABLE_MAP 下一位置 500', $error->getMessage());
+        }
+        self::assertEquals($before, $this->store->load());
+        $seen = [];
+        (new SubscriptionSession())->run($this->store->load(), $events("\x00\xe9"), $this->store,
+            static function (Transaction $tx) use (&$seen): void {
+                $seen[] = $tx->getEvents()[0]->getAfter();
+            });
+        self::assertSame([['e' => 'é']], $seen);
+        self::assertSame([300, 700], $this->writes());
+    }
+
     public function testBatchSizeAndCleanEnd(): void
     {
         $events = (function () {

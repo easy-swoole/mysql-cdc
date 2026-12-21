@@ -94,7 +94,7 @@ class MysqlCdc
 
     /**
      * 有订阅事件的提交与回滚均串行回调。正常返回即确认，异常直接传给调用方，未确认的事务在恢复时重读。
-     * @param callable(Transaction):void $callback
+     * @param callable(Transaction):mixed $callback
      */
     public function subscribe(callable $callback, StartupMode $mode = StartupMode::AUTO): void
     {

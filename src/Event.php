@@ -22,7 +22,7 @@ final class Event
         private readonly int $timestamp,
         private readonly ?string $sql,
         private readonly array $schemaChanges,
-        /** DDL 后的库默认排序规则，删库后为 null。 */
+        /** @internal DDL 后的库默认排序规则，删库后为 null。 */
         public readonly ?string $databaseCollation,
     ) {
     }
@@ -48,9 +48,10 @@ final class Event
     }
 
     /** @internal */
-    public static function ddl(string $database, string $sql, int $timestamp, array $changes, ?string $collation): self
-    {
-        $single = count($changes) === 1 ? $changes[0] : null;
+    public static function ddl(
+        string $database, string $sql, int $timestamp, array $changes, ?string $collation, bool $singleTable,
+    ): self {
+        $single = $singleTable ? $changes[0] : null;
         return new self(EventType::DDL, $database, $single?->afterTable ?? $single?->beforeTable,
             $single?->afterSchema ?? $single?->beforeSchema, null, null, $timestamp, $sql, $changes, $collation);
     }
@@ -65,6 +66,7 @@ final class Event
         return $this->database;
     }
 
+    /** 库级和多表 DDL 返回 null，受影响的表见 getSchemaChanges()。 */
     public function getTable(): ?string
     {
         return $this->table;

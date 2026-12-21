@@ -71,6 +71,33 @@ final class HistoryTest extends MySqlTestCase
         });
     }
 
+    /** 分别在 binlog_row_metadata=MINIMAL 和 FULL 的实例上执行。 */
+    public function testEnumAndSetMembersAcrossColumnCharsets(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $labels = ['utf16' => 'é', 'utf16le' => 'é', 'ucs2' => 'é', 'utf32' => 'é',
+                'ujis' => '日', 'koi8r' => 'Я', 'koi8u' => 'Ї', 'utf8mb4' => 'é'];
+            $definitions = [];
+            $expected = ['id' => 7];
+            foreach ($labels as $charset => $label) {
+                foreach (['ENUM', 'SET'] as $kind) {
+                    $column = strtolower($kind) . '_' . $charset;
+                    $definitions[] = "ADD COLUMN {$column} {$kind}('{$label}') CHARACTER SET {$charset}";
+                    $expected[$column] = $label;
+                }
+            }
+            $sql->query("ALTER TABLE {$t} " . implode(', ', $definitions));
+            $cdc->initialize();
+            $names = implode(', ', array_keys($expected));
+            $sql->query("INSERT INTO {$t} ({$names}) VALUES (7" . str_repeat(', 1', count($definitions)) . ')');
+            $tx = self::next($cdc);
+            self::assertCount(1, $tx->getEvents());
+            $after = $tx->getEvents()[0]->getAfter();
+            self::assertSame($expected, array_intersect_key($after, $expected));
+            self::assertSame($tx->getEndPosition(), $cdc->getCheckpoint()->position);
+        });
+    }
+
     public function testIncompleteUpdateCannotAcknowledgeByDefault(): void
     {
         $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
