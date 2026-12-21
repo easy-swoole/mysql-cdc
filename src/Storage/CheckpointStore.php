@@ -11,8 +11,8 @@ use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
-use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
 use PDOException;
@@ -59,7 +59,6 @@ final class CheckpointStore
                 throw new CheckpointException(CheckpointError::STORAGE_ERROR, '断点文件无法启用 WAL');
             }
             $db->exec('PRAGMA synchronous=FULL');
-            XaStore::create($db);
         }
         return $db;
     }
@@ -78,6 +77,11 @@ final class CheckpointStore
     }
 
     public function load(): ?Checkpoint
+    {
+        return $this->loadSnapshot()?->checkpoint;
+    }
+
+    public function loadSnapshot(): ?StartupSnapshot
     {
         if (!is_file($this->path)) {
             return null;
@@ -126,8 +130,7 @@ final class CheckpointStore
         } catch (\JsonException | \TypeError $error) {
             throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '无法解析断点结构', $error);
         }
-        $this->validate($checkpoint);
-        return $checkpoint;
+        return self::validate($checkpoint);
     }
 
     /** 清空订阅时不依赖原有快照可解析，也不删除数据库或锁文件。 */
@@ -136,13 +139,14 @@ final class CheckpointStore
         if (!is_file($this->path)) {
             return;
         }
-        $this->write(static function (PDO $db): void {
-            foreach (['cdc_xa_transaction', 'cdc_schema', 'cdc_checkpoint'] as $name) {
-                if (self::hasTable($db, $name)) {
-                    $db->exec("DELETE FROM {$name}");
-                }
-            }
-        });
+        $this->write(self::dropTables(...));
+    }
+
+    private static function dropTables(PDO $db): void
+    {
+        $db->exec('DROP TABLE IF EXISTS cdc_xa_transaction');
+        $db->exec('DROP TABLE IF EXISTS cdc_schema');
+        $db->exec('DROP TABLE IF EXISTS cdc_checkpoint');
     }
 
     private static function hasTable(PDO $db, string $name): bool
@@ -153,11 +157,15 @@ final class CheckpointStore
     }
 
     /** 首次采集禁止覆盖。重置时原子替换所有表及位点。 */
-    public function initialize(Checkpoint $checkpoint, bool $replace = false): void
+    public function initialize(Checkpoint $checkpoint, bool $replace = false): StartupSnapshot
     {
-        $this->validate($checkpoint);
-        $this->write(function (PDO $db) use ($checkpoint, $replace): void {
-            $db->exec('CREATE TABLE IF NOT EXISTS cdc_checkpoint (
+        $snapshot = self::validate($checkpoint);
+        $this->write(static function (PDO $db) use ($checkpoint, $replace): void {
+            if ($replace) {
+                self::dropTables($db);
+            }
+            XaStore::create($db);
+            $db->exec('CREATE TABLE cdc_checkpoint (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 server_uuid TEXT NOT NULL,
                 db_name TEXT NOT NULL,
@@ -169,16 +177,11 @@ final class CheckpointStore
                 event_timestamp INTEGER,
                 history_digest TEXT
             )');
-            // 仅首次建立或明确重置时建列，旧版本断点不能凭当前日志补造历史摘要。
-            if (!in_array('history_digest', $db->query('PRAGMA table_info(cdc_checkpoint)')->fetchAll(PDO::FETCH_COLUMN, 1), true)) {
-                $db->exec('ALTER TABLE cdc_checkpoint ADD COLUMN history_digest TEXT');
-            }
-            $db->exec('CREATE TABLE IF NOT EXISTS cdc_schema (
+            $db->exec('CREATE TABLE cdc_schema (
                 table_name TEXT PRIMARY KEY NOT NULL,
                 definition TEXT NOT NULL
             )');
-            $insert = $replace ? 'INSERT OR REPLACE' : 'INSERT';
-            $statement = $db->prepare("{$insert} INTO cdc_checkpoint
+            $statement = $db->prepare("INSERT INTO cdc_checkpoint
                 (id, server_uuid, db_name, binlog_file, binlog_position, schema_json, created_at, updated_at, event_timestamp, history_digest)
                 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             $metadata = $checkpoint->schemaMetadata;
@@ -188,12 +191,11 @@ final class CheckpointStore
                 self::header($checkpoint->lowerCaseTableNames, count($checkpoint->tables), $metadata),
                 $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp, $checkpoint->historyDigest,
             ]);
-            $db->exec('DELETE FROM cdc_xa_transaction');
-            $db->exec('DELETE FROM cdc_schema');
             foreach ($checkpoint->tables as $name => $columns) {
                 self::saveTable($db, (string) $name, $columns, $checkpoint->schemaMetadata['tables'][$name]);
             }
         });
+        return $snapshot;
     }
 
     private static function header(int $mode, int $count, array $metadata): string
@@ -316,7 +318,7 @@ final class CheckpointStore
         }
     }
 
-    private function validate(Checkpoint $checkpoint): void
+    private static function validate(Checkpoint $checkpoint): StartupSnapshot
     {
         self::validateDigest($checkpoint->historyDigest);
         $definitions = $checkpoint->schemaMetadata['tables'] ?? null;
@@ -324,7 +326,7 @@ final class CheckpointStore
             throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点的列清单和表定义不一致');
         }
         try {
-            SchemaRepository::fromCheckpoint($checkpoint);
+            return new StartupSnapshot($checkpoint);
         } catch (SchemaException | \TypeError $error) {
             throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点结构无效：' . $error->getMessage(), $error);
         }

@@ -173,7 +173,7 @@ final class Layout
         return $result;
     }
 
-    /** FULL 中的成员按列字符集编码。具名行始终使用历史结构中的 UTF-8 名称。 */
+    /** FULL 中的成员按列字符集编码。具名行使用历史成员值，binary 保留原字节。 */
     private static function checkMembers(array $wire, array $members, ?string $charset, int $index): void
     {
         if (!in_array($charset, ['utf8', 'utf8mb4', 'utf8mb3', 'ascii', 'binary'], true)) {

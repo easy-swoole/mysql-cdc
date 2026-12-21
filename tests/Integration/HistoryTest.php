@@ -157,7 +157,7 @@ final class HistoryTest extends MySqlTestCase
             $sql->query("CREATE TABLE {$t}_child (id INT PRIMARY KEY, parent INT,
                 FOREIGN KEY(parent) REFERENCES {$t}(id) ON DELETE CASCADE)");
             try {
-                $cdc->initialize(StartupMode::RESET);
+                $cdc->reset();
                 self::fail('必须报告级联外键');
             } catch (BootstrapException $error) {
                 self::assertStringContainsString('级联外键', $error->getMessage());

@@ -2,7 +2,7 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-[支持范围](#scope) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
+[支持范围](#scope) · [启动与清空](#startup) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
 
 **阅读约定**　示例中的 P0、P1 等代表同一段日志中可恢复的文件和下一读取位置。除非另有说明，各例独立，订阅库为 `shop`，表使用 InnoDB，行镜像为 FULL。每个示例给出应断言的结果。第 3 节的预期是验收标准，当前实现与验证进度见[状态表](#verification)。已执行的测试单列在第 4 节。
 
@@ -22,6 +22,12 @@
 | 事务 | 匿名、普通和带标签 GTID，普通事务、单阶段和两阶段 XA | 以文件和下一读取位置恢复。GTID 可用于下游去重。没有 GTID 集合自动定位或跨源自动切换 |
 | 消费 | 一个本地 SQLite 路径同时一个消费者，独立订阅可并行 | 只交付首次采集起点以后的增量。无存量数据搬迁、任意历史回退或跨机选主 |
 
+### 责任边界
+
+- 调用方按公开 API 和参数类型使用组件，为每个订阅配置独立的持久化路径和复制客户端 ID。一次只运行一个消费入口。调用顺序错误、直接组合内部类、手工修改 SQLite 的结果不在兼容保证内。配置入口拒绝类型错误，不猜测配置值。
+- 业务回调必须同步完成。调用方负责下游的事务、去重、重试和异步任务生命周期。CDC 忽略返回值，不执行返回的生成器，也不等待其他协程。回调抛出异常时本笔不确认。
+- CDC 负责排他消费、校验源端历史与事件边界、按历史结构解码，并原子确认位点、结构与待决 XA。以下损坏样本用于验证故障发生后能否安全停止，组件不修补损坏的数据。
+
 <a id="ddl-scope"></a>
 
 ### DDL 解析器的职责边界
@@ -36,21 +42,35 @@
 
 [MySQL 分区交换规则](https://dev.mysql.com/doc/refman/8.4/en/partitioning-management-exchange.html) 限制与其他 ALTER 操作组合。此边界不影响合法的多子句 ALTER，也不放宽对事件完整性、QUERY 错误码、历史结构和事务边界的检查。
 
+<a id="startup"></a>
+
 ### 启动和清空
+
+`initialize()`、`subscribe($callback)`、`events()`、`rows()` 的启动模式只有 `StartupMode::AUTO`（默认）和 `StartupMode::RESUME`。可直接调用 `subscribe($callback)`。需要单独建立或检查起点时调用 `initialize()`，它返回 `Checkpoint` 并释放订阅锁。`events()` 和 `rows()` 开始迭代时才启动，读取期间不确认进度。
 
 | 操作 | 无断点 | 断点有效 | 断点无效或日志不连续 |
 |---|---|---|---|
-| `AUTO` | 采集起点 | 续读 | 停止，不跳过积压 |
-| `RESUME` | `NOT_FOUND` | 续读 | 停止，不覆盖原状态 |
-| `RESET` | 采集起点 | 重新采集 | 在本地存储可写且新采集成功时替换原状态 |
-| `clear()` | 无操作 | 清空本地记录 | 不依赖旧快照可解析，不能修复损坏的 SQLite 文件 |
+| `AUTO` | 采集起点 | 续读 | 停止，保留原状态 |
+| `RESUME` | `NOT_FOUND` | 续读 | 停止，保留原状态 |
+| `reset(): Checkpoint` | 采集起点 | 重新采集 | 新采集成功后原子重建当前格式 |
+| `clear(): void` | 无操作 | 清空本地订阅 | 无需解析旧快照，SQLite 文件本身须可写可用 |
 
-**常驻订阅建议先独立初始化，后续使用 RESUME。** 若整个 SQLite 文件遗失，AUTO 会把它当成首次订阅。成功 RESET 会放弃旧起点到新起点之间的积压，RESET 和清空都会丢弃本地待决 XA。两者只能在允许放弃这些数据时使用。
+**严格续读。** 整个 SQLite 文件遗失时，AUTO 会重新采集。需要把这种情况视为故障的常驻进程，应在首次部署时独立初始化，以后只用 RESUME。
+
+```php
+// 首次部署
+$cdc->initialize();
+
+// 每次启动消费进程
+$cdc->subscribe($callback, StartupMode::RESUME);
+```
+
+**主动放弃进度。** `reset()` 独立连接源端采集新起点，成功后返回新断点并释放锁。`clear()` 只清空本地订阅，保留 SQLite 文件和锁文件。两者都丢弃本地待决 XA，无需强制参数或二次确认。重置会跳过旧断点到新起点的积压。调用方自行决定是否允许放弃这些数据。源端待决检查另见下方开关。
 
 **采集窗口示例**　读取结构前 P0 为 `binlog.000007:1200`。采集期间先插入 id=1、金额=37，再更新金额为 38，两个事务结束位置分别为 1500 和 1800。采集后 P1 为 1800。位置为示意值，验收时从日志读取真实边界。
 
 - 仅有这两笔普通行事务时，初始断点为 1200。回调依次收到 INSERT 金额 37、UPDATE 金额从 37 变为 38。第一笔确认后强杀，再启动只交付 UPDATE。
-- 若采集期间还出现 ALTER 或轮转，此次采集失败。首次 AUTO 不留下新快照，RESET 不替换原断点、结构或待决 XA。
+- 若采集期间还出现 ALTER 或轮转，此次采集失败。首次 AUTO 不留下新快照，`reset()` 不替换原断点、结构或待决 XA。
 - 若本地文件完全丢失，RESUME 报 `NOT_FOUND`。若文件还在但源端已清理 binlog.000007，AUTO 和 RESUME 均报 `BINLOG_PURGED`。两种情况都不能当作已追平。
 
 [Config](src/Config.php) 的三个行为开关默认均为 `false`。
@@ -195,10 +215,10 @@ flowchart LR
     B --> D["采集或重置 · S01、S11、S14、S16"]
     B --> E["文件、摘要或心跳 · S02、S07、S14、S28、S30"]
     A -->|字段和值| F{"核对行"}
-    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31"]
+    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37"]
     F --> H["缺列或 NULL · S05、S13、S31"]
     A -->|回滚交付| R["状态、过滤和重试 · S21 至 S25、S34、S36"]
-    A -->|QUERY| Q["对象归属与语句分类 · S26、S27、S32、S33、S35"]
+    A -->|QUERY| Q["对象归属与语句分类 · S26、S27、S32、S33、S35、S38"]
     A -->|交付或确认| I{"核对事务"}
     I --> J["XA · S07、S08、S13、S15 至 S18"]
     I --> K["普通事务 · S06、S10、S12、S19"]
@@ -227,7 +247,7 @@ flowchart LR
 
 ### 验证进度
 
-按 `323baf5` 之后的开发工作区分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
+以 `24466df` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
 
 | 场景 | 现有证据 | 下一次验证 |
 |---|---|---|
@@ -240,7 +260,11 @@ flowchart LR
 | S29 | 扩展字符集、字节序、别名和错误重试已离线验证 | 在 MINIMAL 与 FULL 实例分别运行 [HistoryTest](tests/Integration/HistoryTest.php) |
 | S33 | 默认库、选项与同名库已离线验证 | 采样各版本省略库名时的实际 QUERY |
 | S34、S35 | DDL 回滚重试、未知 QUERY、保存点、外库过滤及错误码已离线验证 | 按源端样本扩充明确可忽略的对象类型 |
+| S35 运维语句 | 已离线验证顶层分类、异常停止、空事务确认和重启后的标记行 | 对照源端实际写入的运维 QUERY |
 | S36 | 待采样 | 两个版本分别记录混合引擎与 XA 的真实事件、回调和源表结果 |
+| S37 | 二进制成员、SQLite 和 XA 恢复已离线验证 | 采集源端字典和 TABLE_MAP 样本 |
+| S38 | 待采样 | 核对保存点注释是否进入 QUERY |
+| S39 | 已离线验证本地重建和回滚、清空、严格续读及回调确认 | 实机核对 `reset()` 采集失败与成功后跳过积压的分支 |
 
 ### 已建立的恢复与字段用例
 
@@ -256,7 +280,7 @@ flowchart LR
 | S08 | 32 个 XA 分支，24 提交、8 回滚，穿插 4 笔普通事务及 1 笔结束标记，每 4 次回调恢复一次 | 共 37 次回调，29 笔 COMMITTED、8 笔 ROLLED_BACK，顺序与结束段一致。仅应用 29 笔提交后主键集合与源表一致，待决数为 0 | [XaTest](tests/Integration/XaTest.php) → XaStore、事务组装 |
 | S09 | 1 个 SQLite 路径下并发启动，强杀持锁进程后再启动 | 拒绝第二消费者，允许只读查询，进程退出后可接管 | [StartupTest](tests/Integration/StartupTest.php) → SubscriptionLock |
 | S10 | 1,001 个空事务，另测心跳和半笔事务中断 | 批次写入 1,000 和 1,001 的边界。中断只确认此前完整事务 | [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) → SubscriptionSession |
-| S11 | 1 个 ON DELETE CASCADE 子表，开启检查后 RESET | 拒绝采集并保留旧断点 | [HistoryTest](tests/Integration/HistoryTest.php) → Bootstrap |
+| S11 | 1 个 ON DELETE CASCADE 子表，开启检查后 `reset()` | 拒绝采集并保留旧断点 | [HistoryTest](tests/Integration/HistoryTest.php) → Bootstrap |
 | S12 | 预写 100 笔 × 100 行，每行 128 字节载荷。第 50 笔后改序并轮转，回放到第 5,000 行停订再恢复 | 100 笔 DML、1 笔 DDL。id 连续 1 至 10,000，a=id，b=-id，列序从 id,a,b,v 变为 id,b,a,v。两次重载断点均一致 | [ReplayTest](tests/Workload/ReplayTest.php) → 复制流、结构、SQLite |
 | S13 | 1 笔 MINIMAL XA UPDATE 写入 NULL，穿插 1 笔 INSERT。准备和恢复结束段时分别切换严格模式，提交与回滚各一轮 | 严格模式两次拒绝，待决数分别保持 0 和 1。放行后先收到 id=2，再收到 before={id:1}、after={v:null}，待决清零 | [XaTest](tests/Integration/XaTest.php) 的 testPartialXaImagesAreCheckedAtPrepareAndAfterRestart → SubscriptionSession、XaStore |
 
@@ -266,13 +290,13 @@ flowchart LR
 
 | 编号 | 输入量和执行分支 | 预期数据或行为 | PHPUnit 定位 |
 |---|---|---|---|
-| S14 | 分别替换 UUID、库名、大小写模式、文件名、非法位置或损坏结构。再模拟 RESET 写入失败 | 对应原因可区分。校验失败不覆盖旧断点，重置写入失败保留完整快照 | [StartupTest](tests/Integration/StartupTest.php)、[CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) |
+| S14 | 分别替换 UUID、库名、大小写模式、文件名、非法位置或损坏结构。再模拟 `reset()` 写入失败 | 对应原因可区分。校验失败不覆盖旧断点，重置写入失败保留完整快照 | [StartupTest](tests/Integration/StartupTest.php)、[CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) |
 | S15 | 1 个 XA 分支，分别在 PREPARE 写入、结束段回调、结束段确认阶段注入异常，分别覆盖提交和回滚 | 准备失败无待决记录且位点不动。后两种失败均保留准备段，再次交付同一事务，成功后清零 | [XaTest](tests/Integration/XaTest.php) · `testPrepareAndCommitAreAtomicWithCheckpoint` |
-| S16 | 起点前已有 1 个待决分支，分别打开和关闭检查，再比较 RESET 与 RESUME | 开启时阻止首次采集和重置，已有断点可以续读。关闭时若缺少准备段，独立 COMMIT 和 ROLLBACK 均报 XA_NOT_FOUND。不得越过缺失的分支交付后续事务 | [XaTest](tests/Integration/XaTest.php) · `testPendingXaCheckProtectsFreshStartAndResetOnly`、`testPreparedBeforeSubscriptionCannotBeSilentlySkipped` |
+| S16 | 起点前已有 1 个待决分支，分别打开和关闭检查，再比较 `reset()` 与 RESUME | 开启时阻止首次采集和重置，已有断点可以续读。关闭时若缺少准备段，独立 COMMIT 和 ROLLBACK 均报 XA_NOT_FOUND。不得越过缺失的分支交付后续事务 | [XaTest](tests/Integration/XaTest.php) · `testPendingXaCheckProtectsFreshStartAndResetOnly`、`testPreparedBeforeSubscriptionCannotBeSilentlySkipped` |
 | S17 | XA 分支 A 持有 id=1，普通事务 B 写 id=2。在回调中分别制造锁等待和死锁 | 1205 或 1213 向上传播。保留 A 的准备段，重试依次收到 id=2、id=1，待决数归零 | [XaTest](tests/Integration/XaTest.php) · `testSourceLockWaitInCallbackLeavesPreviousPrepareRecoverable`、`testCallbackDeadlockVictimCanRetryWhileXaIsPending` |
 | S18 | 重放 3 份各 40 个事件的 XA 日志，另注入准备段摘要错误、无效载荷和分支不匹配 | 匿名及带标签 GTID 正确恢复，单阶段提交直接交付。含订阅行的 XA 回滚应恢复原行并交付 ROLLED_BACK。损坏和不匹配的输入必须拒绝 | [离线 XaTest](tests/Unit/XaTest.php)、[用例来源](tests/fixtures/README.md) |
 | S19 | 1 笔跨 2 表事务包含 3 次插入、1 次更新、1 次删除。另以 2 行数据做 CREATE TABLE AS SELECT | 第一笔仅 1 次回调，事件依次为插入、插入、插入、更新、删除。建表事务先 DDL 再 2 行，一起确认 | [SubscribeTest](tests/Integration/SubscribeTest.php) · `testCommitGroupsStatementsAndOnlyWritesPositionForDml`、`testCreateSelectIncludesRowsBeforeAck` |
-| S20 | 回放本地、Canal 和 Maxwell 的 DDL 数据集，按数据集顺序执行，逐步重载快照 | 列序、类型、索引成员及引擎符合预期。预期拒绝项须明确拒绝，不能把拒绝计为语法支持 | [DdlRegressionTest](tests/Unit/Schema/DdlRegressionTest.php)、[SchemaMysqlTest](tests/Integration/SchemaMysqlTest.php)、[样本数量及差异](tests/fixtures/README.md) |
+| S20 | 回放本地、Canal 和 Maxwell 的 DDL 数据集，按数据集顺序执行，逐步重载快照 | 列序、类型、索引成员及引擎符合预期。合法但不支持的操作应停止。手写非法 SQL 的诊断细节不计入兼容性验收 | [DdlRegressionTest](tests/Unit/Schema/DdlRegressionTest.php)、[SchemaMysqlTest](tests/Integration/SchemaMysqlTest.php)、[样本数量及差异](tests/fixtures/README.md) |
 
 <a id="rollback-cases"></a>
 
@@ -289,9 +313,9 @@ flowchart LR
 
 <a id="review-cases"></a>
 
-### 新增验收 · S25 至 S36
+### 新增验收 · S25 至 S39
 
-这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
+这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S36、S38 待实机采样。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
 
 #### S25　同一条 XA ROLLBACK 的三种上下文
 
@@ -436,6 +460,18 @@ flowchart LR
 | `BEGIN → ROWS id=7 → UNKNOWN → XID`，或在活动 XA 分支内遇到 UNKNOWN | 在未知语句处抛 `BinlogException`，零回调，不写准备段，位点仍为 P0 |
 | 独立 UNKNOWN、语句形式的 INSERT、QUERY 错误码非零，分别输入并追加标记事务 | 各自在首个异常处停止。不得把该语句当成空事务，不交付后续标记事务 |
 
+**业务库的运维语句。** 以下只适用于错误码为 0 的 QUERY。按顶层关键字识别，账号名、对象名和语句正文中的关键字不参与分类。
+
+| 类别 | 可以忽略的范围 |
+|---|---|
+| 账号和授权 | `CREATE/ALTER/DROP/RENAME USER`、`CREATE/DROP ROLE`、`SET DEFAULT ROLE`、`GRANT`、`REVOKE` |
+| 表维护 | `ANALYZE TABLE`（含 UPDATE、DROP HISTOGRAM）、`OPTIMIZE TABLE` |
+| 刷新 | `FLUSH` 的 PRIVILEGES、HOSTS、STATUS、USER_RESOURCES 及其组合，或 `FLUSH TABLES`（可带表名列表） |
+| 可加载函数 | `CREATE AGGREGATE FUNCTION` |
+
+- 从 P0 开始，分别输入一条独立语句，如 `ANALYZE TABLE shop.t UPDATE HISTOGRAM ON id`。正常停止后位点到该语句末尾，表结构不变，零回调。重启后首笔 `INSERT id=9` 只交付一次。普通事务内仍等结束事件，活动 XA 中遇到这些语句应停止。
+- 从 P0 分别输入 `REPAIR TABLE t`、未识别的 FLUSH 子项、其他未分类的 SET、临时表 DDL 或非零错误码的 GRANT，随后追加标记行。预期零回调、位点仍为 P0。修复表可能影响行，临时表涉及会话状态。表空间、日志文件组等未确认的类别继续停止。订阅 `mysql` 系统库时不能据此忽略可能影响系统表的运维操作。
+
 <a id="engine-cases"></a>
 
 #### S36　混合引擎回滚的源端采样
@@ -449,26 +485,53 @@ flowchart LR
 
 实验结束并处理完源端分支后，追加一笔独立提交的标记行 `tx_t(99)`。逐组记录 GTID、XA 标识、QUERY 原文与 `error_code`、行镜像、结束事件和结束位点，再对照回调和 SQLite。以实际日志组为准，每个可识别且有订阅事件的结束段按顺序回调一次。未记录的行不补造，独立提交的非事务表变更不并入另一回滚段。无异常时标记行交付一次，确认后重启不重发。遇到非零错误码、未知边界或缺失准备段时，保留最后确认状态，不得越过错误交付标记行。
 
+<a id="binary-members"></a>
+
+#### S37　二进制 ENUM、SET 的断点恢复
+
+```sql
+CREATE TABLE t (
+  e ENUM(X'61', X'E9') CHARACTER SET binary,
+  s SET(X'00', X'FF') CHARACTER SET binary
+);
+```
+
+1. 确认建表，在 SQLite 重新打开断点。成员顺序按十六进制分别为 `[61, e9]` 和 `[00, ff]`。同一组成员从数据字典初始化后应得到相同结果，包括 `CHARACTER_SET_NAME` 和 `COLLATION_NAME` 同为 NULL 的二进制 ENUM、SET。普通文本枚举和 VARBINARY 保持原字典定义。
+2. 分别构造 MINIMAL 和 FULL，写入 ENUM 序号 2、SET 位图 3。准备 XA A 后零回调且待决数为 1。重启并提交 A 后只回调一次，`bin2hex($after['e'])` 为 `e9`，`bin2hex($after['s'])` 为 `002cff`（中间为逗号）。待决数归零。
+3. 将 FULL 中第二个 ENUM 成员从 `e9` 改为 `c3a9`。应在交付前停止，保留原断点和历史成员。实机另核对两个版本实际返回的 `COLUMN_TYPE`、字符集和成员字节，构造流只验证给定字节的处理。
+
+<a id="savepoint-samples"></a>
+
+#### S38　保存点注释的源端采样
+
+在 MySQL 8.0、8.4 的 ROW 模式下分别使用普通事务和允许保存点的 XA 分支。写入 id=7，执行 `/*trace*/ SAVEPOINT s`，写入 id=8，执行 `ROLLBACK /*c*/ TO SAVEPOINT s`、`RELEASE /*c*/ SAVEPOINT s`，然后提交。另跑一组无注释的对照。记录源端执行结果、实际 QUERY 原文、行事件和结束位点，包括未生成对应 QUERY 的情况。
+
+若操作成功且仅保留 id=7 的行事件，预期只在提交时交付 id=7，保存点不单独确认。若日志保留注释且现有分类无法识别，记录原始样本并停在上次确认处，不猜测事务边界。暂不依据客户端输入扩展匹配规则。
+
+#### S39　管理操作与消费确认
+
+从 P0、表 `t(id INT)` 和一笔已持久化的待决 XA 开始，各分支独立执行。重置成功的用例假设允许重新采集。
+
+| 操作 | 预期 |
+|---|---|
+| `reset()` 采集到 P1，随后以 RESUME 订阅 | 返回 P1，旧积压和本地待决记录均已放弃，只交付 P1 后的标记事务 |
+| 采集新结构失败，或重建 SQLite 过程中写入失败 | 重新打开后仍有 P0、原结构和原待决 XA |
+| `clear()` 后查询本地并尝试 RESUME | 断点为 `null`，待决列表为 `[]`，RESUME 报 `NOT_FOUND` |
+| 另用不兼容版本的断点，先 RESUME 再 `reset()` | 续读失败且不改写旧格式。重置成功后只保留当前格式，无历史迁移 |
+| 回调主动过滤并返回 `false`，或在回调中调用 `stop()` 后正常返回 | 两者都确认本笔。请求停止时不交付下一笔 |
+| DDL 回调抛异常，重新从同一断点消费 | 重试仍基于原列序，成功后只提交一次结构变化 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
 
-### QUERY 分类、DDL 归属与字符集修正后的离线回归
+### 当前离线回归
 
-基于 `323baf5` 之后的工作区，PHP 8.5.11、PHPUnit 10.5.67，执行 `php vendor/bin/phpunit --testsuite unit --do-not-cache-result --no-progress`。**2,525 项测试、11,859 次断言全部通过**。本轮没有运行 MySQL 实例和 Docker，未将离线用例折算成实机场景得分。
+以 `24466df` 为基线的开发工作区，PHP 8.5.11、PHPUnit 10.5.67。执行 `php vendor/bin/phpunit --testsuite unit --do-not-cache-result --no-progress`，**2,540 项测试、12,045 次断言全部通过**。未运行 MySQL 或 Docker。
 
-- [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php) 核对 S26、S32、S33 的分区名、库级与多表事件、失败重试和数据库选项。删库时按 0、1、2、100 张表分别验证。
-- [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 核对 S29。UTF-16 字节序颠倒时在 TABLE_MAP 停止。以正确字节从原断点重试，只交付一次 é。
-- [QueryRoutingTest](tests/Unit/QueryRoutingTest.php) 核对 S34、S35。含 DDL 的回滚连续重放两次均停在原断点。独立、普通事务和 XA 内的未知 QUERY 都未交付后续标记。
-
-### 实现基线 `323baf5` 的离线回归
-
-PHP 8.5.11、PHPUnit 10.5.67，执行 `php vendor/bin/phpunit --testsuite unit --do-not-cache-result --no-progress`，**2,478 项测试、11,332 次断言全部通过**。该次回归未运行 MySQL 实例、Docker 和规模验证，未更新首轮场景得分。以下记录仅覆盖当时已有的断言。
-
-- S18 的三份日志分别在第 29 个事件后关闭 SQLite 写连接，重载断点后跨文件继续。DML 回调按顺序收到 id=1、9、2、0，仅 id=2 为 ROLLED_BACK。结束后待决数均为 0。
-- S21 至 S25 使用离线事件和临时 SQLite。S23 先持久化 GTID 100 的两行，再确认 101。102 回滚回调抛异常和 SQLite 确认失败后，断点均留在 101，待决数为 1。重试成功后断点到 102，待决数为 0。
-- S26、S27、S29、S30 已核对离线事件。S28 已验证本地格式检查，合法格式但源端摘要不同的分支待实例复验。S31 已核对整数边界，跨时区和缺列重试见 [SubscribeTest](tests/Integration/SubscribeTest.php)。S32 已验证六条 DDL 的交付、失败重试和断点结构，源端数据与分区存续待实例核对。
-- S08 的 37 次回调、S13、S15、S16 的两种 XA 结束方式已写入 [集成用例](tests/Integration/XaTest.php)，待实例复验。
+- S39 在重建表并写入新位点后模拟列定义序列化失败。重新打开 SQLite 后旧断点、原列定义和待决 XA 均保留。成功重置后待决数为 0。
+- 同一启动快照重试 ALTER 时复用原表对象。第一次回调抛异常，第二次返回 `false` 并请求停止。两次都得到 `id, value`，只有第二次确认到 400，后续 500 的 DROP 未交付。
+- 非法 SQL 的诊断由词法、语法和结构演进用例分别覆盖。仓库层只抽取代表性失败验证原子性。Canal 和 Maxwell 样本保持不变。
 
 ### 首轮实测
 
@@ -480,7 +543,7 @@ PHP 8.5.11、PHPUnit 10.5.67，执行 `php vendor/bin/phpunit --testsuite unit -
 | 8.4.13 | ON / NONE / MINIMAL，校验 CA | 1,576 / 47,902 | 150.5 ms | 10 MiB |
 | 8.4.13 | ON / CRC32 / FULL，lower_case_table_names=1 | 1,576 / 47,903 | 145.4 ms | 10 MiB |
 
-- 离线 PHPUnit 共 2,444 项、11,043 次断言。独立 Docker 重置与重启测试共 2 项、54 次断言。S12 每组单独执行 1 项、10,108 次断言。
+- 独立 Docker 重置与重启测试共 2 项、54 次断言。S12 每组单独执行 1 项、10,108 次断言。
 - S12 在写入完成后开始计时，包含连接、摘要验证、逐行断言、SQLite 提交和两次断点重载。内存为含 PHPUnit 的 PHP 进程峰值。每组只有一次样本，未计入业务下游 I/O，不作为吞吐承诺。
 
 <a id="capacity"></a>
@@ -500,13 +563,13 @@ PHP 8.5.11、PHPUnit 10.5.67，执行 `php vendor/bin/phpunit --testsuite unit -
 
 ### V01 的计量口径
 
-每个数据量分别执行下列路径。用相同的已读前缀、相同的表结构，避免窗口内额外写入和日志轮转。记录复制命令次数、从文件头读取的物理事件字节数、实际网络流量和首笔回调延迟。用唯一主键 900001 的 INSERT 作为标记，在起点建立后追加。对 RESET 另在旧断点与新起点之间放入 id=900000，确认其被显式跳过。
+每个数据量分别执行下列路径。用相同的已读前缀、相同的表结构，避免窗口内额外写入和日志轮转。记录复制命令次数、从文件头读取的物理事件字节数、实际网络流量和首笔回调延迟。用唯一主键 900001 的 INSERT 作为标记，在起点建立后追加。对 `reset()` 另在旧断点与新起点之间放入 id=900000，确认其被显式跳过。
 
 | 路径 | 当前预计扫描次数 | 若起点前缀为 128 MiB，预计读取的历史事件量 |
 |---|---:|---:|
 | 独立 `initialize()` 创建快照，不接续消费 | 1 | 约 128 MiB，仅核对起点 |
 | 直接 `subscribe()`，AUTO 无断点 | 2 | 约 256 MiB |
-| 直接 `subscribe()`，显式 RESET | 2 | 约 256 MiB |
+| `reset()` 后以 RESUME 订阅 | 2 | 约 256 MiB |
 | 已有有效断点，直接 RESUME 订阅 | 1 | 约 128 MiB |
 | 独立初始化后再以 RESUME 订阅 | 合计 2 | 约 256 MiB |
 
@@ -539,12 +602,11 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 6. 待决问题
 
-以下建议均未改变当前 API 或配置默认值。优先级表示讨论顺序。
+以下事项尚未定稿，优先级表示讨论顺序。
 
 | 优先级 | 当前风险 | 需要决定的事项 | 依据 |
 |---|---|---|---|
 | P0 | 首次采集时可能已有无法恢复的准备段 | 是否默认启用源端待决检查，如何处理额外权限和其他库的待决分支 | S16 |
-| P0 | 源端已决定但本地还没消费结束段时，XA RECOVER 可能为空。RESET 或 clear 仍能清除本地待决记录 | 有本地待决时是否默认拒绝两种操作，仅允许调用方显式放弃 | S15、S16，需补本地待决与源端状态不同的场景 |
 | P1 | 大文件使首次回调变慢，完全相同的已读前缀不能证明源端未重建 | 是否引入额外的源端重建标识，先测量当前恢复成本 | S02、V01 |
 | P1 | 大事务占用内存，长时间悬挂的分支占用磁盘 | 是否分段暂存，是否暴露待决字节数、最早准备时间及磁盘告警。不能按超时自动删除分支 | S08、V02 至 V04 |
 | P1 | 采集后的新增级联外键可能导致下游缺行。新建表无来源且省略 ENGINE 时按 InnoDB 推导 | 是否要求显式声明其他引擎，是否在 DDL 演进阶段增加级联检查 | S11、S20 |
@@ -552,7 +614,7 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 | P2 | Group Replication 下的首次采集尚未验证 | 取得实际事件样本再决定采集窗口规则，暂不整体放宽白名单 | V06 |
 | P2 | 大量准备段清理后 SQLite 文件可能保留已分配空间 | 观察后续复用和 WAL 增长，再决定维护策略 | V03、V04 |
 
-### 本轮保持原行为的边界
+### 已确定的支持边界
 
 - 单阶段 XA 依据带 `one_phase` 标志的 XA PREPARE 事件判断。对 QUERY 形式的 `XA COMMIT ... ONE PHASE`，取得目标版本的真实样本后再确定兼容规则。
 - InnoDB、MyISAM 上不被引擎接受的 USING HASH 以实际字典和规范化建表结果为准。已有[启动用例](tests/Integration/BootstrapTest.php)预期 BTREE 且 `explicitAlgorithm=false`。不忽略真实的索引算法冲突。

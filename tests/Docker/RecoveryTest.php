@@ -118,7 +118,7 @@ final class RecoveryTest extends MySqlTestCase
                     }
                     self::assertEquals($old, $cdc->getCheckpoint());
                 }
-                $cdc->initialize(StartupMode::RESET);
+                $cdc->reset();
                 $sql->query("XA START 'restart'");
                 $sql->query('INSERT INTO t VALUES (4,40,50)');
                 $sql->query("XA END 'restart'");

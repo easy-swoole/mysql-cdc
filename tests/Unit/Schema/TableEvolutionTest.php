@@ -121,8 +121,13 @@ final class TableEvolutionTest extends TestCase
         $statement = DdlParser::parse($ddl);
         $schema = OrdersSchema::create();
         $schema->apply('shop', OrdersSchema::ALTER);
+        $original = $schema->snapshot('shop');
         $this->expectException(SchemaException::class);
         $this->expectExceptionMessage($reason);
-        $schema->applyStatement('shop', $statement);
+        try {
+            $schema->applyStatement('shop', $statement);
+        } finally {
+            self::assertSame($original, $schema->snapshot('shop'));
+        }
     }
 }

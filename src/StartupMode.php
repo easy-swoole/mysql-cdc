@@ -4,10 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-/** 每次启动单独指定，避免重启时意外丢弃积压事件。 */
+/** 启动只允许自动建立起点或严格续读。重置由 MysqlCdc::reset() 单独执行。 */
 enum StartupMode
 {
     case AUTO;
     case RESUME;
-    case RESET;
 }

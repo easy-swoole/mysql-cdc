@@ -8,14 +8,18 @@ use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
 use Generator;
 
 /** 每次重放独立加载断点结构。DDL 与行事件共用一个按日志顺序前进的迭代器。 */
 final class SchemaDecoder
 {
-    public function __construct(private readonly Checkpoint $checkpoint)
+    private readonly StartupSnapshot $snapshot;
+
+    public function __construct(Checkpoint|StartupSnapshot $checkpoint)
     {
+        $this->snapshot = StartupSnapshot::from($checkpoint);
     }
 
     /**
@@ -46,13 +50,13 @@ final class SchemaDecoder
      */
     public function stream(iterable $events): Generator
     {
-        return $this->read($events, new TransactionAssembler($this->checkpoint->serverUuid));
+        return $this->read($events, new TransactionAssembler($this->snapshot->checkpoint->serverUuid));
     }
 
     private function read(iterable $events, ?TransactionAssembler $assembler): Generator
     {
-        $schema = new SubscriptionSchema($this->checkpoint);
-        $file = $this->checkpoint->file;
+        $schema = new SubscriptionSchema($this->snapshot);
+        $file = $this->snapshot->checkpoint->file;
         $version = null;
         $maps = [];
         foreach ($events as $event) {

@@ -167,7 +167,8 @@ final class XaTest extends TestCase
         self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
         $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
         $store->clear();
-        self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
+        self::assertSame([], $store->pendingXa());
+        self::assertNull($store->load());
     }
 
     #[TestWith([2, 0, 'a:0:{}'])]

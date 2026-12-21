@@ -89,7 +89,7 @@ final class ReplicationTest extends MySqlTestCase
 
         $this->verifyStream($sql, $cdc, $table);
         self::assertEquals($initial, $cdc->initialize(), '未确认的读取推进了断点');
-        $reset = $cdc->initialize(StartupMode::RESET);
+        $reset = $cdc->reset();
         self::assertSame(['id', 'new_name'], array_column($reset->tables[$table], 'COLUMN_NAME'));
         self::assertNotSame([$initial->file, $initial->position], [$reset->file, $reset->position]);
         self::assertEquals($reset, $cdc->initialize(StartupMode::RESUME));

@@ -42,27 +42,33 @@ class MysqlCdc
         return (new CheckpointStore($this->config->getSqlitePath()))->pendingXa();
     }
 
-    /** 清除本地断点，下次 AUTO 从新的源端位点开始。 */
+    /** 清除本地断点和全部待决 XA，下次 AUTO 从新的源端位点开始。 */
     public function clear(): void
     {
-        $store = new CheckpointStore($this->config->getSqlitePath());
-        $lock = $this->acquire($store);
-        try {
-            $store->clear();
-        } finally {
-            $store->close();
-            $this->release($lock);
-        }
+        $this->manage(static fn(CheckpointStore $store) => $store->clear());
     }
 
     /** 仅完成启动检查与快照采集，返回后不再占用订阅。 */
     public function initialize(StartupMode $mode = StartupMode::AUTO): Checkpoint
     {
+        return $this->manage(static fn(CheckpointStore $store, Config $config) =>
+            Bootstrap::initialize($config, $store, $mode)->checkpoint);
+    }
+
+    /** 重新采集起点，成功后放弃原有积压和全部本地待决 XA。 */
+    public function reset(): Checkpoint
+    {
+        return $this->manage(static fn(CheckpointStore $store, Config $config) => Bootstrap::reset($config, $store));
+    }
+
+    /** 管理操作与复制流使用同一把订阅锁。 */
+    private function manage(callable $operation): mixed
+    {
         $config = clone $this->config;
         $store = new CheckpointStore($config->getSqlitePath());
         $lock = $this->acquire($store);
         try {
-            return Bootstrap::initialize($config, $store, $mode);
+            return $operation($store, $config);
         } finally {
             $store->close();
             $this->release($lock);
@@ -87,20 +93,20 @@ class MysqlCdc
      */
     public function rows(StartupMode $mode = StartupMode::AUTO): \Generator
     {
-        foreach ($this->session($mode) as [$checkpoint, $events]) {
-            yield from (new SchemaDecoder($checkpoint))->decode($events);
+        foreach ($this->session($mode) as [$snapshot, $events]) {
+            yield from (new SchemaDecoder($snapshot))->decode($events);
         }
     }
 
     /**
-     * 有订阅事件的提交与回滚均串行回调。正常返回即确认，异常直接传给调用方，未确认的事务在恢复时重读。
+     * 有订阅事件的提交与回滚均串行回调。同步回调的返回值被忽略，正常返回后写入确认。异常向外传播。
      * @param callable(Transaction):mixed $callback
      */
     public function subscribe(callable $callback, StartupMode $mode = StartupMode::AUTO): void
     {
         $subscription = new SubscriptionSession($this->config->isAllowPartialRowImages());
-        foreach ($this->session($mode, $subscription) as [$checkpoint, $events, $store]) {
-            $subscription->run($checkpoint, $events, $store, $callback);
+        foreach ($this->session($mode, $subscription) as [$snapshot, $events, $store]) {
+            $subscription->run($snapshot, $events, $store, $callback);
         }
     }
 
@@ -123,12 +129,12 @@ class MysqlCdc
         $this->subscription = $subscription;
         $connection = null;
         try {
-            $checkpoint = Bootstrap::initialize($config, $store, $mode, $subscription?->history ?? new BinlogHistory());
+            $snapshot = Bootstrap::initialize($config, $store, $mode, $subscription?->history ?? new BinlogHistory());
             $config->setDatabase('');
             $connection = new ReplicationConnection($config);
             // 订阅依靠心跳检查停止请求和空事务刷新期限，原始流沿用原心跳周期。
-            $events = $connection->events($checkpoint, $serverId, $subscription === null ? 30.0 : 1.0);
-            yield [$checkpoint, $events, $store];
+            $events = $connection->events($snapshot->checkpoint, $serverId, $subscription === null ? 30.0 : 1.0);
+            yield [$snapshot, $events, $store];
         } finally {
             $this->subscription = null;
             try {

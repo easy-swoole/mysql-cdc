@@ -28,7 +28,9 @@ final class DdlParser
     }
 
     /** 事务控制已由订阅层分类。仅对已识别且不影响表结构的语句返回 null。 */
-    public static function parseQuery(string $sql, ?int $serverVersion, string $sqlMode): ?DdlStatement
+    public static function parseQuery(
+        string $sql, ?int $serverVersion, string $sqlMode, bool $allowMaintenance = true,
+    ): ?DdlStatement
     {
         $s = Lexer::scan($sql, $serverVersion, $sqlMode, allowCompound: true);
         if ($s->isWord('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'LOAD', 'WITH', 'CALL')) {
@@ -46,10 +48,38 @@ final class DdlParser
         if ($ddl) {
             return self::statement($s);
         }
-        if (($s->peek() === null && $s->skippedVersion) || self::unrelatedObject($s)) {
+        if (($s->peek() === null && $s->skippedVersion)
+            || ($allowMaintenance && self::maintenance(clone $s))
+            || self::unrelatedObject(clone $s)) {
             return null;
         }
         throw $s->error('无法判断 QUERY 对订阅的影响：' . $s->peek());
+    }
+
+    /** 仅识别不改变业务库行和列定义的运维语句。组合 FLUSH 需要逐项判断。 */
+    private static function maintenance(TokenStream $s): bool
+    {
+        if ($s->take('FLUSH')) {
+            $tables = $s->take('TABLES');
+            if ($tables && $s->peek() === null) {
+                return true;
+            }
+            do {
+                if ($tables) {
+                    $s->tableName();
+                } elseif (!$s->takeAny('PRIVILEGES', 'HOSTS', 'STATUS', 'USER_RESOURCES')) {
+                    return false;
+                }
+            } while ($s->take(','));
+            return $s->peek() === null;
+        }
+        return match (true) {
+            $s->take('CREATE') => $s->isWord('USER', 'ROLE') || $s->starts('AGGREGATE', 'FUNCTION'),
+            $s->take('DROP') => $s->isWord('USER', 'ROLE'),
+            $s->takeAny('ALTER', 'RENAME') => $s->isWord('USER'),
+            $s->takeAny('ANALYZE', 'OPTIMIZE') => $s->isWord('TABLE'),
+            default => $s->isWord('GRANT', 'REVOKE') || $s->starts('SET', 'DEFAULT', 'ROLE'),
+        };
     }
 
     /** 只识别顶层对象，避免把存储程序正文或视图定义中的关键字当成表操作。 */

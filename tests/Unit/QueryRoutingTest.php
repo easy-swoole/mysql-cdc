@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -41,6 +42,62 @@ final class QueryRoutingTest extends SubscriptionTestCase
         }
     }
 
+    #[TestWith(["CREATE USER 'u'@'localhost'"])]
+    #[TestWith(["ALTER USER 'u'@'localhost' ACCOUNT LOCK"])]
+    #[TestWith(["RENAME USER 'u' TO 'v'"])]
+    #[TestWith(["DROP USER 'u'"])]
+    #[TestWith(["CREATE ROLE 'r'"])]
+    #[TestWith(["DROP ROLE 'r'"])]
+    #[TestWith(["SET DEFAULT ROLE 'r' TO 'u'"])]
+    #[TestWith(["GRANT SELECT ON test.t TO 'u'"])]
+    #[TestWith(["REVOKE SELECT ON test.t FROM 'u'"])]
+    #[TestWith(['ANALYZE TABLE t'])]
+    #[TestWith(['ANALYZE TABLE t UPDATE HISTOGRAM ON id'])]
+    #[TestWith(['ANALYZE TABLE t DROP HISTOGRAM ON id'])]
+    #[TestWith(['/* trace */ optimize /* task */ table test.t'])]
+    #[TestWith(['FLUSH TABLES'])]
+    #[TestWith(['FLUSH TABLES test.t, other.t;'])]
+    #[TestWith(['FLUSH PRIVILEGES, HOSTS, STATUS, USER_RESOURCES'])]
+    #[TestWith(["CREATE AGGREGATE FUNCTION f RETURNS INTEGER SONAME 'f.so'"])]
+    public function testMaintenanceConfirmsOnStopWithoutChangingSchema(string $sql): void
+    {
+        $this->consume([self::query(400, $sql)]);
+        $this->store->close();
+        $checkpoint = $this->store->load();
+        self::assertSame(400, $checkpoint->position);
+        self::assertSame($this->initial->tables, $checkpoint->tables);
+        self::assertSame($this->initial->schemaMetadata, $checkpoint->schemaMetadata);
+        self::assertNotSame($this->initial->historyDigest, $checkpoint->historyDigest);
+        $seen = [];
+        (new SubscriptionSession())->run($checkpoint, [self::query(500, 'BEGIN'), ...self::insert(600, 't', 9),
+            self::query(700, 'COMMIT')], $this->store, static function (Transaction $tx) use (&$seen): void {
+                self::assertCount(1, $tx->getEvents());
+                $seen[] = $tx->getEvents()[0]->getAfter();
+            });
+        self::assertSame([['id' => 9]], $seen);
+        self::assertSame([300, 400, 700], $this->writes());
+    }
+
+    public function testSystemDatabaseDoesNotIgnoreGrants(): void
+    {
+        $this->initial = new Checkpoint('source', 'mysql', 'log.1', 300, $this->initial->tables,
+            $this->initial->schemaMetadata, 0, historyDigest: $this->initial->historyDigest);
+        $this->store->initialize($this->initial, true);
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('无法判断 QUERY');
+        $this->consume([self::query(400, "GRANT SELECT ON test.t TO 'u'")]);
+    }
+
+    #[TestWith(['standalone', 'REPAIR TABLE t', '无法判断 QUERY'])]
+    #[TestWith(['standalone', 'FLUSH STATUS, UNKNOWN', '无法判断 QUERY'])]
+    #[TestWith(['standalone', 'SET @x=1', '无法判断 QUERY'])]
+    #[TestWith(['standalone', 'CREATE TEMPORARY TABLE tmp (id INT)', '无法判断 QUERY'])]
+    #[TestWith(['standalone', 'DROP TEMPORARY TABLE tmp', '无法判断 QUERY'])]
+    #[TestWith(['standalone', 'DROP TABLESPACE ts', '无法判断 QUERY'])]
+    #[TestWith(['standalone', 'DROP LOGFILE GROUP lg ENGINE=NDB', '无法判断 QUERY'])]
+    #[TestWith(['standalone', "GRANT SELECT ON test.t TO 'u'", '错误码 123', 123])]
+    #[TestWith(['xa', 'FLUSH PRIVILEGES', 'XA 分支'])]
+    #[TestWith(['ended', 'ANALYZE TABLE t', 'XA 分支'])]
     #[TestWith(['standalone', 'UNKNOWN', '无法判断 QUERY'])]
     #[TestWith(['ordinary', 'UNKNOWN', '无法判断 QUERY'])]
     #[TestWith(['xa', 'UNKNOWN', '无法判断 QUERY'])]
@@ -105,6 +162,18 @@ final class QueryRoutingTest extends SubscriptionTestCase
             });
         self::assertSame([], $this->store->pendingXa());
         self::assertSame([300, 900, 1000], $this->writes());
+    }
+
+    public function testMaintenanceCannotConfirmAnOpenTransaction(): void
+    {
+        $events = [self::query(400, 'BEGIN'), ...self::insert(500, 't', 7),
+            self::query(600, 'FLUSH STATUS'), self::query(700, 'COMMIT')];
+        $this->session->run($this->initial, $events, $this->store, function (Transaction $tx): void {
+            self::assertSame([300], $this->writes());
+            self::assertSame(700, $tx->getEndPosition());
+            self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
+        });
+        self::assertSame([300, 700], $this->writes());
     }
 
     public function testFilteredAndUnrelatedQueriesKeepBoundaries(): void

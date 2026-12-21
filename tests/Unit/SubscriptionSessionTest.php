@@ -48,6 +48,40 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         self::assertSame([300, 700], $this->writes());
     }
 
+    public function testReplayReusesTablesButIsolatesUnconfirmedDdl(): void
+    {
+        $this->session->run($this->initial, [self::query(300, 'CREATE TABLE t (id INT)')],
+            $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        $snapshot = $this->store->loadSnapshot();
+        $original = $snapshot->repository()->getTable('test', 't');
+        $events = [self::query(400, 'ALTER TABLE t ADD value INT'), self::query(500, 'DROP TABLE t')];
+        $failure = new RuntimeException('回调失败');
+        $seen = [];
+        foreach ([true, false] as $fail) {
+            $session = new SubscriptionSession();
+            try {
+                $session->run($snapshot, $events, $this->store,
+                    static function (Transaction $tx) use ($original, $fail, $failure, $session, &$seen): bool {
+                        $change = $tx->getEvents()[0]->getSchemaChanges()[0];
+                        self::assertSame($original, $change->beforeSchema);
+                        $seen[] = $change->afterSchema->getColumnNames();
+                        if ($fail) {
+                            throw $failure;
+                        }
+                        $session->stop();
+                        return false;
+                    });
+            } catch (RuntimeException $error) {
+                self::assertSame($failure, $error);
+                self::assertEquals($snapshot->checkpoint, $this->store->load());
+            }
+            self::assertSame(['id'], $snapshot->repository()->getTable('test', 't')->getColumnNames());
+        }
+        self::assertSame([['id', 'value'], ['id', 'value']], $seen);
+        self::assertSame([300, 400], $this->writes());
+        self::assertSame(['id', 'value'], array_column($this->store->load()->tables['t'], 'COLUMN_NAME'));
+    }
+
     public function testBatchSizeAndCleanEnd(): void
     {
         $events = (function () {

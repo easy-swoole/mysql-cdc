@@ -22,7 +22,7 @@ final class XaStore
 
     public static function create(PDO $db): void
     {
-        $db->exec('CREATE TABLE IF NOT EXISTS cdc_xa_transaction (
+        $db->exec('CREATE TABLE cdc_xa_transaction (
             xid TEXT PRIMARY KEY NOT NULL,
             prepare_gtid TEXT,
             binlog_file TEXT NOT NULL,

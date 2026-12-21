@@ -13,6 +13,19 @@ use EasySwoole\MysqlCdc\Schema\Parser\TypeParser;
 /** 在 MySQL 数据字典、快照数组和已解析的结构对象之间转换，不访问数据库。 */
 final class SnapshotCodec
 {
+    /** 首次采集也使用与 DDL 演进相同的二进制成员表示，保留其余字典字段。 */
+    public static function normalizeDictionaryColumn(array $row): array
+    {
+        // MySQL 8 的 COLUMNS 视图将 binary 的字符集和排序规则同时显示为 NULL。
+        if (($row['CHARACTER_SET_NAME'] ?? 'binary') === 'binary'
+            && ($row['COLLATION_NAME'] ?? 'binary') === 'binary'
+            && preg_match('/^(?:enum|set)\(/i', $row['COLUMN_TYPE'])) {
+            $row['CHARACTER_SET_NAME'] = $row['COLLATION_NAME'] = 'binary';
+            $row['COLUMN_TYPE'] = self::decodeColumn($row)->columnType->toColumnTypeString(binaryMembers: true);
+        }
+        return $row;
+    }
+
     public static function decodeColumn(array $row, bool $normalized = true): Column
     {
         $s = Lexer::scan($row['COLUMN_TYPE']);

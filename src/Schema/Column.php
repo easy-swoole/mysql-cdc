@@ -26,7 +26,7 @@ final class Column
     public function toArray(): array
     {
         return [
-            'COLUMN_NAME' => $this->name, 'COLUMN_TYPE' => $this->columnType->toColumnTypeString(),
+            'COLUMN_NAME' => $this->name, 'COLUMN_TYPE' => $this->columnType->toColumnTypeString($this->charset === 'binary'),
             'IS_NULLABLE' => $this->nullable ? 'YES' : 'NO', 'CHARACTER_SET_NAME' => $this->charset,
             'COLLATION_NAME' => $this->collation, 'EXTRA' => $this->attributes->extra(),
             'GENERATION_EXPRESSION' => $this->attributes->expression,

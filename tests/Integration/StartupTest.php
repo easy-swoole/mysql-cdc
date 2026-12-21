@@ -60,7 +60,7 @@ final class StartupTest extends MySqlTestCase
                     }
                     self::assertSame($before, $db->query('SELECT * FROM cdc_checkpoint')->fetch(PDO::FETCH_ASSOC));
                 }
-                $reset = $cdc->initialize(StartupMode::RESET);
+                $reset = $cdc->reset();
                 self::assertEquals($reset, $cdc->getCheckpoint());
                 self::assertSame($initial->serverUuid, $reset->serverUuid);
             }
@@ -87,7 +87,7 @@ final class StartupTest extends MySqlTestCase
             $before = $cdc->initialize();
             $this->config->setDatabase('missing_' . bin2hex(random_bytes(8)));
             try {
-                $cdc->initialize(StartupMode::RESET);
+                $cdc->reset();
                 self::fail('无法连接目标库时重置应失败');
             } catch (BootstrapException $error) {
                 self::assertNotNull($error->getPrevious());
@@ -111,7 +111,8 @@ final class StartupTest extends MySqlTestCase
                 try {
                     foreach ([$owner, $other] as $cdc) {
                         self::assertEquals($before, $cdc->getCheckpoint());
-                        $this->assertLocked(fn() => $cdc->events(StartupMode::RESET)->current());
+                        $this->assertLocked(fn() => $cdc->events()->current());
+                        $this->assertLocked(fn() => $cdc->reset());
                         $this->assertLocked(fn() => $cdc->initialize());
                         $this->assertLocked(fn() => $cdc->clear());
                     }

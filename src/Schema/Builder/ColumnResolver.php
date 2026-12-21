@@ -124,7 +124,9 @@ final class ColumnResolver
             $value = $member->value;
             if ($member->hexadecimal) {
                 $bytes = hex2bin(strlen($value) % 2 ? '0' . $value : $value);
-                if (in_array($charset, ['utf8', 'utf8mb3', 'utf8mb4'], true)) {
+                if ($charset === 'binary') {
+                    $value = $bytes;
+                } elseif (in_array($charset, ['utf8', 'utf8mb3', 'utf8mb4'], true)) {
                     // 与 MySQL 字典一致，只保留首个非法字节之前的完整字符。
                     $utf8 = '[\x00-\x7f]|[\xc2-\xdf][\x80-\xbf]'
                         . '|(?:\xe0[\xa0-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]|\xed[\x80-\x9f])[\x80-\xbf]';
@@ -140,7 +142,7 @@ final class ColumnResolver
                         ?? throw new SchemaException("无法转换枚举字符集：{$charset}");
                 }
             }
-            $values[] = rtrim($value, ' ');
+            $values[] = $charset === 'binary' ? $value : rtrim($value, ' ');
         }
         return $values;
     }

@@ -6,7 +6,6 @@ namespace EasySwoole\MysqlCdc\Binlog;
 
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
-use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
 use EasySwoole\MysqlCdc\SchemaChange;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
@@ -25,6 +24,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
 use EasySwoole\MysqlCdc\Schema\Statement\TableName;
 use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
 use EasySwoole\MysqlCdc\Schema\Table;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 
 /** @internal 快照只包含订阅库。以解析后的对象名界定范围，不能只看 QUERY 的默认库。 */
 final class SubscriptionSchema
@@ -32,9 +32,10 @@ final class SubscriptionSchema
     private readonly SchemaRepository $repository;
     private readonly SchemaContext $context;
 
-    public function __construct(Checkpoint $checkpoint)
+    public function __construct(StartupSnapshot $snapshot)
     {
-        $this->repository = SchemaRepository::fromCheckpoint($checkpoint);
+        $checkpoint = $snapshot->checkpoint;
+        $this->repository = $snapshot->repository();
         $this->context = new SchemaContext($checkpoint->database, $checkpoint->lowerCaseTableNames === 1);
     }
 
@@ -52,7 +53,8 @@ final class SubscriptionSchema
         if ($control !== null) {
             return $control;
         }
-        $statement = DdlParser::parseQuery($query->sql, $version, self::mode($query->sqlMode));
+        $statement = DdlParser::parseQuery($query->sql, $version, self::mode($query->sqlMode),
+            allowMaintenance: !$this->subscribed('mysql'));
         if ($statement === null) {
             return QueryKind::IGNORED;
         }

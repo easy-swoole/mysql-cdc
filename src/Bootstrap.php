@@ -20,16 +20,27 @@ use EasySwoole\Mysqli\Protocol\Connection;
 final class Bootstrap
 {
     public static function initialize(
-        Config $config, CheckpointStore $store, StartupMode $mode,
-        ?BinlogHistory $history = null,
-    ): Checkpoint {
+        Config $config, CheckpointStore $store, StartupMode $mode, ?BinlogHistory $history = null,
+    ): StartupSnapshot {
+        $snapshot = $store->loadSnapshot();
+        if ($snapshot === null && $mode === StartupMode::RESUME) {
+            throw new CheckpointException(CheckpointError::NOT_FOUND, '没有可恢复的订阅断点');
+        }
+        return self::start($config, $store, $snapshot, $history);
+    }
+
+    public static function reset(Config $config, CheckpointStore $store): Checkpoint
+    {
+        return self::start($config, $store, null, null, replace: true)->checkpoint;
+    }
+
+    private static function start(
+        Config $config, CheckpointStore $store, ?StartupSnapshot $snapshot, ?BinlogHistory $history, bool $replace = false,
+    ): StartupSnapshot {
         if ($config->getDatabase() === '') {
             throw new \InvalidArgumentException('请指定订阅的 database');
         }
-        $checkpoint = $mode === StartupMode::RESET ? null : $store->load();
-        if ($mode === StartupMode::RESUME && $checkpoint === null) {
-            throw new CheckpointException(CheckpointError::NOT_FOUND, '没有可恢复的订阅断点');
-        }
+        $checkpoint = $snapshot?->checkpoint;
         // 恢复时目标库可能已被删除，需要先重放 DROP DATABASE 及其后的日志。
         $database = $config->getDatabase();
         $config = clone $config;
@@ -69,7 +80,7 @@ final class Bootstrap
                         throw BinlogHistory::mismatch($checkpoint->file, $checkpoint->position);
                     }
                 }
-                return $checkpoint;
+                return $snapshot;
             }
 
             $sql = version_compare($source['version'], '8.4', '>=')
@@ -107,8 +118,7 @@ final class Bootstrap
         } finally {
             $connection->close();
         }
-        $store->initialize($checkpoint, $mode === StartupMode::RESET);
-        return $checkpoint;
+        return $store->initialize($checkpoint, $replace);
     }
 
     private static function source(Connection $connection, Config $config): array
@@ -173,7 +183,7 @@ final class Bootstrap
                 }
             }
             unset($row['TABLE_NAME'], $row['TABLE_COLLATION'], $row['ENGINE']);
-            $tables[$name][] = $row;
+            $tables[$name][] = SnapshotCodec::normalizeDictionaryColumn($row);
         }
         // COLUMN_KEY 无法表示联合主键顺序，也不能区分部分唯一索引与显式主键。
         $indexes = $connection->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
@@ -13,6 +14,7 @@ use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Tests\Support\OrdersSchema;
+use EasySwoole\MysqlCdc\Transaction;
 use InvalidArgumentException;
 use PDO;
 use PDOException;
@@ -146,34 +148,71 @@ final class CheckpointStoreTest extends TestCase
         $this->saveOrders();
         self::assertSame(550, $cdc->getCheckpoint()->position);
         $cdc->clear();
-        $cdc->clear();
         self::assertNull($cdc->getCheckpoint());
+        self::assertSame([], $cdc->getPendingXaTransactions());
         self::assertFileExists($this->path);
+        try {
+            $cdc->initialize(StartupMode::RESUME);
+            self::fail('清空后不能直接续读');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::NOT_FOUND, $error->reason);
+        }
     }
 
     public function testResetWriteFailurePreservesEntireCheckpoint(): void
     {
         $snapshot = $this->saveOrders();
         $store = new CheckpointStore($this->path);
+        $prepare = new Transaction(null, null, 1, 'source', 'binlog.000031', 550, 600, 123, [],
+            XaPhase::PREPARE, "X'61',X'',1");
+        $store->advance($prepare, 'binlog.000031', 550, 0, hash('sha256', 'prepare'));
         $before = $store->load();
+        $pending = $store->pendingXa();
+        self::assertCount(1, $pending);
         $db = new PDO('sqlite:' . $this->path);
         self::assertSame('wal', $db->query('PRAGMA journal_mode')->fetchColumn());
-        $db->exec("CREATE TRIGGER fail_reset AFTER INSERT ON cdc_checkpoint
-            BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END");
         $replacement = new Checkpoint(
             'new', 'shop', 'binlog.000099', 700, $snapshot['tables'], $snapshot['metadata'], 1, 123, 456, 444, hash('sha256', 'replacement'),
         );
+        // 已重建三张表并写入新位点后，在写入列定义时触发 JSON 编码失败。
+        $columns = $snapshot['tables'];
+        $columns['orders'][0]['GENERATION_EXPRESSION'] = "\xff";
         try {
-            $store->initialize($replacement, true);
+            $store->initialize(new Checkpoint('new', 'shop', 'binlog.000099', 700, $columns,
+                $snapshot['metadata'], 1, historyDigest: $replacement->historyDigest), true);
             self::fail('重置不应成功');
         } catch (CheckpointException $error) {
-            self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
-            self::assertStringContainsString('模拟写入失败', $error->getMessage());
+            self::assertInstanceOf(\JsonException::class, $error->getPrevious());
         }
+        $store->close();
         self::assertEquals($before, $store->load());
-        $db->exec('DROP TRIGGER fail_reset');
+        self::assertSame($pending, $store->pendingXa());
         $store->initialize($replacement, true);
         self::assertEquals($replacement, $store->load());
+        self::assertSame([], $store->pendingXa());
+    }
+
+    public function testIncompatibleVersionIsOnlyRebuiltOnReset(): void
+    {
+        $this->saveOrders();
+        $store = new CheckpointStore($this->path);
+        $replacement = $store->load();
+        $db = new PDO('sqlite:' . $this->path);
+        $db->exec("UPDATE cdc_checkpoint SET schema_json = '{\"version\":4}'");
+        $db->exec('ALTER TABLE cdc_checkpoint RENAME COLUMN history_digest TO legacy_digest');
+        $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop']));
+        foreach (StartupMode::cases() as $mode) {
+            try {
+                $cdc->initialize($mode);
+                self::fail('不兼容的版本不能续读');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::INVALID_SCHEMA, $error->reason);
+            }
+            self::assertSame($replacement->historyDigest, $db->query('SELECT legacy_digest FROM cdc_checkpoint')->fetchColumn());
+        }
+        $store->initialize($replacement, true);
+        self::assertEquals($replacement, $cdc->getCheckpoint());
+        self::assertNotContains('legacy_digest', $db->query('PRAGMA table_info(cdc_checkpoint)')->fetchAll(PDO::FETCH_COLUMN, 1));
     }
 
     public function testInvalidSnapshotCannotBePublishedOrRestored(): void

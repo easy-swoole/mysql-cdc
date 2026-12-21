@@ -2,11 +2,13 @@
 
 **开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php)
 
-> 本文描述 `323baf5` 之后的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
+> 本文描述以 `24466df` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
 
 一次订阅对应一个源实例、一个数据库和一个本地 SQLite 文件。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
 **恢复的基本要求**是从上一次本地提交继续时，能解释下一条日志，也能完成所有已经读过但尚未结束的 XA 分支。为此，位点、有序表结构和待决 XA 必须一起恢复。
+
+调用契约见 [RFC 第 1 节](RFC.md#scope)。公开入口负责参数类型、协议范围和订阅互斥。组件不推测调用意图，不为错误顺序补做操作，也不为内部类的任意组合维护兼容行为。数据完整性检查覆盖实际的源端事件和本地恢复状态。
 
 ## 1. 从复制流到业务回调
 
@@ -26,12 +28,16 @@ flowchart TD
 
 | 入口 | 使用者得到什么 | 何时更新 SQLite |
 |---|---|---|
-| `initialize()` | 经校验的起点和对应结构，返回后释放锁 | 首次采集或 RESET 成功后 |
+| `initialize()` | 经校验的起点和对应结构，返回后释放锁 | 首次采集成功后 |
+| `reset()` | 独立采集并返回新断点，释放锁 | 新起点验证成功后原子重建订阅 |
+| `clear()` | 仅清空本地订阅 | 在同一事务内移除三张 CDC 表 |
 | `events()` | 实例级原始事件，含其他库、控制事件及校验码 | 可建立起点，迭代不确认进度 |
 | `rows()` | 订阅库的具名行，可能来自最终回滚的事务 | 同上，DDL 仅在本次迭代内演进 |
 | `subscribe($callback)` | 按结束段顺序交付的 `Transaction`，内含有序业务 `Event` | 业务确认、XA 各阶段、空事务刷新和已验证的轮转 |
 
 [协议适配层](src/Protocol/ReplicationConnection.php) 复用 mysqli 的连接、认证、TLS、网络压缩和报文读取。CDC 自己负责复制命令、校验码、事件解析、事务和恢复。采集连接只在启动阶段使用，日常应用 DDL 无需额外的 MySQL 连接。
+
+四个启动入口共享 AUTO 和 RESUME。重置只通过独立的管理方法执行。`stop()` 仅向当前 `subscribe()` 会话发出停止请求。原始事件和具名行由调用方结束迭代并释放生成器。各入口的起点和副作用见 [RFC 启动与清空](RFC.md#startup)。
 
 ### 并发边界
 
@@ -45,12 +51,13 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A{"启动模式"} -->|RESET| B["采集前取得 P0"]
-    A -->|AUTO 或 RESUME| C{"本地断点"}
+    A{"入口"} -->|reset| B["采集前取得 P0"]
+    A -->|clear| L["本地事务移除 CDC 表后返回"]
+    A -->|初始化或消费| C{"本地断点"}
     C -->|无且 AUTO| B
     C -->|无且 RESUME| N["NOT_FOUND"]
     C -->|损坏或版本不兼容| X["停止，保留本地状态"]
-    C -->|存在| D["核对源、库名、大小写模式<br/>文件及位置"]
+    C -->|当前格式且结构有效| D["核对源、库名、大小写模式<br/>文件及位置"]
     B --> E["按配置检查 XA 和外键<br/>读取元数据后取得 P1"]
     E --> F{"同一文件且未回退<br/>窗口内事件均安全？"}
     F -->|否| X
@@ -58,10 +65,15 @@ flowchart TD
     D -->|不一致| X
     D -->|一致| H{"断点文件前缀与摘要一致？"}
     H -->|否| X
-    H -->|是| I["从断点加载历史结构"]
-    G --> J["返回起点或进入复制流"]
+    H -->|是| I["复用已校验的历史结构"]
+    G -->|采集或写入失败| X
+    G -->|成功| J["返回起点或进入复制流"]
     I --> J
 ```
+
+### 一次启动只解析一次快照
+
+[CheckpointStore](src/Storage/CheckpointStore.php) 读取或准备发布断点时构建 [SchemaRepository](src/Schema/SchemaRepository.php)。[启动快照](src/StartupSnapshot.php)把位点与这份已验证的结构一起传递给解码器。每次重放独立复制库表映射，复用不可变的表和列对象。失败重试不会沿用上一次尚未确认的 DDL。对外仍返回只读的 `Checkpoint`。独立查询与下一次订阅各自读取当时的已提交状态，不在会话间缓存结构。
 
 ### 为什么保存 P0
 
@@ -69,7 +81,7 @@ flowchart TD
 
 若 P0 至 P1 只有可识别的普通 ROW 事务，窗口内表结构未改变。保存 P0 可以交付采集期间的写入。保存 P1 会漏掉这些写入。[BinlogHistory](src/Binlog/BinlogHistory.php) 对整个实例的窗口做保守判断，遇到 DDL、XA、未知事件、跨文件或回退就停止此次采集。失败后需重新尝试。
 
-两个可选检查均默认关闭，只在首次采集和 RESET 时执行。
+两个可选检查均默认关闭，只在首次采集和 `reset()` 时执行。
 
 - `setCheckPendingXa(true)` 执行实例级 `XA RECOVER`，需要 `XA_RECOVER_ADMIN`。任一库存在待决分支就拒绝采集。关闭时若准备段早于起点，后续遇到未知结束段会停止。
 - `setCheckCascadingForeignKeys(true)` 拒绝目标库已有的 CASCADE、SET NULL 外键。检查不覆盖以后新增的外键，组件不合成源端没有记录的级联行。
@@ -99,7 +111,7 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 
 心跳到达时才检查无进展时长。若心跳间隔稳定为 H，检测通常发生在 `timeout` 到 `timeout + H` 之间，网络延迟和协程调度可能继续推迟检测。无报文到达时走单次读取超时。两种超时均不推进断点，具体时序见 [S30](RFC.md#heartbeat-cases)。
 
-首次 AUTO 或 RESET 直接进入订阅时，临时连接读到 P1，正式连接再次校验到 P0。两次扫描覆盖的公共前缀约为 `P0 - 4` 字节，详见 [V01](RFC.md#capacity)。如果将来复用同一连接，需要保留 P0 到 P1 的完整事件并从 P0 交付，不能直接从 P1 开始。
+首次 AUTO 直接订阅，或 `reset()` 后立即续读时，临时连接读到 P1，正式连接再次校验到 P0。两次扫描覆盖的公共前缀约为 `P0 - 4` 字节，详见 [V01](RFC.md#capacity)。如果将来复用同一连接，需要保留 P0 到 P1 的完整事件并从 P0 交付，不能直接从 P1 开始。
 
 ### 文件轮转
 
@@ -115,7 +127,7 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 
 ```mermaid
 flowchart TD
-    A["从断点还原 SchemaRepository"] --> B{"下一事件"}
+    A["从启动快照取得独立的库表映射"] --> B{"下一事件"}
     B -->|相关 DDL| C["结合版本、SQL_MODE<br/>和默认库解析语句"]
     C --> D["整条语句成功后更新内存结构<br/>生成 SchemaChange"]
     D --> E["加入当前事务或单独交付 DDL"]
@@ -133,17 +145,7 @@ flowchart TD
 
 [DdlParser](src/Schema/Parser/DdlParser.php) 负责语法，[SchemaRepository](src/Schema/SchemaRepository.php) 负责按序演进结构。[SchemaDecoder](src/Binlog/SchemaDecoder.php) 把当前表定义绑定到语句使用的 table_id。语句结束及轮转时清除映射，已演进的结构继续保留。独立 DDL 在 QUERY 结束时交付，事务内的 `CREATE TABLE ... SELECT` 等到事务结束才一起确认。
 
-**同类型列重排示例**　假设用户停订时保存了 V1，之后源端已演进到 V3。下表列出恢复时每一步的解释。
-
-| 日志顺序 | 当前有序列 | 事件内容 | 预期结果 |
-|---|---|---|---|
-| 1 | V1 · id, a, b | INSERT 值为 1, 10, 20 | id=1，a=10，b=20 |
-| 2 | V1 → V2 | MODIFY b INT AFTER id | 确认后保存 id, b, a |
-| 3 | V2 · id, b, a | UPDATE 后镜像为 1, 21, 10 | b=21，a=10 |
-| 4 | V2 → V3 | RENAME COLUMN a TO amount | 确认后保存 id, b, amount |
-| 5 | V3 · id, b, amount | INSERT 值为 2, 30, 40 | b=30，amount=40 |
-
-若步骤 2 的回调失败，磁盘仍为 V1，重启重放这条 ALTER。若步骤 2 已确认，直接从 V2 解释步骤 3。只保留最后确认的结构即可续读，无需查询源库最新表定义。MINIMAL 缺少列名时，列数和类型相同也无法独立证明列序正确。
+MINIMAL 缺少列名时，列数和类型相同也无法独立证明列序正确。发生 DDL 时，只有回调成功且 SQLite 提交后，新的列序才成为恢复依据。逐笔输入、列值和重试预期见 [RFC 停机改表示例](RFC.md#ddl-examples)。
 
 [Layout](src/Binlog/Field/Layout.php) 在 FULL 提供列名、ENUM 或 SET 成员时额外核对，具名行使用历史定义中的成员。部分字符集转换需要 iconv。稀疏行按原列序号读取，缺列不占键，SQL NULL 保留键。行镜像策略见 [RFC 的支持范围](RFC.md#scope)。
 
@@ -176,6 +178,10 @@ flowchart TD
 - **已知无影响的语句** 按顶层对象识别，包括视图、存储过程、函数、触发器、事件和空间参考系的定义，以及被源版本条件排除的整条语句。无需执行或解析过程体内的 SQL。独立语句可按空事务确认，普通事务内忽略一条语句不能触发确认。XA 分支中只放行符合当前阶段的 XA 控制和保存点操作。
 - **无法确定影响的语句** 在独立 QUERY、普通事务和 XA 中均抛 `BinlogException`。已知但不支持的语句形式 DML 同样停止。错误应包含文件、位置和原因。任何分类都不能绕过当前阶段的限制，例如 XA END 后不得用无关语句替代准备或结束事件。
 
+**运维语句的分类。** 先检查源端错误码，再用与 DDL 相同的词法规则识别顶层语句。业务库允许忽略账号和角色管理、授权与撤权、`SET DEFAULT ROLE`、`ANALYZE TABLE`、`OPTIMIZE TABLE`、`CREATE AGGREGATE FUNCTION` 和 [S35](RFC.md#query-cases) 列出的 FLUSH 子项。逐项检查组合刷新命令，不能仅凭 SET 或 FLUSH 放行。订阅 `mysql` 系统库时不适用这组规则。`REPAIR TABLE`、临时表、表空间和日志文件组仍停止。忽略的语句沿用空事务和 XA 阶段检查，不直接写断点。
+
+保存点按实际 QUERY 分类。带注释的客户端 SQL 先按 [S38](RFC.md#savepoint-samples) 对照服务端日志，未识别的写法继续停止，避免将局部回滚当作整笔回滚。
+
 `subscribe()` 检查 QUERY 语义和事务阶段。`rows()` 也检查 QUERY 语义，但不组装事务。`events()` 继续提供原始事件。首次采集期间仍使用第 2 节更严格的窗口检查。具体输入与预期见 [S35](RFC.md#query-cases)。
 
 ### 字段值与成员校验
@@ -189,9 +195,11 @@ FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码�
 | MySQL 列字符集 | 解释 FULL 成员字节的方式 |
 |---|---|
 | `utf8`、`utf8mb3`、`utf8mb4`、`ascii` | 直接与历史成员比较，兼容旧快照的 utf8 名称 |
-| `binary` | 按字节比较 |
+| `binary` | 十六进制成员直接还原为原始字节，按字节和顺序比较，不转码 |
 | `utf16`、`utf16le`、`utf32`、`ucs2` | 依次使用 `UTF-16BE`、`UTF-16LE`、`UTF-32BE`、`UCS-2BE` |
 | `latin1`、`ujis`、`koi8r`、`koi8u` | 依次使用 `Windows-1252`、`EUC-JP`、`KOI8-R`、`KOI8-U` |
+
+`binary` 的 ENUM、SET 成员在内存中保留字节。导出列定义时将成员写成 `X'...'`，例如 `enum(X'61',X'e9')`。这样 SQLite 的 JSON 结构和 XA 的列快照可以无损往返，避免把 `e9` 当作 UTF-8 字符。首次采集时，[MySQL 8.0](https://github.com/mysql/mysql-server/blob/8.0/sql/dd/impl/system_views/columns.cc#L67-L100) 和 [MySQL 8.4](https://github.com/mysql/mysql-server/blob/8.4/sql/dd/impl/system_views/columns.cc#L67-L100) 的字典视图会将二进制 ENUM、SET 的字符集和排序规则同时置为 NULL。仅针对这两种类型，在写入前恢复 `binary` 标识并规范化成员。恢复时共用类型解析器，行值仍返回原始字节。验收见 [S37](RFC.md#binary-members)。
 
 其余字符集只有在能确认编码对应关系时才转换。若平台缺少所需转换能力、输入字节非法或转换后成员的顺序和值不符，抛 `BinlogException`。禁止忽略非法字节、近似替换或回退到原始字节比较。`Charset::DEFAULTS` 能推导默认排序规则，不代表当前平台能转换该字符集。MINIMAL 不含成员定义时直接按历史定义解码，普通文本字段保留原始字节。字节对照见 [S29](RFC.md#charset-cases)。
 
@@ -207,7 +215,7 @@ FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码�
 |---|---|---|
 | CREATE / ALTER DATABASE | 均为 `null` | 空列表 |
 | DROP DATABASE | 均为 `null`，与表数量无关 | 每张原表一项，保留删除前结构 |
-| 单表 CREATE、ALTER、TRUNCATE | 表名及操作后结构。改名取新名 | 一项，含适用的前后结构 |
+| 单表 CREATE、ALTER、TRUNCATE 和单对 RENAME TABLE | 表名及操作后结构。改名取新名 | 一项，含适用的前后结构 |
 | 单表 DROP TABLE | 原表名和删除前结构，原表不存在时无结构 | 一项，删除后的表名和结构为空 |
 | 多表 DROP TABLE、多个改名对、EXCHANGE PARTITION | 均为 `null`，即使过滤后只剩一项 | 按语句顺序列出涉及的订阅表或改名对 |
 
@@ -215,7 +223,7 @@ FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码�
 
 [PartitionParser](src/Schema/Parser/PartitionParser.php) 保存分区名和交换表名。[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 分别按 QUERY 默认库补全两端库名，判定订阅范围。双方都在订阅库内时，必须能从历史快照取得两张表。单独使用 SchemaRepository 演进列定义时，交换不改变列结构，无需加载另一张表。
 
-例如 `ALTER TABLE shop.orders EXCHANGE PARTITION p0 WITH TABLE staging` 的默认库为 shop。交付的一条 DDL 通过 `getSql()` 保留原文，`getTable()` 为 `null`。调用 `getSchemaChanges()` 得到两个 [SchemaChange](src/SchemaChange.php)，依次为 `shop.orders` 和 `shop.staging`。第一项的 `partition` 为 `'p0'`，第二项为 `null`。分区标识符去掉 SQL 引号后保留日志中的大小写，`lower_case_table_names=1` 只对这里的库表名做折叠。两张表各自的前后结构相同，确认时无需重写表定义。
+分区标识符去掉 SQL 引号后保留大小写，`lower_case_table_names=1` 只折叠库表名。结构未变时无需重写表定义。交换前后的具体行值和事件字段见 [RFC 分区示例](RFC.md#ddl-examples)。
 
 ```mermaid
 flowchart TD
@@ -297,7 +305,7 @@ flowchart TD
 ```
 
 - 两种最终结果执行相同的行镜像检查和确认规则。遇到未知事务边界、无法安全处理的结构变化或镜像校验失败时停止。独立 XA 结束段缺失准备记录时不能当成空分支。
-- 回调期间持有订阅锁，不持有 SQLite 写事务。回调内读取的是上次已提交的断点。正常返回包括直接 `return` 和返回 `false`，都允许确认。需要拒绝确认时抛异常。回调不能返回生成器，也不应把尚未完成的工作交给其他协程后立即返回。
+- 回调期间持有订阅锁，不持有 SQLite 写事务。回调内读取的是上次已提交的断点。订阅层只同步调用一次回调，忽略返回值。抛异常会中断交付，正常返回后写入确认。异步工作由调用方负责，见 [RFC 确认规则](RFC.md#rollback)。
 - 有事件的事务在回调成功后立即确认。两阶段 XA 只在结束段确认时删除准备段。外库 XA 也保存空的准备记录，以便识别结束段。
 - 普通空事务只在内存保留最后一笔，累计 1,000 笔或首笔等待满 1 秒后在事件或心跳上刷新。也可合并到下一次立即确认或已验证的轮转。用完整事务结束时冻结的摘要，不能混入下一事务的部分字节。
 - 回调中调用 `stop()` 后正常返回会先确认本笔。其他协程请求停止时，下一次处理事件可退出，正常退出会刷新已完成的空事务，丢弃尚未交付的部分。停止不会抢占执行中的回调。
@@ -343,7 +351,7 @@ $cdc->subscribe(function (Transaction $tx) use ($sync) {
 | `cdc_schema` | 每表一行，有序列定义、索引和解码元数据 | 初始化、重置及受影响的 DDL。普通 DML 不重写 |
 | `cdc_xa_transaction` | 每个待决分支一行，准备段 GTID、位点、版本头、校验摘要和二进制载荷 | 两阶段 PREPARE 插入，结束段确认时删除 |
 
-断点格式为 v5，XA 载荷格式为 v1。旧断点缺少历史摘要，拒绝直接续读。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
+断点格式为 v5，XA 载荷格式为 v1。只读取当前格式，版本不兼容时停止，不补列或迁移历史记录。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
 
 | 中断时刻 | 下次恢复会发生什么 |
 |---|---|
@@ -355,7 +363,7 @@ $cdc->subscribe(function (Transaction $tx) use ($sync) {
 
 本地提交与外部业务写入没有共同事务。下游可在自己的业务事务中同时登记结束段 GTID 和处理结果。匿名事务可在同一连续日志历史内用源 UUID、文件名和结束位置识别。源端重建或显式重置后，需要重新核实去重范围。
 
-**破坏性操作**　`clear()` 不连接 MySQL，清空三表记录并保留数据库和锁文件。成功的 RESET 以新快照替换旧状态，也会清空本地待决 XA。当前没有额外的本地待决保护。出现缺失日志、缺少准备段或磁盘故障时，应保留恢复现场，按 [RFC 故障定位](RFC.md#diagnosis) 排查。
+**重置与清空。** `reset()` 跳过旧快照解码，先在源端采集并验证新起点。随后在一个 SQLite 事务内移除三张 CDC 表、按当前格式建表并写入新快照。任何一步失败都保留原状态。`clear()` 只执行本地移除，保留数据库文件和锁文件。两者均不检查本地待决数。源端 `XA RECOVER` 仅用于判断新起点能否安全采集。详见 [RFC 管理操作](RFC.md#startup)。
 
 ## 6. 资源边界
 

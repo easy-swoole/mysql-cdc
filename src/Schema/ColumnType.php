@@ -52,12 +52,17 @@ final class ColumnType
         return $this->base->isCharacter();
     }
 
-    public function toColumnTypeString(): string
+    public function toColumnTypeString(bool $binaryMembers = false): string
     {
         $type = $this->base->value;
         if ($this->members) {
             $values = [];
             foreach ($this->members as $value) {
+                if ($binaryMembers) {
+                    // 列定义写入 JSON 时不能假定成员是合法的 UTF-8。
+                    $values[] = "X'" . bin2hex($value) . "'";
+                    continue;
+                }
                 $values[] = "'" . strtr($value, [
                     "'" => "''", "\\" => "\\\\", "\n" => "\\n", "\r" => "\\r", "\0" => "\\0",
                 ]) . "'";

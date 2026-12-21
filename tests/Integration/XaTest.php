@@ -431,6 +431,27 @@ PHP;
         });
     }
 
+    public function testResetDiscardsLocalPrepareAndStartsAtNewPosition(): void
+    {
+        $this->config->setCheckPendingXa(true);
+        $this->runXa(function (): void {
+            $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2,NULL)");
+            self::assertSame(2, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            $this->resolve($this->a, true);
+            self::assertSame([$this->a], $this->savedIds());
+
+            // 源端已提交，本地还没读到结束段。显式重置放弃这段积压。
+            $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
+            $start = $this->cdc->reset();
+            self::assertEquals($start, $this->cdc->getCheckpoint());
+            self::assertSame([], $this->cdc->getPendingXaTransactions());
+            $this->sql->query("INSERT INTO {$this->table} VALUES (4,NULL)");
+            self::assertSame(4, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+        });
+    }
+
     public function testPendingXaCheckProtectsFreshStartAndResetOnly(): void
     {
         $this->config->setCheckPendingXa(true);
@@ -450,7 +471,7 @@ PHP;
             self::assertSame(3, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
             $saved = $this->cdc->getCheckpoint();
             try {
-                $this->cdc->initialize(StartupMode::RESET);
+                $this->cdc->reset();
                 self::fail('存在待决 XA 时不能重置');
             } catch (BootstrapException $error) {
                 self::assertStringContainsString('待决 XA', $error->getMessage());

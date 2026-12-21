@@ -31,11 +31,14 @@ final class SubscriptionSession
     }
 
     /** @param iterable<Event> $events */
-    public function run(Checkpoint $checkpoint, iterable $events, CheckpointStore $store, callable $callback): void
-    {
+    public function run(
+        Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, callable $callback,
+    ): void {
         if ($this->stopping) {
             return;
         }
+        $snapshot = StartupSnapshot::from($checkpoint);
+        $checkpoint = $snapshot->checkpoint;
         $history = $this->history;
         $file = $checkpoint->file;
         $confirmedDigest = null;
@@ -44,7 +47,7 @@ final class SubscriptionSession
         $confirmed = null;
         $count = 0;
         $deadline = 0;
-        foreach ((new SchemaDecoder($checkpoint))->stream($history->track($checkpoint, $events)) as $item) {
+        foreach ((new SchemaDecoder($snapshot))->stream($history->track($checkpoint, $events)) as $item) {
             if ($this->stopping) {
                 break;
             }
@@ -107,9 +110,7 @@ final class SubscriptionSession
             }
         }
         if ($tx->xaPhase !== XaPhase::PREPARE && $tx->getEvents()) {
-            if ($callback($tx) instanceof \Generator) {
-                throw new \LogicException('订阅回调必须同步完成，不能返回生成器');
-            }
+            $callback($tx);
         }
         return $tx;
     }

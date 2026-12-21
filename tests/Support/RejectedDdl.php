@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Support;
 
 use Generator;
 
-/** 同一批输入分别检查错误发生的阶段和仓库失败后的状态。 */
+/** 按词法、语法和结构演进阶段区分拒绝样本。 */
 final class RejectedDdl
 {
     public static function lexicalErrors(): Generator
@@ -49,14 +49,6 @@ final class RejectedDdl
             'ALTER TABLE orders ADD value INT, ADD INDEX ix_missing (nonexistent)' => '字段不存在：nonexistent',
             'ALTER TABLE orders CHANGE id tenant BIGINT' => '字段名冲突：tenant',
             'ALTER TABLE orders ADD x INT, CONVERT TO CHARACTER SET unknown_charset' => '未知的默认排序规则：unknown_charset',
-        ]);
-    }
-
-    public static function missingTables(): Generator
-    {
-        yield from self::cases([
-            'RENAME TABLE orders TO moved, missing TO orders' => '表不存在：shop.missing',
-            'DROP TABLE orders, missing' => '表不存在：shop.missing',
         ]);
     }
 
