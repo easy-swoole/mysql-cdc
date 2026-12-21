@@ -2,7 +2,7 @@
 
 **开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php)
 
-> 本文描述以 `c006f00` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
+> 本文描述以 `67d1f5c` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
 
 一次订阅对应一个源实例、一个数据库和一个本地 SQLite 文件。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
@@ -202,11 +202,18 @@ flowchart TD
 - **已知无影响的语句** 按顶层对象识别，包括视图、存储过程、函数、触发器、事件和空间参考系的定义，以及被源版本条件排除的整条语句。无需执行或解析过程体内的 SQL。独立语句可按空事务确认，普通事务内忽略一条语句不能触发确认。XA 分支中只放行符合当前阶段的 XA 控制和保存点操作。
 - **无法确定影响的语句** 在独立 QUERY、普通事务和 XA 中均抛 `BinlogException`。已知但不支持的语句形式 DML 同样停止。错误应包含文件、位置和原因。任何分类都不能绕过当前阶段的限制，例如 XA END 后不得用无关语句替代准备或结束事件。
 
-**运维语句的分类。** 先检查源端错误码，再用与 DDL 相同的词法规则识别顶层语句。业务库允许忽略账号和角色管理、授权与撤权、`SET DEFAULT ROLE`、`ANALYZE TABLE`、`OPTIMIZE TABLE`、`CREATE AGGREGATE FUNCTION` 和 [S35](RFC.md#query-cases) 列出的 FLUSH 子项。逐项检查组合刷新命令，不能仅凭 SET 或 FLUSH 放行。订阅 `mysql` 系统库时不适用这组规则。`REPAIR TABLE`、临时表、表空间和日志文件组仍停止。忽略的语句沿用空事务和 XA 阶段检查，不直接写断点。
+**运维语句的分类。** 先检查源端错误码，再用与 DDL 相同的词法规则识别顶层语句。业务库允许忽略账号和角色管理、授权与撤权、`SET DEFAULT ROLE`、`ANALYZE TABLE`、`OPTIMIZE TABLE`、`CREATE AGGREGATE FUNCTION` 和 [S35](RFC.md#query-cases) 列出的 FLUSH 子项。`FLUSH TABLE` 和 `FLUSH TABLES` 共用表名列表分支。普通刷新选项单独逐项检查，不能仅凭 SET 或 FLUSH 放行。订阅 `mysql` 系统库时不适用这组规则。`REPAIR TABLE`、临时表、表空间和日志文件组仍停止。忽略的语句沿用空事务和 XA 阶段检查，不直接写断点。
 
-保存点按实际 QUERY 分类。带注释的客户端 SQL 先按 [S38](RFC.md#savepoint-samples) 对照服务端日志，未识别的写法继续停止，避免将局部回滚当作整笔回滚。
+保存点按实际 QUERY 分类。[S38](RFC.md#savepoint-samples) 两版本样本均只保留标准化的 SAVEPOINT，未识别的写法继续停止，避免将局部回滚当作整笔回滚。
 
-`subscribe()` 检查 QUERY 语义和事务阶段。`rows()` 也检查 QUERY 语义，但不组装事务。`events()` 继续提供原始事件。首次采集期间仍使用第 2 节更严格的窗口检查。具体输入与预期见 [S35](RFC.md#query-cases)。
+| 检查或处理 | `events()` | `rows()` | `subscribe()` |
+|---|---|---|---|
+| 物理事件连续性 | 是 | 是 | 是 |
+| QUERY 分类、XA 命令格式与分支标识 | 否 | 是 | 是 |
+| 历史结构演进和具名行 | 否 | 是 | 是 |
+| 事务阶段检查、待决 XA 恢复与消费确认 | 否 | 否 | 是 |
+
+例如 `rows()` 遇到无法解析分支标识的 XA QUERY 会停止。判断 XA END 是否匹配当前分支则属于事务组装。首次采集期间仍使用第 2 节更严格的窗口检查。具体输入与预期见 [S35](RFC.md#query-cases)。
 
 ### 字段值与成员校验
 
@@ -224,6 +231,8 @@ FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码�
 | `latin1`、`ujis`、`koi8r`、`koi8u` | 依次使用 `Windows-1252`、`EUC-JP`、`KOI8-R`、`KOI8-U` |
 
 `binary` 的 ENUM、SET 成员在内存中保留字节。导出列定义时将成员写成 `X'...'`，例如 `enum(X'61',X'e9')`。这样 SQLite 的 JSON 结构和 XA 的列快照可以无损往返，避免把 `e9` 当作 UTF-8 字符。首次采集时，[MySQL 8.0](https://github.com/mysql/mysql-server/blob/8.0/sql/dd/impl/system_views/columns.cc#L67-L100) 和 [MySQL 8.4](https://github.com/mysql/mysql-server/blob/8.4/sql/dd/impl/system_views/columns.cc#L67-L100) 的字典视图会将二进制 ENUM、SET 的字符集和排序规则同时置为 NULL。仅针对这两种类型，在写入前恢复 `binary` 标识并规范化成员。恢复时共用类型解析器，行值仍返回原始字节。验收见 [S37](RFC.md#binary-members)。
+
+首次采集分别核对 ENUM 和 SET 字典表示，不假定两种类型以相同方式输出非 UTF-8 字节。执行 `CONVERT TO CHARACTER SET binary` 时要区分内存中的文本和列的原始字节，按转换前的列字符集恢复成员。已是 binary 的成员不变。UTF-8 成员沿用自身字节。已知单字节编码及定长或显式字节序的 Unicode 编码通过反向编码并回读核对文本。对 cp932、sjis、gbk 等未建立唯一反向映射的多字节字符集，仍支持原有的成员解码，但转换为 binary 时停止。缺少编码映射或回读与原文不一致时同样停止。必须在发布结构前验证转换，不能依赖 FULL 提供的可选元数据。验收见 [S45](RFC.md#binary-convert)。
 
 其余字符集只有在能确认编码对应关系时才转换。若平台缺少所需转换能力、输入字节非法或转换后成员的顺序和值不符，抛 `BinlogException`。禁止忽略非法字节、近似替换或回退到原始字节比较。`Charset::DEFAULTS` 能推导默认排序规则，不代表当前平台能转换该字符集。MINIMAL 不含成员定义时直接按历史定义解码，普通文本字段保留原始字节。字节对照见 [S29](RFC.md#charset-cases)。
 
@@ -243,7 +252,7 @@ FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码�
 | 单表 DROP TABLE | 原表名和删除前结构，原表不存在时无结构 | 一项，删除后的表名和结构为空 |
 | 多表 DROP TABLE、多个改名对、EXCHANGE PARTITION | 均为 `null`，即使过滤后只剩一项 | 按语句顺序列出涉及的订阅表或改名对 |
 
-`Event::$databaseCollation` 用于本地持久化，按内部属性处理。库级操作仍应交付原始 SQL。CDC 在处理数据库选项时只演进影响后续表定义的默认值，识别 ENCRYPTION 不代表需要保存加密配置。判断省略库名时要结合后续选项语法，保留实际名为 `encryption` 的库。省略库名的日志形式见 [S33](RFC.md#database-options)，仍待采样。
+`Event::$databaseCollation` 用于本地持久化，按内部属性处理。库级操作仍应交付原始 SQL。CDC 在处理数据库选项时只演进影响后续表定义的默认值，识别 ENCRYPTION 不代表需要保存加密配置。判断省略库名时要结合后续选项语法，保留实际名为 `encryption` 的库。省略库名的日志形式见 [S33](RFC.md#database-options)，两版本的 DEFAULT 写法均保留原文。
 
 [PartitionParser](src/Schema/Parser/PartitionParser.php) 保存分区名和交换表名。[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 分别按 QUERY 默认库补全两端库名，判定订阅范围。双方都在订阅库内时，必须能从历史快照取得两张表。单独使用 SchemaRepository 演进列定义时，交换不改变列结构，无需加载另一张表。
 
@@ -299,7 +308,7 @@ enum TransactionStatus: string
 
 状态描述日志段的结束方式。非事务表的修改可能在回滚后仍生效，也可能出现在独立的日志段。调用方可从 DML 事件的 `getSchema()->engine` 读取当时的引擎。CDC 不按引擎删行、不交换前后镜像、不生成反向 DML，也不拼接独立的日志段。源端未记录的回滚无法交付。语句结束、心跳、XA END 和回滚到保存点均不代表最终结果。
 
-混合引擎事务的验证要分别保存源表最终行、实际日志组和 CDC 回调三份结果。对照每组的错误码、GTID、XA 标识和结束位点，不能仅从客户端发出的 ROLLBACK 推断回调次数。离线验证与实机采样分别见 [S21 至 S24](RFC.md#rollback-cases) 和 [S36](RFC.md#engine-cases)。
+混合引擎事务的验证要分别保存源表最终行、实际日志组和 CDC 回调三份结果。对照每组的错误码、GTID、XA 标识和结束位点，不能仅从客户端发出的 ROLLBACK 推断回调次数。两个版本的 MyISAM 样本在 XA ROLLBACK 后均留下普通 COMMIT 组，按日志交付 COMMITTED，不追加 XA 回滚回调。离线验证与实机采样分别见 [S21 至 S24](RFC.md#rollback-cases) 和 [S36](RFC.md#engine-cases)。
 
 ### 如何区分两条 XA 回滚路径
 

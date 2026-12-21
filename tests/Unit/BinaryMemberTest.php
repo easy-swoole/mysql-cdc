@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\SubscriptionSession;
@@ -84,6 +85,44 @@ final class BinaryMemberTest extends SubscriptionTestCase
         self::assertSame([['e' => 'e9', 's' => '002cff']], $seen);
         self::assertSame([], $this->store->pendingXa());
         self::assertSame([$this->initial->position, $prepared, $this->position], $this->writes());
+    }
+
+    public function testBinaryConversionUsesOriginalColumnEncoding(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', "CREATE TABLE t (
+            e ENUM(X'61',X'e9') CHARACTER SET latin1,
+            s SET(X'61',X'c3a9') CHARACTER SET latin1,
+            u ENUM('é') CHARACTER SET utf8mb4,
+            v ENUM('é') CHARACTER SET utf16,
+            b SET(X'00',X'ff') CHARACTER SET binary)");
+        $before = $schema->getTable('test', 't');
+        $schema->apply('test', 'ALTER TABLE t CONVERT TO CHARACTER SET binary');
+        $table = $schema->getTable('test', 't');
+        self::assertSame(['a', 'é'], $before->columns()[0]->columnType->members);
+        self::assertSame(['a', "\xe9"], $table->columns()[0]->columnType->members);
+        self::assertSame(['a', "\xc3\xa9"], $table->columns()[1]->columnType->members);
+        self::assertSame(["\xc3\xa9"], $table->columns()[2]->columnType->members);
+        self::assertSame(["\x00\xe9"], $table->columns()[3]->columnType->members);
+        self::assertSame(["\x00", "\xff"], $table->columns()[4]->columnType->members);
+        self::assertEquals($table, SnapshotCodec::decodeTable(...SnapshotCodec::encodeTable($table)));
+    }
+
+    public function testAmbiguousBinaryConversionCannotConfirmPartialStructure(): void
+    {
+        $this->session->run($this->initial, [$this->query("CREATE TABLE t (
+            e ENUM(X'e9') CHARACTER SET latin1, s SET(X'93fa') CHARACTER SET cp932)")],
+            $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        $this->initial = $this->store->load();
+        $this->session = new SubscriptionSession();
+        try {
+            $this->consume([$this->query('ALTER TABLE t CONVERT TO CHARACTER SET binary')]);
+            self::fail('无法确定原始成员字节时不能发布半份结构');
+        } catch (BinlogException $error) {
+            self::assertStringContainsString('无法还原 cp932', $error->getMessage());
+        }
+        self::assertEquals($this->initial, $this->store->load());
+        self::assertSame([$this->initial->position], $this->writes());
     }
 
     public function testFullRejectsTranscodedBytesWithoutConfirming(): void

@@ -70,7 +70,7 @@ final class QueryClassifier
     private static function maintenance(TokenStream $s): bool
     {
         if ($s->take('FLUSH')) {
-            $tables = $s->take('TABLES');
+            $tables = $s->takeAny('TABLE', 'TABLES');
             if ($tables && $s->peek() === null) {
                 return true;
             }

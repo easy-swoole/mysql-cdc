@@ -18,19 +18,21 @@ use PDO;
 
 final class HistoryTest extends MySqlTestCase
 {
-    private function withTable(callable $test): void
+    private const COLUMNS = "id INT PRIMARY KEY, 金额 INT, État INT,
+        e ENUM('春','秋'), v ENUM('é','ö') CHARACTER SET latin1,
+        s SET('é','ö') CHARACTER SET latin1, KEY Étape (État)";
+
+    private function withTable(callable $test, string $columns = self::COLUMNS): void
     {
         $this->config->setServerId(19025);
         $this->config->setDatabase('cdc_test');
         $this->config->setSqlitePath(tempnam(sys_get_temp_dir(), 'cdc-history-'));
-        $this->runInCoroutine(function () use ($test): void {
+        $this->runInCoroutine(function () use ($test, $columns): void {
             $sql = new Connection($this->config);
             $sql->connect();
             $t = 'history_' . bin2hex(random_bytes(4));
             try {
-                $sql->query("CREATE TABLE {$t} (id INT PRIMARY KEY, 金额 INT, État INT,
-                    e ENUM('春','秋'), v ENUM('é','ö') CHARACTER SET latin1,
-                    s SET('é','ö') CHARACTER SET latin1, KEY Étape (État))");
+                $sql->query("CREATE TABLE {$t} ({$columns})");
                 $test($sql, new MysqlCdc($this->config), $t);
             } finally {
                 $sql->query("DROP TABLE IF EXISTS {$t}");
@@ -72,6 +74,70 @@ final class HistoryTest extends MySqlTestCase
     }
 
     /** 分别在 binlog_row_metadata=MINIMAL 和 FULL 的实例上执行。 */
+    public function testBinaryConversionMatchesSnapshotAndRestart(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $cdc->initialize();
+            $sql->query("INSERT INTO {$t} VALUES (1,2,3,1,3)");
+            $sql->query("ALTER TABLE {$t} CONVERT TO CHARACTER SET binary");
+            $sql->query("INSERT INTO {$t} VALUES (2,2,3,1,3)");
+            $first = self::next($cdc)->getEvents()[0];
+            self::assertSame(['id' => 1, 'e' => 'é', 's' => "a,\u{00c3}\u{00a9}", 'u' => 'é', 'b' => "\0,é"],
+                $first->getAfter());
+            $ddl = self::next($cdc);
+            self::assertTrue($ddl->isDdl());
+            $saved = $cdc->getCheckpoint();
+            self::assertSame($ddl->getEndPosition(), $saved->position);
+            $row = self::next(new MysqlCdc($this->config))->getEvents()[0]->getAfter();
+            self::assertSame(2, $row['id']);
+            unset($row['id']);
+            $expected = ['e' => 'e9', 's' => '612cc3a9', 'u' => 'c3a9', 'b' => '002cc3a9'];
+            self::assertSame($expected, array_map('bin2hex', $row));
+            $source = $sql->query("SELECT HEX(e) e, HEX(s) s, HEX(u) u, HEX(b) b FROM {$t} ORDER BY id");
+            self::assertCount(2, $source);
+            foreach ($source as $item) {
+                self::assertSame($expected, array_map('strtolower', $item));
+            }
+            $fresh = $cdc->reset();
+            self::assertSame(array_column($fresh->tables[$t], 'COLUMN_TYPE'), array_column($saved->tables[$t], 'COLUMN_TYPE'));
+            self::assertSame([null, 'binary', 'binary', 'binary', 'binary'], array_column($fresh->tables[$t], 'CHARACTER_SET_NAME'));
+            $sql->query("INSERT INTO {$t} VALUES (3,2,3,1,3)");
+            $after = self::next($cdc)->getEvents()[0]->getAfter();
+            self::assertSame(['id' => 3] + $row, $after);
+        }, "id INT PRIMARY KEY,
+            e ENUM(X'61',X'E9') CHARACTER SET latin1,
+            s SET(X'61',X'C3A9') CHARACTER SET latin1,
+            u ENUM(X'C3A9') CHARACTER SET utf8mb4,
+            b SET(X'00',X'C3A9') CHARACTER SET binary");
+    }
+
+    public function testBinaryDictionaryAndPreparedXaShareMemberBytes(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $start = $cdc->initialize();
+            self::assertSame(['int', "enum(X'61',X'e9')", "set(X'00',X'c3a9')"],
+                array_column($start->tables[$t], 'COLUMN_TYPE'));
+            $sql->query("XA START '{$t}'");
+            $sql->query("INSERT INTO {$t} VALUES (1,2,3)");
+            $sql->query("XA END '{$t}'");
+            $sql->query("XA PREPARE '{$t}'");
+            try {
+                // 中间提交的标记行使第一次订阅停在 PREPARE 之后。
+                $sql->query("INSERT INTO {$t} VALUES (2,1,1)");
+                self::assertSame(2, self::next($cdc)->getEvents()[0]->getAfter()['id']);
+                self::assertCount(1, $cdc->getPendingXaTransactions());
+            } finally {
+                $sql->query("XA COMMIT '{$t}'");
+            }
+            $restart = new MysqlCdc($this->config);
+            $tx = self::next($restart);
+            self::assertTrue($tx->isXa());
+            self::assertSame(['id' => 1, 'e' => "\xe9", 's' => "\0,\xc3\xa9"], $tx->getEvents()[0]->getAfter());
+            self::assertSame([], $restart->getPendingXaTransactions());
+            self::assertSame($tx->getEndPosition(), $restart->getCheckpoint()->position);
+        }, "id INT PRIMARY KEY, e ENUM(X'61',X'E9') CHARACTER SET binary, s SET(X'00',X'C3A9') CHARACTER SET binary");
+    }
+
     public function testEnumAndSetMembersAcrossColumnCharsets(): void
     {
         $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {

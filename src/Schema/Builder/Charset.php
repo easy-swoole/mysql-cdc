@@ -56,8 +56,36 @@ final class Charset
     /** 十六进制 DDL 字面量和 FULL 中的成员使用相同的源编码，无法转换时返回 null。 */
     public static function decodeMember(?string $charset, string $bytes): ?string
     {
-        // 不依赖本机的编码别名和默认字节序。无法确认对应关系时不能按原字节比较。
-        $encoding = match ($charset) {
+        $encoding = self::memberEncoding($charset);
+        if ($encoding === null || !function_exists('iconv')) {
+            return null;
+        }
+        $decoded = @iconv($encoding, 'UTF-8', $bytes);
+        return $decoded === false ? null : $decoded;
+    }
+
+    /** CONVERT TO binary 保留原列字节，不能直接使用内存中的 UTF-8 文本。 */
+    public static function encodeMember(string $charset, string $text): ?string
+    {
+        if (in_array($charset, ['utf8', 'utf8mb3', 'utf8mb4'], true)) {
+            return $text;
+        }
+        // 某些多字节编码的不同字节序列可能解出同一文本，反向编码无法确定原值。
+        if (self::width($charset) > 1 && !in_array($charset, ['ucs2', 'utf16', 'utf16le', 'utf32'], true)) {
+            return null;
+        }
+        $encoding = self::memberEncoding($charset);
+        if ($encoding === null || !function_exists('iconv')) {
+            return null;
+        }
+        $bytes = @iconv('UTF-8', $encoding, $text);
+        return $bytes !== false && self::decodeMember($charset, $bytes) === $text ? $bytes : null;
+    }
+
+    /** 显式指定编码和字节序，供 DDL、字典和 FULL 成员共用。 */
+    private static function memberEncoding(?string $charset): ?string
+    {
+        return match ($charset) {
             'utf16' => 'UTF-16BE', 'utf16le' => 'UTF-16LE', 'utf32' => 'UTF-32BE', 'ucs2' => 'UCS-2BE',
             'ujis' => 'EUC-JP', 'koi8r' => 'KOI8-R', 'koi8u' => 'KOI8-U',
             'ascii' => 'ASCII', 'latin1' => 'Windows-1252', 'latin2' => 'ISO-8859-2', 'latin5' => 'ISO-8859-9',
@@ -67,11 +95,6 @@ final class Charset
             'eucjpms', 'gb18030', 'gb2312', 'gbk', 'macroman' => $charset,
             default => null,
         };
-        if ($encoding === null || !function_exists('iconv')) {
-            return null;
-        }
-        $decoded = @iconv($encoding, 'UTF-8', $bytes);
-        return $decoded === false ? null : $decoded;
     }
 
     public static function width(string $charset): int

@@ -217,7 +217,7 @@ flowchart LR
     B --> D["采集或重置 · S01、S11、S14、S16"]
     B --> E["文件、摘要或心跳 · S02、S07、S14、S28、S30、S40、S41"]
     A -->|字段和值| F{"核对行"}
-    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44"]
+    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44、S45"]
     F --> H["缺列或 NULL · S05、S13、S31"]
     A -->|回滚交付| R["状态、过滤和重试 · S21 至 S25、S34、S36"]
     A -->|QUERY| Q["对象归属与语句分类 · S26、S27、S32、S33、S35、S38"]
@@ -249,26 +249,27 @@ flowchart LR
 
 ### 验证进度
 
-以 `c006f00` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
+以 `67d1f5c` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
 
 | 场景 | 现有证据 | 下一次验证 |
 |---|---|---|
-| S01 至 S07、S09 至 S12 | 首轮实测按当时契约通过，详见[记录](#baseline) | 在新版本复验，特别核对 S10 的摘要 |
-| S08、S13、S15、S16 | 已实现，待验证。已编写提交与回滚分支的集成用例 | 在 MySQL 8.0、8.4 分别执行，S08 分开统计 37 次回调与 29 笔应用写入 |
+| S01 至 S07、S09 至 S12 | 本轮复跑单元、集成、Docker 恢复及万行回放，详见[记录](#baseline) | 扩展并发采集和多文件历史样本 |
+| S08、S13、S15、S16 | 两版本的 XA 集成测试通过。S08 共 37 次回调，应用 29 笔提交，另有 8 笔回滚 | 扩展待决分支数量和故障时序 |
 | S14、S17、S19、S20 | 已有用例，首轮未单独计分 | 按编号核对各分支，S20 区分结构演进与预期拒绝 |
 | S18、S21 至 S25 | 已有离线用例通过，包含日志样本与构造流 | 源端实际回滚分组另见 S36 |
 | S26、S27、S30 | 原有离线分支及分区名大小写用例通过 | 核对真实 QUERY、源端分区名拼写及心跳到达时序 |
 | S28、S31、S32 | 本地摘要格式、整数边界、六条 DDL 重试与库级归属已离线验证 | 实机核对历史变化、时区、缺列和分区数据 |
-| S29 | 扩展字符集、字节序、别名和错误重试已离线验证 | 在 MINIMAL 与 FULL 实例分别运行 [HistoryTest](tests/Integration/HistoryTest.php) |
-| S33 | 默认库、选项与同名库已离线验证 | 采样各版本省略库名时的实际 QUERY |
+| S29 | 两版本、两种元数据模式的 [HistoryTest](tests/Integration/HistoryTest.php) 通过，别名和错误重试另有离线用例 | 增加其他源编码时核对真实成员字节 |
+| S33 | 显式库名、DEFAULT 和名为 encryption 的外库均已采样 | 新版本复核省略 DEFAULT 时的源端行为 |
 | S34、S35 | DDL 回滚重试、未知 QUERY、保存点、外库过滤及错误码已离线验证 | 按源端样本扩充明确可忽略的对象类型 |
-| S35 运维语句 | 已离线验证顶层分类、异常停止、空事务确认和重启后的标记行 | 对照源端实际写入的运维 QUERY |
-| S36 | 待采样 | 两个版本分别记录混合引擎与 XA 的真实事件、回调和源表结果 |
-| S37 | 二进制成员、SQLite 和 XA 恢复已离线验证 | 采集源端字典和 TABLE_MAP 样本 |
-| S38 | 待采样 | 核对保存点注释是否进入 QUERY |
-| S39 | 已离线验证本地重建和回滚、清空、严格续读及回调确认 | 实机核对 `reset()` 采集失败与成功后跳过积压的分支 |
+| S35 运维语句 | 单数 FLUSH TABLE 的空列表、单表和多表写法已实测，其他分类有离线覆盖 | 继续核对其他运维语句的真实 QUERY |
+| S36 | 已验证 GTID OFF 和强制 GTID 一致性下的混合写入、XA 回滚和独立 COMMIT | 同一版本切换 GTID 设置作对照 |
+| S37 | 已采集字典与 FULL 成员，两版实机验证 XA 恢复 | 区分源端拒绝的 SET 定义与可回放的协议样本 |
+| S38 | 两版本普通事务与 XA 均通过，注释未保留 | 新版本改变日志写法时补样本 |
+| S39 | 离线验证本地回滚、清空和确认。实机验证 `reset()` 采集失败和主动放弃旧待决记录 | 扩大采集窗口并发写入量 |
 | S40、S41 | 离线验证通过，覆盖原始事件流、具名行解码、事务订阅及轮转 | 实机复验三个公开入口从历史前缀切入实时流、轮转后重连 |
 | S42 至 S44 | 离线验证通过，覆盖连续改名、10 万行事务、混合事务重试、XA 重启及切换镜像策略 | 实机对照源端列序、建表写入的日志边界和 XA 准备段 |
+| S45 | 两版本实机验证 latin1、utf8mb4 和 binary，覆盖 ALTER、断点恢复与重新采集 | 增加编码时须证明能唯一还原成员字节 |
 
 ### 已建立的恢复与字段用例
 
@@ -317,9 +318,9 @@ flowchart LR
 
 <a id="review-cases"></a>
 
-### 新增验收 · S25 至 S44
+### 新增验收 · S25 至 S45
 
-这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S36、S38 待实机采样。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。S40、S41 见 [ContinuityTest](tests/Unit/ContinuityTest.php)，S42 至 S44 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 和 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
+这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S33、S35、S36、S38 的源端回归见 [SourceQueryTest](tests/Integration/SourceQueryTest.php)。S37、S45 的字典、转换和重启见 [HistoryTest](tests/Integration/HistoryTest.php)。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。S40、S41 见 [ContinuityTest](tests/Unit/ContinuityTest.php)，S42 至 S44 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 和 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
 
 #### S25　同一条 XA ROLLBACK 的三种上下文
 
@@ -437,9 +438,11 @@ flowchart LR
 |---|---|
 | `ALTER DATABASE shop ENCRYPTION = 'Y'` | 归属 shop，1 条库级 DDL，表清单与库默认排序规则均不变 |
 | `ALTER DATABASE DEFAULT ENCRYPTION = 'Y'` | 同上，使用 QUERY 默认库 |
-| `ALTER DATABASE ENCRYPTION = 'Y'` | 待采样。若日志保留此写法，应识别 ENCRYPTION 为选项，结果同上 |
+| `ALTER DATABASE ENCRYPTION = 'Y'` | 8.0.46 和 8.4.13 在等号处拒绝，未写入 QUERY。构造输入的分类仅作为离线用例 |
 | `ALTER DATABASE encryption CHARACTER SET latin1` | 若日志以此形式指定外库 encryption，订阅 shop 时零回调，不得修改 shop 默认字符集 |
 | `ALTER DATABASE shop COLLATE utf8mb4_bin` | 1 条库级 DDL，确认后默认排序规则为 `utf8mb4_bin`，既有列的排序规则不变 |
+
+实测两版本均保留 `ALTER DATABASE DEFAULT ENCRYPTION = 'Y'` 原文，以 QUERY 库名归属。指定外库 encryption 时，带反引号和不带反引号的两条 QUERY 均以 encryption 为库名。业务库只交付显式加密、DEFAULT 加密和 COLLATE 三条 DDL。
 
 库级事件的 `getTable()` 和 `getSchema()` 均为 `null`，上述 ALTER 的 `getSchemaChanges()` 为空。另以带反引号的库名 `encryption` 验证标识符不被当成选项。
 
@@ -470,9 +473,10 @@ flowchart LR
 |---|---|
 | 账号和授权 | `CREATE/ALTER/DROP/RENAME USER`、`CREATE/DROP ROLE`、`SET DEFAULT ROLE`、`GRANT`、`REVOKE` |
 | 表维护 | `ANALYZE TABLE`（含 UPDATE、DROP HISTOGRAM）、`OPTIMIZE TABLE` |
-| 刷新 | `FLUSH` 的 PRIVILEGES、HOSTS、STATUS、USER_RESOURCES 及其组合，或 `FLUSH TABLES`（可带表名列表） |
+| 刷新 | `FLUSH` 的 PRIVILEGES、HOSTS、STATUS、USER_RESOURCES 及其组合，或 `FLUSH TABLE`、`FLUSH TABLES`（可带表名列表） |
 | 可加载函数 | `CREATE AGGREGATE FUNCTION` |
 
+- `FLUSH TABLE`、`FLUSH TABLE shop.orders`、`FLUSH TABLE shop.orders, shop.items` 与对应的 TABLES 写法预期相同。表名列表和 `FLUSH PRIVILEGES, STATUS` 属于不同语法分支。`FLUSH TABLES, PRIVILEGES` 等非法混排不列入验收，不约束非法输入的异常文案。
 - 从 P0 开始，分别输入一条独立语句，如 `ANALYZE TABLE shop.t UPDATE HISTOGRAM ON id`。正常停止后位点到该语句末尾，表结构不变，零回调。重启后首笔 `INSERT id=9` 只交付一次。普通事务内仍等结束事件，活动 XA 中遇到这些语句应停止。
 - 从 P0 分别输入 `REPAIR TABLE t`、未识别的 FLUSH 子项、其他未分类的 SET、临时表 DDL 或非零错误码的 GRANT，随后追加标记行。预期零回调、位点仍为 P0。修复表可能影响行，临时表涉及会话状态。表空间、日志文件组等未确认的类别继续停止。订阅 `mysql` 系统库时不能据此忽略可能影响系统表的运维操作。
 
@@ -487,6 +491,15 @@ flowchart LR
 | `BEGIN → INSERT INTO tx_t VALUES (1) → INSERT INTO nt_t VALUES (2) → ROLLBACK` | 若两次写入均成功且完成回滚，另一个连接应查到 tx_t 为空、nt_t 仅有 id=2。若源端限制混合写入，记录拒绝位置及实际落表结果 |
 | `XA START 'A' → INSERT INTO nt_t VALUES (3) → XA END 'A' → XA ROLLBACK 'A'`，不执行 PREPARE | 记录源端是否允许该分支、是否写入 id=3、是否出现独立事务组或带行的直接回滚。不得预设一定出现 XA 回滚事件 |
 
+本轮隔离实例的结果如下。两组 GTID 设置不同，不能把差异直接归因于版本。
+
+| 操作 | 8.0.46，GTID OFF | 8.4.13，GTID ON，强制一致性 |
+|---|---|---|
+| 普通混合写入再回滚 | 回滚警告 1196，仅 nt_t(2) 留存并以独立 COMMIT 交付 | 写 nt_t(2) 时被 GTID 一致性限制拒绝（1785），两表均无该组写入，零回调 |
+| XA 写 nt_t(3) 后直接回滚 | 警告 1196，id=3 保留 | 警告 1196，id=3 保留 |
+
+两版本的 id=3 均在普通 `BEGIN → TABLE_MAP → WRITE_ROWS → COMMIT` 组中交付，QUERY 错误码为 0。回调为 COMMITTED 且无 XA 标识，不能根据客户端发出的 XA ROLLBACK 改写状态。
+
 实验结束并处理完源端分支后，追加一笔独立提交的标记行 `tx_t(99)`。逐组记录 GTID、XA 标识、QUERY 原文与 `error_code`、行镜像、结束事件和结束位点，再对照回调和 SQLite。以实际日志组为准，每个可识别且有订阅事件的结束段按顺序回调一次。未记录的行不补造，独立提交的非事务表变更不并入另一回滚段。无异常时标记行交付一次，确认后重启不重发。遇到非零错误码、未知边界或缺失准备段时，保留最后确认状态，不得越过错误交付标记行。
 
 <a id="binary-members"></a>
@@ -500,15 +513,23 @@ CREATE TABLE t (
 );
 ```
 
-1. 确认建表，在 SQLite 重新打开断点。成员顺序按十六进制分别为 `[61, e9]` 和 `[00, ff]`。同一组成员从数据字典初始化后应得到相同结果，包括 `CHARACTER_SET_NAME` 和 `COLLATION_NAME` 同为 NULL 的二进制 ENUM、SET。普通文本枚举和 VARBINARY 保持原字典定义。
+先分别建仅含 ENUM、仅含 SET 的表，再验证组合表。用 utf8mb4 采集连接记录建表结果、警告、`COLUMN_TYPE`、`HEX(COLUMN_TYPE)`、字符集、排序规则及 `SHOW CREATE TABLE`。用数值写入成员，比较 `HEX(e)`、`HEX(s)`、FULL 的成员字节和两种元数据模式下的回调。源端拒绝的输入单列，不能把人工构造的字典样本当作实测结果。
+
+8.0.46 与 8.4.13 实测 ENUM 单列可建表，字典为 `enum('a',x'e9')`。二进制 SET 含 `X'FF'` 时，单列和组合建表均被源端拒绝（警告 1366、错误 3507）。因此原样本和 S44 的 `ff` 仅用于离线协议回放。实机正例将 SET 改为 `SET(X'00',X'C3A9') CHARACTER SET binary`，位图 3 的结果为 `002cc3a9`，两种类型的字典字符集、排序规则均为 NULL。
+
+两版本的实机正例中，ENUM、SET 的 `HEX(COLUMN_TYPE)` 分别为 `656E756D282761272C782765392729`、`73657428275C30272C27C3A92729`。FULL 模式下，组合表的 TABLE_MAP 可选字段中，类型 6 的负载为 `02016101e9`，类型 5 的负载为 `02010002c3a9`。两者均以成员数量 2 开头。XA 准备后先交付另一笔标记行，重启后仅交付一次 XA 行，再清除待决记录。
+
+1. 离线确认建表，在 SQLite 重新打开断点。成员顺序按十六进制分别为 `[61, e9]` 和 `[00, ff]`。用构造的字典输入初始化后应得到相同结果，包括 `CHARACTER_SET_NAME` 和 `COLLATION_NAME` 同为 NULL 的二进制 ENUM、SET。普通文本枚举和 VARBINARY 保持原字典定义。
 2. 分别构造 MINIMAL 和 FULL，写入 ENUM 序号 2、SET 位图 3。准备 XA A 后零回调且待决数为 1。重启并提交 A 后只回调一次，`bin2hex($after['e'])` 为 `e9`，`bin2hex($after['s'])` 为 `002cff`（中间为逗号）。待决数归零。
-3. 将 FULL 中第二个 ENUM 成员从 `e9` 改为 `c3a9`。应在交付前停止，保留原断点和历史成员。实机另核对两个版本实际返回的 `COLUMN_TYPE`、字符集和成员字节，构造流只验证给定字节的处理。
+3. 将 FULL 中第二个 ENUM 成员从 `e9` 改为 `c3a9`。应在交付前停止，保留原断点和历史成员。构造流只验证给定字节的处理。
 
 <a id="savepoint-samples"></a>
 
 #### S38　保存点注释的源端采样
 
 在 MySQL 8.0、8.4 的 ROW 模式下分别使用普通事务和允许保存点的 XA 分支。写入 id=7，执行 `/*trace*/ SAVEPOINT s`，写入 id=8，执行 `ROLLBACK /*c*/ TO SAVEPOINT s`、`RELEASE /*c*/ SAVEPOINT s`，然后提交。另跑一组无注释的对照。记录源端执行结果、实际 QUERY 原文、行事件和结束位点，包括未生成对应 QUERY 的情况。
+
+8.0.46、8.4.13 实测普通事务和两阶段 XA 各跑带注释及无注释两组。日志均只保留标准化的 `` SAVEPOINT `s` ``，未出现 ROLLBACK TO、RELEASE 或注释，第二行不在行事件中。各组只收到第一行，普通事务在 XID 确认，XA 在 COMMIT 确认。
 
 若操作成功且仅保留 id=7 的行事件，预期只在提交时交付 id=7，保存点不单独确认。若日志保留注释且现有分类无法识别，记录原始样本并停在上次确认处，不猜测事务边界。暂不依据客户端输入扩展匹配规则。
 
@@ -556,13 +577,47 @@ CREATE TABLE t (
 
 另建 `t(id INT, v INT)`，准备段只含 `id=7`。严格模式在收到行时停止，准备段不落盘。允许部分镜像后重放并持久化准备段，再切回严格模式恢复，预期拒绝交付并保留待决记录和准备位点。再次允许部分镜像后重试结束段，预期交付 `['id' => 7]`，不补 `v`，回调确认后清除该分支。
 
+<a id="binary-convert"></a>
+
+#### S45　ENUM、SET 转为 binary 后的历史映射
+
+在 8.0、8.4 的 MINIMAL 和 FULL 下分别执行。源端写入连接使用 utf8mb4，成员用十六进制明确指定列编码。
+
+```sql
+CREATE TABLE t (id INT PRIMARY KEY,
+  e ENUM(X'61', X'E9') CHARACTER SET latin1,
+  s SET(X'61', X'C3A9') CHARACTER SET latin1);
+INSERT INTO t VALUES (1,2,3);
+ALTER TABLE t CONVERT TO CHARACTER SET binary;
+INSERT INTO t VALUES (2,2,3);
+SELECT id, HEX(e), HEX(s) FROM t ORDER BY id;
+```
+
+- 从 ALTER 前的断点读取。第一行的 ENUM 为 `é`，SET 的 UTF-8 字节为 `612cc383c2a9`（latin1 的 `c3` 和 `a9` 分别解码）。记录转换后的 SQL 结果、字典和 FULL 成员。两个版本均保留 latin1 字节，第二行应返回 `e9`、`612cc3a9`，不能把内存中的 UTF-8 文本直接标为 binary。
+- 确认 ALTER 后重开 SQLite 再读第二行，并与转换后重新采集的结构比较。另用 utf8mb4 的 `c3a9` 和已为 binary 的列作对照，不能二次转码。修复前在 8.0.46 MINIMAL 回调中复现错误值 `c3a9`、`612cc383c2a9`。修复后两版、两种元数据模式均与源端一致。
+- 反例将 SET 第二个成员换成 `X'E9'`，两版本均在 ALTER 时报 3507。保留原表定义，不把未产生的 DDL 加入回放。
+- 离线反例使用 `e ENUM(X'e9') CHARACTER SET latin1` 和 `s SET(X'93fa') CHARACTER SET cp932`。当前不支持仅从 cp932 文本反推原始字节，须在交付 DDL 前停止。原断点与结构保持不变，不能在 MINIMAL 下猜成员，在 FULL 下依靠后续不匹配才发现错误。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
 
-### 当前离线回归
+### 本轮验证
 
-基于 `c006f00` 之后的开发工作区，PHP 8.5.11、PHPUnit 10.5.67。运行 `php vendor/bin/phpunit --testsuite unit --no-progress --do-not-cache-result`，**2,566 个测试、12,194 个断言全部通过**。这次使用本地 SQLite、固定日志和构造的事件，未连接 MySQL。下表列出可复核的结果。
+基线 `67d1f5c`，含本轮工作区变更。PHP 8.5.11、PHPUnit 10.5.67，单元套件 **2,571 项、12,229 次断言通过**。使用两个隔离的 Docker 实例，均为 ROW、完整行镜像和 CRC32。每次切换 `binlog_row_metadata` 后重新建立连接，分别执行集成套件和独立的 [S12 回放](tests/Workload/ReplayTest.php)。各行是同一套用例在不同配置下的结果。
+
+| MySQL | GTID | 元数据 | 集成用例 / 断言 | S12 回放耗时 |
+|---|---|---|---:|---:|
+| 8.0.46 | OFF | MINIMAL | 1,589 / 48,152 | 153.4 ms |
+| 8.0.46 | OFF | FULL | 1,589 / 48,152 | 152.9 ms |
+| 8.4.13 | ON | MINIMAL | 1,589 / 48,153 | 149.1 ms |
+| 8.4.13 | ON | FULL | 1,589 / 48,153 | 151.0 ms |
+
+[独立恢复测试](tests/Docker/RecoveryTest.php) 另建临时实例，8.0 使用 CRC32，8.4 开启 GTID 且关闭校验。共 2 项、54 次断言通过，覆盖历史替换、正常重启、待决 XA 跨文件恢复和强杀重启。S12 每组 1 项、10,108 次断言，均交付 100 笔 DML、1 笔 DDL、10,000 行。耗时为单次记录，不作为吞吐承诺。
+
+### 上一轮离线回归
+
+提交 `67d1f5c` 的离线记录，PHP 8.5.11、PHPUnit 10.5.67。运行 `php vendor/bin/phpunit --testsuite unit --no-progress --do-not-cache-result`，**2,566 个测试、12,194 个断言全部通过**。这次使用本地 SQLite、固定日志和构造的事件，未连接 MySQL。下表列出可复核的结果。
 
 | 场景 | 实际结果 |
 |---|---|
@@ -574,7 +629,7 @@ CREATE TABLE t (
 
 ### 首轮实测
 
-基于 `91ac108` 之后的开发工作区，PHP 8.5.11、PHPUnit 10.5.67。首轮 S01 至 S12 按当时的契约共 **12/12** 通过。当时 S08 只交付 29 笔提交，未验证新增的 8 次回滚回调。S01 用真实日志固定采样位置验证窗口判定，未模拟并发写入压力。随后增加了 S13 和 S10 的摘要断言，并调整了历史事件头读取和文件位置 4 的分支。这些变更待复验。S14 至 S20 为事后补充的验收分类。
+基于 `91ac108` 之后的开发工作区，PHP 8.5.11、PHPUnit 10.5.67。首轮 S01 至 S12 按当时的契约共 **12/12** 通过。当时 S08 只交付 29 笔提交，未验证新增的 8 次回滚回调。S01 用真实日志固定采样位置验证窗口判定，未模拟并发写入压力。随后增加了 S13 和 S10 的摘要断言，并调整了历史事件头读取和文件位置 4 的分支。本轮已复验 S13、S10 和历史读取分支。S14 至 S20 为事后补充的验收分类。
 
 | MySQL | GTID / 校验 / 元数据 | 集成用例 / 断言 | S12 回放耗时 | PHP 峰值 |
 |---|---|---:|---:|---:|

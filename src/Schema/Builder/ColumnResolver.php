@@ -38,7 +38,14 @@ final class ColumnResolver
             return $column;
         }
         $type = $column->columnType;
-        if ($collation === 'binary' && !$type->members) {
+        if ($collation === 'binary' && $type->members) {
+            $members = [];
+            foreach ($type->members as $text) {
+                $members[] = Charset::encodeMember($column->charset, $text)
+                    ?? throw new SchemaException("列 {$column->name} 无法还原 {$column->charset} 枚举成员的原始字节");
+            }
+            $type = new ColumnType($type->base, members: $members);
+        } elseif ($collation === 'binary') {
             $type = self::binary($type);
             $collation = null;
         } elseif (Charset::width(explode('_', $collation)[0]) > Charset::width($column->charset)) {
