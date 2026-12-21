@@ -56,13 +56,7 @@ final class SubscriptionSchema
         // 非 UTF-8 的显式库名无法可靠地与快照比较，不能据此过滤。
         $foreignEncoding = preg_match('/[\x80-\xff]/', $query->sql) && !self::utf8($query->clientCharset);
         // 先确定原语句的对象。删库只剩一张表、跨库多表操作过滤后只剩一项，仍不是单表 DDL。
-        $singleTable = match (true) {
-            $statement instanceof CreateTable, $statement instanceof TruncateTable => true,
-            $statement instanceof AlterTable => $statement->exchange === null,
-            $statement instanceof DropTable => count($statement->tables) === 1,
-            $statement instanceof RenameTable => count($statement->pairs) === 1,
-            default => false,
-        };
+        $singleTable = $statement->isSingleTable();
         $statement = $this->scope($statement, $query->database, $foreignEncoding);
         if ($statement === null) {
             return QueryKind::FILTERED;

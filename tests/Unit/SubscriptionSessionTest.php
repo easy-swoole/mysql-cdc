@@ -203,6 +203,43 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         self::assertSame(['id', 'value'], array_column($this->store->load()->tables['t'], 'COLUMN_NAME'));
     }
 
+    public function testPositionUpdateSurvivesDdlFailureAndReopen(): void
+    {
+        $run = function (array $events): void {
+            (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
+                static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        };
+        $run([$this->query()]);
+        $first = $this->position;
+        $run([$this->query('CREATE TABLE t (id INT)')]);
+        $ddl = $this->position;
+        $db = new PDO('sqlite:' . $this->store->path);
+        $db->exec("CREATE TRIGGER fail BEFORE UPDATE ON cdc_checkpoint BEGIN SELECT RAISE(ABORT,'busy'); END");
+        $retry = [$this->query()];
+        try {
+            $run($retry);
+            self::fail('写入失败不能确认');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
+        }
+        self::assertSame($ddl, $this->store->load()->position);
+        $db->exec('DROP TRIGGER fail');
+        $run($retry);
+        $confirmed = $this->position;
+        try {
+            $this->store->rotate('source', self::FILE, $ddl, 'log.2', 4, null, hash('sha256', 'rotate'));
+            self::fail('旧位点不能覆盖已确认的位点');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
+        }
+        $run([$this->query()]);
+        $beforeClose = $this->position;
+        $this->store->close();
+        $run([$this->query()]);
+        self::assertSame([$first, $ddl, $confirmed, $beforeClose, $this->position], $this->writes());
+        self::assertArrayHasKey('t', $this->store->load()->tables);
+    }
+
     public function testBatchSizeAndCleanEnd(): void
     {
         $size = strlen($this->query()->raw);

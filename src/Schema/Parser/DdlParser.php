@@ -24,12 +24,22 @@ final class DdlParser
 {
     public static function parse(string $sql, ?int $serverVersion = null, string $sqlMode = ''): DdlStatement
     {
-        return self::parseTokens(Lexer::scan($sql, $serverVersion, $sqlMode));
+        $s = Lexer::scan($sql, $serverVersion, $sqlMode);
+        $statement = self::tryParseTokens($s);
+        if ($statement !== null) {
+            return $statement;
+        }
+        if ($s->isWord('CREATE', 'ALTER', 'DROP')) {
+            $action = strtoupper($s->next());
+            throw $s->error("不支持的 {$action} 对象：" . $s->peek());
+        }
+        throw $s->error('不支持的 DDL：' . $s->peek());
     }
 
-    /** @internal 订阅层已按事件版本和 SQL_MODE 完成分词。 */
-    public static function parseTokens(TokenStream $s): DdlStatement
+    /** @internal 只对非目标语句返回 null。保留调用方的游标，目标语法错误直接抛出。 */
+    public static function tryParseTokens(TokenStream $tokens): ?DdlStatement
     {
+        $s = clone $tokens;
         $statement = match (true) {
             $s->peek() === null && $s->skippedVersion => new SkippedStatement(),
             $s->take('CREATE') => self::create($s),
@@ -37,13 +47,15 @@ final class DdlParser
             $s->take('RENAME') => self::rename($s),
             $s->take('DROP') => self::drop($s),
             $s->take('TRUNCATE') => self::truncate($s),
-            default => throw $s->error('不支持的 DDL：' . $s->peek()),
+            default => null,
         };
-        $s->finish();
+        if ($statement !== null) {
+            $s->finish();
+        }
         return $statement;
     }
 
-    private static function create(TokenStream $s): DdlStatement
+    private static function create(TokenStream $s): ?DdlStatement
     {
         if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $optional = $s->ifExists(true);
@@ -73,10 +85,11 @@ final class DdlParser
         return new CreateTable($table, TableDefinitionParser::definitions($body), $options, $optional);
     }
 
-    private static function createIndex(TokenStream $s): AlterTable
+    private static function createIndex(TokenStream $s): ?AlterTable
     {
-        if (!$s->isWord('INDEX', 'UNIQUE', 'SPATIAL', 'FULLTEXT')) {
-            throw $s->error('不支持的 CREATE 对象：' . $s->peek());
+        if (!$s->isWord('INDEX') && !$s->starts('UNIQUE', 'INDEX')
+            && !$s->starts('SPATIAL', 'INDEX') && !$s->starts('FULLTEXT', 'INDEX')) {
+            return null;
         }
         $unique = $s->take('UNIQUE');
         $kind = match (true) {
@@ -93,7 +106,7 @@ final class DdlParser
         return new AlterTable($table, [new AlterOperation(AlterOperationType::ADD_INDEX, $index)]);
     }
 
-    private static function alter(TokenStream $s): DdlStatement
+    private static function alter(TokenStream $s): ?DdlStatement
     {
         if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $database = SchemaOptions::startsDatabaseOption($s) ? null : $s->identifier();
@@ -102,17 +115,18 @@ final class DdlParser
             }
             return new AlterDatabase($database, SchemaOptions::database($s));
         }
-        $s->take('IGNORE');
-        if (!$s->take('TABLE')) {
-            throw $s->error('不支持的 ALTER 对象：' . $s->peek());
+        if ($s->take('IGNORE')) {
+            $s->expect('TABLE');
+        } elseif (!$s->take('TABLE')) {
+            return null;
         }
         return AlterTableParser::parse($s, $s->tableName());
     }
 
-    private static function rename(TokenStream $s): RenameTable
+    private static function rename(TokenStream $s): ?RenameTable
     {
-        if (!$s->take('TABLES')) {
-            $s->expect('TABLE');
+        if (!$s->takeAny('TABLE', 'TABLES')) {
+            return null;
         }
         $pairs = [];
         do {
@@ -123,7 +137,7 @@ final class DdlParser
         return new RenameTable($pairs);
     }
 
-    private static function drop(TokenStream $s): DdlStatement
+    private static function drop(TokenStream $s): ?DdlStatement
     {
         if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $optional = $s->ifExists();
@@ -137,7 +151,7 @@ final class DdlParser
             return new AlterTable($table, [new AlterOperation(AlterOperationType::DROP_INDEX, $index)]);
         }
         if (!$s->take('TABLE')) {
-            throw $s->error('不支持的 DROP 对象：' . $s->peek());
+            return null;
         }
         $optional = $s->ifExists();
         $tables = [];

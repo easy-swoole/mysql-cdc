@@ -12,4 +12,9 @@ final class DropTable implements DdlStatement
         public readonly bool $optional = false,
     ) {
     }
+
+    public function isSingleTable(): bool
+    {
+        return count($this->tables) === 1;
+    }
 }

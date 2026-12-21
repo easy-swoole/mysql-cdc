@@ -11,4 +11,9 @@ final class DropDatabase implements DdlStatement
         public readonly bool $optional = false,
     ) {
     }
+
+    public function isSingleTable(): bool
+    {
+        return false;
+    }
 }

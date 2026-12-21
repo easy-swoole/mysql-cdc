@@ -11,4 +11,9 @@ final class AlterDatabase implements DdlStatement
         public readonly CharsetOption $options,
     ) {
     }
+
+    public function isSingleTable(): bool
+    {
+        return false;
+    }
 }

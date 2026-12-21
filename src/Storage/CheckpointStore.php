@@ -15,13 +15,18 @@ use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
 use PDOException;
+use PDOStatement;
 
 /** @internal 一个 SQLite 文件对应一个订阅。写操作由调用方持有订阅锁。 */
 final class CheckpointStore
 {
     private const SCHEMA_VERSION = 5;
     private const JSON = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
+    private const UPDATE_POSITION = 'UPDATE cdc_checkpoint SET binlog_file = ?, binlog_position = ?,
+        updated_at = ?, event_timestamp = ?, history_digest = ?';
+    private const WHERE_POSITION = ' WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?';
     private ?PDO $writer = null;
+    private ?PDOStatement $positionUpdate = null;
     public readonly string $path;
 
     public function __construct(string $path)
@@ -39,6 +44,7 @@ final class CheckpointStore
 
     public function close(): void
     {
+        $this->positionUpdate = null;
         $this->writer = null;
     }
 
@@ -253,7 +259,7 @@ final class CheckpointStore
                 $count = (int) $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn();
                 $metadata = self::header($caseMode, $count, $metadata);
             }
-            self::updatePosition($db, $transaction->getServerUuid(), $file, $position,
+            $this->updatePosition($db, $transaction->getServerUuid(), $file, $position,
                 $transaction->getBinlogFile(), $transaction->getEndPosition(), $transaction->getTimestamp(), $digest, $metadata);
         });
     }
@@ -262,25 +268,24 @@ final class CheckpointStore
     public function rotate(
         string $uuid, string $file, int $position, string $newFile, int $newPosition, ?int $timestamp, string $digest,
     ): void {
-        $this->write(static function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest): void {
-            self::updatePosition($db, $uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest);
+        $this->write(function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest): void {
+            $this->updatePosition($db, $uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest);
         });
     }
 
     /** 始终以最后一次实际落盘的位点校验写入，允许合并多个空事务。 */
-    private static function updatePosition(
+    private function updatePosition(
         PDO $db, string $uuid, string $file, int $position,
         string $newFile, int $newPosition, ?int $timestamp, string $digest, ?string $metadata = null,
     ): void {
         self::validateDigest($digest);
-        $set = 'binlog_file = ?, binlog_position = ?, updated_at = ?, event_timestamp = ?, history_digest = ?';
         $args = [$newFile, $newPosition, time(), $timestamp, $digest];
-        if ($metadata !== null) {
-            $set .= ', schema_json = ?';
+        if ($metadata === null) {
+            $update = $this->positionUpdate ??= $db->prepare(self::UPDATE_POSITION . self::WHERE_POSITION);
+        } else {
+            $update = $db->prepare(self::UPDATE_POSITION . ', schema_json = ?' . self::WHERE_POSITION);
             $args[] = $metadata;
         }
-        $update = $db->prepare("UPDATE cdc_checkpoint SET {$set}
-            WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?");
         $update->execute([...$args, $uuid, $file, $position]);
         if ($update->rowCount() !== 1) {
             throw new CheckpointException(CheckpointError::INVALID_POSITION, '已确认位点发生变化或断点不存在');
@@ -296,6 +301,7 @@ final class CheckpointStore
                 $operation($db);
                 $db->commit();
             } catch (\Throwable $error) {
+                $this->positionUpdate = null;
                 if ($db->inTransaction()) {
                     $db->rollBack();
                 }

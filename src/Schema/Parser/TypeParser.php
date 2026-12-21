@@ -40,10 +40,12 @@ final class TypeParser
             do {
                 if ($type === 'enum' || $type === 'set') {
                     $member = $group->read();
-                    if ($member->type !== TokenType::HEX && $member->type !== TokenType::STRING) {
-                        throw new SchemaException('非法 ENUM 或 SET 成员', sqlOffset: $member->offset);
-                    }
-                    $members[] = new MemberLiteral($member->value, $member->type === TokenType::HEX);
+                    $members[] = match ($member->type) {
+                        TokenType::STRING => new MemberLiteral($member->value, false),
+                        TokenType::HEX => new MemberLiteral($member->value, true),
+                        TokenType::BIT => MemberLiteral::fromBits($member->value),
+                        default => throw new SchemaException('非法 ENUM 或 SET 成员', sqlOffset: $member->offset),
+                    };
                 } else {
                     $args[] = $group->uint(message: '非法类型参数：' . $group->peek());
                 }

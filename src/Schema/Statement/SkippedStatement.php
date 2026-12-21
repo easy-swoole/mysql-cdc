@@ -6,4 +6,8 @@ namespace EasySwoole\MysqlCdc\Schema\Statement;
 
 final class SkippedStatement implements DdlStatement
 {
+    public function isSingleTable(): bool
+    {
+        return false;
+    }
 }

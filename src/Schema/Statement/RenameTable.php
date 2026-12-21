@@ -11,4 +11,9 @@ final class RenameTable implements DdlStatement
         public readonly array $pairs,
     ) {
     }
+
+    public function isSingleTable(): bool
+    {
+        return count($this->pairs) === 1;
+    }
 }

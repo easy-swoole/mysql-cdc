@@ -18,6 +18,20 @@ use PHPUnit\Framework\TestCase;
 #[Group('ddl')]
 final class SchemaRepositoryTest extends TestCase
 {
+    public function testBitMembersPreserveLeadingBytesAndUseTheColumnCharset(): void
+    {
+        $long = str_repeat('10100101', 9);
+        $schema = new SchemaRepository();
+        $schema->apply('test', "CREATE TABLE bits (
+            e ENUM(B'', b'0', 0b000000000, B'{$long}') CHARACTER SET binary,
+            s SET(B'0000000001100001',0b01100010) CHARACTER SET binary,
+            v ENUM(0b11101001) CHARACTER SET latin1)");
+        [$e, $s, $v] = $schema->getTable('test', 'bits')->columns();
+        self::assertSame(['', "\0", "\0\0", str_repeat("\xa5", 9)], $e->columnType->members);
+        self::assertSame(["\0a", 'b'], $s->columnType->members);
+        self::assertSame(['é'], $v->columnType->members);
+    }
+
     public function testCheckpointRestoresQualifiedNamesIndexesAndDatabaseDefaults(): void
     {
         $source = new SchemaRepository();

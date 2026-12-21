@@ -67,7 +67,7 @@ final class Charset
     /** CONVERT TO binary 保留原列字节，不能直接使用内存中的 UTF-8 文本。 */
     public static function encodeMember(string $charset, string $text): ?string
     {
-        if (in_array($charset, ['utf8', 'utf8mb3', 'utf8mb4'], true)) {
+        if (self::isUtf8($charset)) {
             return $text;
         }
         // 某些多字节编码的不同字节序列可能解出同一文本，反向编码无法确定原值。
@@ -97,23 +97,33 @@ final class Charset
         };
     }
 
+    private static function normalize(string $charset): string
+    {
+        return $charset === 'utf8' ? 'utf8mb3' : $charset;
+    }
+
+    public static function isUtf8(?string $charset): bool
+    {
+        return in_array($charset, ['utf8', 'utf8mb3', 'utf8mb4'], true);
+    }
+
+    public static function fromCollation(string $collation): string
+    {
+        return self::normalize(explode('_', $collation, 2)[0]);
+    }
+
     public static function width(string $charset): int
     {
-        if ($charset === 'utf8') {
-            $charset = 'utf8mb3';
-        }
+        $charset = self::normalize($charset);
         return self::DEFAULTS[$charset][1] ?? throw new SchemaException("未知的字符集宽度：{$charset}");
     }
 
     public static function collation(?string $charset, ?string $collation, string $default): string
     {
-        $charset = $charset === null ? null : strtolower($charset);
-        if ($charset === 'utf8') {
-            $charset = 'utf8mb3';
-        }
+        $charset = $charset === null ? null : self::normalize(strtolower($charset));
         if ($collation !== null) {
             $collation = preg_replace('/^utf8_/', 'utf8mb3_', strtolower($collation));
-            if (($collation !== 'binary' && !str_contains($collation, '_')) || ($charset !== null && explode('_', $collation, 2)[0] !== $charset)) {
+            if (($collation !== 'binary' && !str_contains($collation, '_')) || ($charset !== null && self::fromCollation($collation) !== $charset)) {
                 throw new SchemaException("字符集与排序规则不匹配：{$collation}");
             }
             return $collation;

@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Binlog\Field;
 
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\Mysqli\Protocol\Codec;
 
 /** @internal 单列在行镜像中的编码，由同一个 TABLE_MAP 下的所有行复用。 */
 final class Field
@@ -68,7 +69,8 @@ final class Field
 
     private static function mask(string $littleEndian): int|string
     {
-        return (new Reader(str_pad($littleEndian, 8, "\0")))->uint64();
+        $offset = 0;
+        return Codec::int8(str_pad($littleEndian, 8, "\0"), $offset);
     }
 
     private function enum(int $index): int|string

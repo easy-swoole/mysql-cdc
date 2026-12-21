@@ -74,7 +74,7 @@ final class Lexer
                 $ident = $char === '`' || ($this->ansi && $char === '"');
                 $kind = $ident ? TokenType::IDENTIFIER : TokenType::STRING;
                 $value = $this->quoted($char, $ident);
-            } elseif (preg_match("/\G(?:0x[0-9a-f]+|x'[0-9a-f]*'|0b[01]+|b'[01]+')(?![\w$])/i", $sql, $m, 0, $start)) {
+            } elseif (preg_match("/\G(?:0x[0-9a-f]+|x'[0-9a-f]*'|0b[01]+|b'[01]*')(?![\w$])/i", $sql, $m, 0, $start)) {
                 $kind = str_contains(strtolower(substr($m[0], 0, 2)), 'x') ? TokenType::HEX : TokenType::BIT;
                 $value = rtrim(substr($m[0], 2), "'");
                 $this->offset += strlen($m[0]);

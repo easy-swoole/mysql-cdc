@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Schema\Parser\Lexer;
 use EasySwoole\MysqlCdc\Schema\Parser\TokenStream;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
+use EasySwoole\MysqlCdc\Schema\Statement\SkippedStatement;
 
 /** @internal 只识别语义。是否属于订阅范围、事务能否结束由各自的状态决定。 */
 final class QueryClassifier
@@ -45,22 +46,14 @@ final class QueryClassifier
         if ($s->isWord('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'LOAD', 'WITH', 'CALL')) {
             throw $s->error('不支持以语句形式记录的数据变更');
         }
-        $head = clone $s;
-        $ddl = match (true) {
-            $head->take('CREATE') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX')
-                || $head->starts('UNIQUE', 'INDEX') || $head->starts('SPATIAL', 'INDEX') || $head->starts('FULLTEXT', 'INDEX'),
-            $head->take('ALTER') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'IGNORE'),
-            $head->take('DROP') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX'),
-            $head->take('RENAME') => $head->isWord('TABLE', 'TABLES'),
-            default => $head->isWord('TRUNCATE'),
-        };
-        if ($ddl) {
-            return DdlParser::parseTokens($s);
+        $ddl = DdlParser::tryParseTokens($s);
+        if ($ddl !== null) {
+            return $ddl instanceof SkippedStatement ? QueryKind::IGNORED : $ddl;
         }
         if (self::maintenance(clone $s)) {
             return QueryKind::MAINTENANCE;
         }
-        if (($s->peek() === null && $s->skippedVersion) || self::unrelatedObject(clone $s)) {
+        if (self::unrelatedObject(clone $s)) {
             return QueryKind::IGNORED;
         }
         throw $s->error('无法判断 QUERY 对订阅的影响：' . $s->peek());

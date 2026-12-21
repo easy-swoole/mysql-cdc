@@ -29,7 +29,7 @@ final class RowDecoder
     }
 
     /** @return Generator<int,RowChange> */
-    public function decode(Event $event): Generator
+    public function decode(Event $event, bool $allowPartialRowImages = true): Generator
     {
         if (!in_array($event->type, [EventType::WRITE_ROWS, EventType::UPDATE_ROWS, EventType::DELETE_ROWS], true)) {
             throw new BinlogException("不支持的行事件：{$event->type->name}");
@@ -42,6 +42,11 @@ final class RowDecoder
         $second = $rows->afterBitmap === null ? null : $this->present($rows->afterBitmap);
         if (!$first && !$second) {
             throw new BinlogException('行事件未包含任何列');
+        }
+        // 同一 ROWS 事件共用列位图，SQL NULL 仍按每行的 NULL 位图读取。
+        if (!$allowPartialRowImages && (count($first) !== $rows->columnCount
+            || ($second !== null && count($second) !== $rows->columnCount))) {
+            throw new BinlogException("{$this->map->database}.{$this->map->table} 行镜像不完整");
         }
         $input = new Reader($rows->rowBytes);
         while ($input->remaining()) {

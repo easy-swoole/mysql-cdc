@@ -42,14 +42,29 @@ final class ReplicationConnection
     /** @return \Generator<int, Event> */
     public function events(Checkpoint $checkpoint, int $serverId, float $maxHeartbeat = 30.0): \Generator
     {
-        $events = $this->dump($checkpoint->serverUuid, $checkpoint->file, $checkpoint->position, $serverId, $maxHeartbeat);
-        [$digest, $rotate, $format] = BinlogHistory::prefix(
-            $events, $checkpoint->file, $checkpoint->position, $checkpoint->position, $this->config->getTimeout()
-        );
+        [$digest, $events] = $this->open($checkpoint->serverUuid, $checkpoint->file, $checkpoint->position,
+            $serverId, $maxHeartbeat);
         if ($digest !== $checkpoint->historyDigest) {
             throw BinlogHistory::mismatch($checkpoint->file, $checkpoint->position);
         }
-        // 同一条复制连接直接继续，避免校验和消费之间再次切换日志。
+        yield from $events;
+    }
+
+    /**
+     * 扫描到起点即返回摘要，续读流在调用方保存或核对断点后才开始交付。
+     * @return array{string, \Generator<int, Event>}
+     */
+    public function open(string $uuid, string $file, int $position, int $serverId, float $maxHeartbeat): array
+    {
+        $events = $this->dump($uuid, $file, $position, $serverId, $maxHeartbeat);
+        [$digest, $rotate, $format] = BinlogHistory::prefix(
+            $events, $file, $position, $position, $this->config->getTimeout()
+        );
+        return [$digest, self::continuation($events, $rotate, $format)];
+    }
+
+    private static function continuation(\Generator $events, Event $rotate, Event $format): \Generator
+    {
         yield $rotate;
         yield $format;
         while (true) {

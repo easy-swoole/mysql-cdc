@@ -59,8 +59,9 @@ final class Table
 
     public function getColumn(string $name): array
     {
+        $target = IdentifierCase::lower($name);
         foreach ($this->columns as $column) {
-            if (IdentifierCase::lower($column->name) === IdentifierCase::lower($name)) {
+            if (IdentifierCase::lower($column->name) === $target) {
                 return $column->toArray();
             }
         }

@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit\Schema;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
+use EasySwoole\MysqlCdc\Schema\Parser\Lexer;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateTable;
@@ -25,6 +26,30 @@ use PHPUnit\Framework\TestCase;
 #[Group('ddl')]
 final class DdlParserTest extends TestCase
 {
+    public function testOnlyNonTargetObjectsCanReturnNull(): void
+    {
+        foreach (['CREATE SPATIAL REFERENCE SYSTEM 100', 'ALTER USER u', 'RENAME USER u TO v', 'DROP VIEW v'] as $sql) {
+            $tokens = Lexer::scan($sql);
+            self::assertNull(DdlParser::tryParseTokens($tokens));
+            self::assertSame(explode(' ', $sql)[0], $tokens->peek());
+        }
+        $this->expectException(SchemaException::class);
+        DdlParser::tryParseTokens(Lexer::scan('ALTER TABLE t ADD missing_type'));
+    }
+
+    public function testSingleTableIsDeterminedByOriginalStatement(): void
+    {
+        foreach (['CREATE DATABASE db', 'ALTER DATABASE db COLLATE utf8mb4_bin', 'DROP DATABASE db',
+            'DROP TABLE a, other.b', 'RENAME TABLE a TO tmp, b TO a',
+            'ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE staging'] as $sql) {
+            self::assertFalse(DdlParser::parse($sql)->isSingleTable(), $sql);
+        }
+        foreach (['CREATE TABLE t (a INT)', 'ALTER TABLE t RENAME TO u', 'RENAME TABLE t TO u',
+            'TRUNCATE t', 'DROP TABLE t', 'CREATE SPATIAL INDEX sx ON t(pt)'] as $sql) {
+            self::assertTrue(DdlParser::parse($sql)->isSingleTable(), $sql);
+        }
+    }
+
     public function testVersionCommentsSelectStatementAndColumnAttributes(): void
     {
         self::assertInstanceOf(SkippedStatement::class, DdlParser::parse('/*note*/ /*!90000 ALTER TABLE t DROP a */', 80413));

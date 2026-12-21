@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Schema\Builder;
 
 use EasySwoole\MysqlCdc\Schema\Column;
+use EasySwoole\MysqlCdc\Schema\DecimalStorage;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Index;
@@ -85,14 +86,9 @@ final class IndexBinder
             Base::TIMESTAMP => 4 + $fraction,
             Base::DATETIME => 5 + $fraction,
             Base::ENUM, Base::SET => self::memberKeyLength($column),
-            Base::DECIMAL => self::decimalBytes($type->length - $type->scale) + self::decimalBytes($type->scale),
+            Base::DECIMAL => DecimalStorage::bytes($type->length, $type->scale),
             default => throw new SchemaException("无法推导原字段 {$column->name} 的索引长度"),
         };
-    }
-
-    private static function decimalBytes(int $digits): int
-    {
-        return intdiv($digits, 9) * 4 + [0, 1, 1, 2, 2, 3, 3, 4, 4][$digits % 9];
     }
 
     private static function memberKeyLength(Column $column): ?int

@@ -176,7 +176,7 @@ final class Layout
     /** FULL 中的成员按列字符集编码。具名行使用历史成员值，binary 保留原字节。 */
     private static function checkMembers(array $wire, array $members, ?string $charset, int $index): void
     {
-        if (!in_array($charset, ['utf8', 'utf8mb4', 'utf8mb3', 'ascii', 'binary'], true)) {
+        if (!Charset::isUtf8($charset) && $charset !== 'ascii' && $charset !== 'binary') {
             foreach ($wire as $i => $value) {
                 $wire[$i] = Charset::decodeMember($charset, $value)
                     ?? throw new BinlogException("列 {$index} 无法转换 {$charset} 枚举成员");

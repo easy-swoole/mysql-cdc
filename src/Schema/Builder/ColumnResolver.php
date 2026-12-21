@@ -21,10 +21,10 @@ final class ColumnResolver
         if ($type->base->isCharacter()) {
             $collation = Charset::collation($definition->charset, $definition->collation, $tableCollation);
             if ($definition->binary && $collation !== 'binary') {
-                $collation = explode('_', $collation)[0] . '_bin';
+                $collation = Charset::fromCollation($collation) . '_bin';
             }
         }
-        $resolved = self::type($type, explode('_', $collation ?? 'binary')[0]);
+        $resolved = self::type($type, Charset::fromCollation($collation ?? 'binary'));
         if ($collation === 'binary' && !$resolved->members) {
             $resolved = self::binary($resolved);
             $collation = null;
@@ -48,7 +48,7 @@ final class ColumnResolver
         } elseif ($collation === 'binary') {
             $type = self::binary($type);
             $collation = null;
-        } elseif (Charset::width(explode('_', $collation)[0]) > Charset::width($column->charset)) {
+        } elseif (Charset::width(Charset::fromCollation($collation)) > Charset::width($column->charset)) {
             $type = match ($type->base) {
                 Base::TINYTEXT => new ColumnType(Base::TEXT),
                 Base::TEXT => new ColumnType(Base::MEDIUMTEXT),
@@ -133,7 +133,7 @@ final class ColumnResolver
                 $bytes = hex2bin(strlen($value) % 2 ? '0' . $value : $value);
                 if ($charset === 'binary') {
                     $value = $bytes;
-                } elseif (in_array($charset, ['utf8', 'utf8mb3', 'utf8mb4'], true)) {
+                } elseif (Charset::isUtf8($charset)) {
                     // 与 MySQL 字典一致，只保留首个非法字节之前的完整字符。
                     $utf8 = '[\x00-\x7f]|[\xc2-\xdf][\x80-\xbf]'
                         . '|(?:\xe0[\xa0-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]|\xed[\x80-\x9f])[\x80-\xbf]';

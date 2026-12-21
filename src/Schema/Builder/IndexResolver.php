@@ -63,12 +63,18 @@ final class IndexResolver
 
     private function hasIndex(string $name): bool
     {
+        return $this->indexKey($name) !== null;
+    }
+
+    private function indexKey(string $name): int|string|null
+    {
+        $target = IdentifierCase::lower($name);
         foreach ($this->indexes as $key => $_) {
-            if (IdentifierCase::lower((string) $key) === IdentifierCase::lower($name)) {
-                return true;
+            if (IdentifierCase::lower((string) $key) === $target) {
+                return $key;
             }
         }
-        return false;
+        return null;
     }
 
     private function renameIndex(string $old, string $new): void
@@ -82,13 +88,8 @@ final class IndexResolver
 
     private function dropIndex(string $name): void
     {
-        foreach ($this->indexes as $key => $_) {
-            if (IdentifierCase::lower((string) $key) === IdentifierCase::lower($name)) {
-                unset($this->indexes[$key]);
-                return;
-            }
-        }
-        throw new SchemaException("索引不存在：{$name}");
+        $key = $this->indexKey($name) ?? throw new SchemaException("索引不存在：{$name}");
+        unset($this->indexes[$key]);
     }
 
     public function addIndex(?string $name, Index $index): void

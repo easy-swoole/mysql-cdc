@@ -116,8 +116,10 @@ final class XaStore
             }
             [$tables, $sql, $rows] = $data;
             unset($data);
-            $schemas = $events = [];
-            foreach ($rows as $row) {
+            $schemas = [];
+            // 逐项替换已解码的行，避免同时保留两份完整列表。
+            for ($i = 0, $count = count($rows); $i < $count; ++$i) {
+                $row = $rows[$i];
                 if (!array_is_list($row) || count($row) !== 7) {
                     throw new \UnexpectedValueException('行记录不完整');
                 }
@@ -130,13 +132,13 @@ final class XaStore
                     throw new \UnexpectedValueException('行镜像、表结构或 SQL 引用无效');
                 }
                 $schemas[$name] ??= SnapshotCodec::decodeTable(...$tables[$name]);
-                $events[] = Event::dml($kind, $database, $name, $schemas[$name],
+                $rows[$i] = Event::dml($kind, $database, $name, $schemas[$name],
                     $before, $after, $timestamp, $sqlId === null ? null : $sql[$sqlId]);
             }
         } catch (\Throwable $error) {
             throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段解码失败', $error);
         }
-        return $end->withPreparedEvents($events, $gtid);
+        return $end->withPreparedEvents($rows, $gtid);
     }
 
     private static function digest(string $xid, ?string $gtid, string $header, string $payload): string

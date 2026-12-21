@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
+use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
@@ -15,6 +16,7 @@ use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PDO;
+use Swoole\Coroutine;
 
 final class HistoryTest extends MySqlTestCase
 {
@@ -22,7 +24,7 @@ final class HistoryTest extends MySqlTestCase
         e ENUM('春','秋'), v ENUM('é','ö') CHARACTER SET latin1,
         s SET('é','ö') CHARACTER SET latin1, KEY Étape (État)";
 
-    private function withTable(callable $test, string $columns = self::COLUMNS): void
+    private function withTable(callable $test, ?string $columns = self::COLUMNS): void
     {
         $this->config->setServerId(19025);
         $this->config->setDatabase('cdc_test');
@@ -32,7 +34,9 @@ final class HistoryTest extends MySqlTestCase
             $sql->connect();
             $t = 'history_' . bin2hex(random_bytes(4));
             try {
-                $sql->query("CREATE TABLE {$t} ({$columns})");
+                if ($columns !== null) {
+                    $sql->query("CREATE TABLE {$t} ({$columns})");
+                }
                 $test($sql, new MysqlCdc($this->config), $t);
             } finally {
                 $sql->query("DROP TABLE IF EXISTS {$t}");
@@ -49,6 +53,88 @@ final class HistoryTest extends MySqlTestCase
             $cdc->stop();
         }, StartupMode::RESUME);
         return $received;
+    }
+
+    public function testAutoDoesNotExposeStreamBeforeSavingInitialCheckpoint(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $db = new PDO('sqlite:' . $this->config->getSqlitePath());
+            $db->exec('CREATE TABLE cdc_schema (conflict INT)');
+            try {
+                $cdc->events()->current();
+                self::fail('初始断点未落盘时不能交付事件');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
+            }
+            self::assertNull($cdc->getCheckpoint());
+            $db->exec('DROP TABLE cdc_schema');
+            $stream = $cdc->events();
+            self::assertSame(EventType::ROTATE, $stream->current()->type);
+            $initial = $cdc->getCheckpoint();
+            self::assertNotNull($initial);
+            $sql->query("INSERT INTO {$t} VALUES (900001)");
+            $stream->next();
+            self::assertSame(EventType::FORMAT_DESCRIPTION, $stream->current()->type);
+            $stream->next();
+            self::assertContains($stream->current()->type, [EventType::GTID, EventType::ANONYMOUS_GTID]);
+            unset($stream);
+            self::assertEquals($initial, $cdc->getCheckpoint());
+            self::assertSame(['id' => 900001], self::next($cdc)->getEvents()[0]->getAfter());
+        }, 'id INT PRIMARY KEY');
+    }
+
+    public function testDirectAutoSubscribeStartsAtFirstNewTransaction(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $sql->query("INSERT INTO {$t} VALUES (900000)");
+            $error = null;
+            Coroutine::create(static function () use ($cdc, $sql, $t, &$error): void {
+                try {
+                    $deadline = microtime(true) + 10;
+                    while ($cdc->getCheckpoint() === null && microtime(true) < $deadline) {
+                        Coroutine::sleep(0.01);
+                    }
+                    self::assertNotNull($cdc->getCheckpoint());
+                    $sql->query("INSERT INTO {$t} VALUES (900001)");
+                } catch (\Throwable $e) {
+                    $error = $e;
+                    $cdc->stop();
+                }
+            });
+            $ids = [];
+            $cdc->subscribe(static function (Transaction $tx) use ($cdc, &$ids): void {
+                $ids[] = $tx->getEvents()[0]->getAfter()['id'];
+                $cdc->stop();
+            });
+            if ($error !== null) {
+                throw $error;
+            }
+            self::assertSame([900001], $ids);
+            $sql->query("INSERT INTO {$t} VALUES (900002)");
+            self::assertSame(['id' => 900002], self::next($cdc)->getEvents()[0]->getAfter());
+        }, 'id INT PRIMARY KEY');
+    }
+
+    public function testBitLiteralMembersSurviveCreateAlterAndRestart(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $cdc->initialize();
+            $sql->query("CREATE TABLE {$t} (id INT PRIMARY KEY,
+                e ENUM(B'1100001',0b01100010) CHARACTER SET binary,
+                s SET(b'0000000001100001',0b01100010) CHARACTER SET binary)");
+            $sql->query("INSERT INTO {$t} VALUES (1,1,3)");
+            $sql->query("ALTER TABLE {$t} MODIFY e ENUM(B'1100001',0b01100010,b'11101001') CHARACTER SET binary");
+            $sql->query("INSERT INTO {$t} VALUES (2,3,1)");
+            self::assertTrue(self::next($cdc)->isDdl());
+            $first = self::next(new MysqlCdc($this->config))->getEvents()[0];
+            self::assertSame(['id' => 1, 'e' => 'a', 's' => "\0a,b"], $first->getAfter());
+            self::assertTrue(self::next($cdc)->isDdl());
+            $second = self::next(new MysqlCdc($this->config))->getEvents()[0];
+            self::assertSame(['id' => 2, 'e' => "\xe9", 's' => "\0a"], $second->getAfter());
+            $saved = $cdc->getCheckpoint();
+            $fresh = $cdc->reset();
+            self::assertSame(array_column($fresh->tables[$t], 'COLUMN_TYPE'), array_column($saved->tables[$t], 'COLUMN_TYPE'));
+        }, null);
     }
 
     public function testNamesAndMembersSurviveRestartAndReorder(): void

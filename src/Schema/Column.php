@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema;
 
+use EasySwoole\MysqlCdc\Schema\Builder\Charset;
 use EasySwoole\MysqlCdc\Schema\Enum\GeneratedType;
 
 /** 结构中的列已解析完默认属性。 */
@@ -20,7 +21,7 @@ final class Column
         public readonly int $position = 0,
         public readonly string $key = '',
     ) {
-        $this->charset = $collation === null ? null : explode('_', $collation)[0];
+        $this->charset = $collation === null ? null : Charset::fromCollation($collation);
     }
 
     public function toArray(): array

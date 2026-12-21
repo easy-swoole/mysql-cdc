@@ -51,12 +51,13 @@ final class SchemaDecoder
      */
     public function stream(iterable $events, bool $allowPartialRowImages = true): Generator
     {
-        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $allowPartialRowImages);
-        return $this->read($events, $assembler);
+        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid);
+        return $this->read($events, $assembler, $allowPartialRowImages);
     }
 
-    private function read(iterable $events, ?TransactionAssembler $assembler): Generator
-    {
+    private function read(
+        iterable $events, ?TransactionAssembler $assembler, bool $allowPartialRowImages = true,
+    ): Generator {
         $schema = new SubscriptionSchema($this->snapshot);
         $file = $this->snapshot->checkpoint->file;
         $version = null;
@@ -96,13 +97,13 @@ final class SchemaDecoder
                         }
                         if ($maps[$data->tableId] !== null) {
                             [$map, $table, $names, $decoder] = $maps[$data->tableId];
-                            foreach ($decoder->decode($event) as $row) {
-                                $named = new NamedRow($map->database, $map->table, $table, $event,
-                                    self::named($row->before, $names), self::named($row->after, $names));
+                            foreach ($decoder->decode($event, $allowPartialRowImages) as $row) {
+                                $before = self::named($row->before, $names);
+                                $after = self::named($row->after, $names);
                                 if ($assembler === null) {
-                                    yield $named;
+                                    yield new NamedRow($map->database, $map->table, $table, $event, $before, $after);
                                 } else {
-                                    $assembler->add($named);
+                                    $assembler->add($event, $map, $table, $before, $after);
                                 }
                             }
                         }

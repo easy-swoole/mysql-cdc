@@ -217,7 +217,7 @@ flowchart LR
     B --> D["采集或重置 · S01、S11、S14、S16"]
     B --> E["文件、摘要或心跳 · S02、S07、S14、S28、S30、S40、S41"]
     A -->|字段和值| F{"核对行"}
-    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44、S45"]
+    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44、S45、S46"]
     F --> H["缺列或 NULL · S05、S13、S31"]
     A -->|回滚交付| R["状态、过滤和重试 · S21 至 S25、S34、S36"]
     A -->|QUERY| Q["对象归属与语句分类 · S26、S27、S32、S33、S35、S38"]
@@ -249,7 +249,7 @@ flowchart LR
 
 ### 验证进度
 
-以 `67d1f5c` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
+以 `ad35060` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
 
 | 场景 | 现有证据 | 下一次验证 |
 |---|---|---|
@@ -270,6 +270,7 @@ flowchart LR
 | S40、S41 | 离线验证通过，覆盖原始事件流、具名行解码、事务订阅及轮转 | 实机复验三个公开入口从历史前缀切入实时流、轮转后重连 |
 | S42 至 S44 | 离线验证通过，覆盖连续改名、10 万行事务、混合事务重试、XA 重启及切换镜像策略 | 实机对照源端列序、建表写入的日志边界和 XA 准备段 |
 | S45 | 两版本实机验证 latin1、utf8mb4 和 binary，覆盖 ALTER、断点恢复与重新采集 | 增加编码时须证明能唯一还原成员字节 |
+| S46 | 两版本、两种元数据模式通过，含位字面量、DDL 回放、重启和重新采集 | 其他字符集的位字面量仍需逐一核对源端字节 |
 
 ### 已建立的恢复与字段用例
 
@@ -318,9 +319,9 @@ flowchart LR
 
 <a id="review-cases"></a>
 
-### 新增验收 · S25 至 S45
+### 新增验收 · S25 至 S46
 
-这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S33、S35、S36、S38 的源端回归见 [SourceQueryTest](tests/Integration/SourceQueryTest.php)。S37、S45 的字典、转换和重启见 [HistoryTest](tests/Integration/HistoryTest.php)。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。S40、S41 见 [ContinuityTest](tests/Unit/ContinuityTest.php)，S42 至 S44 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 和 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
+这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S33、S35、S36、S38 的源端回归见 [SourceQueryTest](tests/Integration/SourceQueryTest.php)。S37、S45、S46 的字典、转换和重启见 [HistoryTest](tests/Integration/HistoryTest.php)。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。S40、S41 见 [ContinuityTest](tests/Unit/ContinuityTest.php)，S42 至 S44 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 和 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
 
 #### S25　同一条 XA ROLLBACK 的三种上下文
 
@@ -598,11 +599,73 @@ SELECT id, HEX(e), HEX(s) FROM t ORDER BY id;
 - 反例将 SET 第二个成员换成 `X'E9'`，两版本均在 ALTER 时报 3507。保留原表定义，不把未产生的 DDL 加入回放。
 - 离线反例使用 `e ENUM(X'e9') CHARACTER SET latin1` 和 `s SET(X'93fa') CHARACTER SET cp932`。当前不支持仅从 cp932 文本反推原始字节，须在交付 DDL 前停止。原断点与结构保持不变，不能在 MINIMAL 下猜成员，在 FULL 下依靠后续不匹配才发现错误。
 
+<a id="bit-members"></a>
+
+#### S46　ENUM、SET 位字面量与历史结构
+
+```sql
+CREATE TABLE bits (
+  id INT PRIMARY KEY,
+  e ENUM(B'1100001',0b01100010) CHARACTER SET binary,
+  s SET(b'0000000001100001',0b01100010) CHARACTER SET binary
+);
+INSERT INTO bits VALUES (1,1,3);
+```
+
+- 位串从右到左每八位构成一个字节，左端不足八位补零，保留显式前导零字节。上例的 ENUM 成员为 `61`、`62`，SET 为 `0061`、`62`。按数值写入后，`HEX(e)` 为 `61`、`HEX(s)` 为 `00612C62`。
+- 从建表前的 P0 读到 DDL，确认后重启，再读取 INSERT。MINIMAL 和 FULL 的具名行都应与源表相同。重新采集与 DDL 演进的成员、顺序相同。另测超过 64 位的成员、字符集转换及 ALTER 修改成员。
+- 成员使用 MySQL 的 `text_string` 语法。字符集引导符、N 前缀、相邻字符串拼接不能直接套用 DEFAULT 的规则。已识别的目标 DDL 解析失败仍停止，保留原断点。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
 
 ### 本轮验证
+
+基线 `ad35060` 加本轮工作区变更。PHP 8.5.11、PHPUnit 10.5.67，单元套件 **2,578 项、12,267 次断言通过**。两个隔离的 Docker 实例均为 ROW、完整行镜像和 CRC32。每次切换元数据后重新连接，同一套集成测试按配置分别计数。
+
+| MySQL | GTID | 元数据 | 集成用例 / 断言 | S12 万行回放 |
+|---|---|---|---:|---:|
+| 8.0.46 | OFF | MINIMAL | 1,592 / 48,168 | 159.5 ms |
+| 8.0.46 | OFF | FULL | 1,592 / 48,168 | 146.8 ms |
+| 8.4.13 | ON | MINIMAL | 1,592 / 48,169 | 152.3 ms |
+| 8.4.13 | ON | FULL | 1,592 / 48,169 | 153.6 ms |
+
+四组 [S12 回放](tests/Workload/ReplayTest.php) 分别通过 10,108 次断言。[独立恢复测试](tests/Docker/RecoveryTest.php) 另建 8.0 和 8.4 实例，2 项、54 次断言通过，覆盖历史替换、重启、待决 XA 和强杀恢复。S46 建表后的首行成员为 `61`、`00612C62`，ALTER 增加成员后重启读取第二行得到 `E9`、`0061`，结构演进和重新采集的列定义一致。空位串、72 位成员及 latin1 转换另有离线覆盖。
+
+#### V01 与 V05 启动采样
+
+Apple M4，本机 Docker，启动采样未启用 TLS 和协议压缩。以下各取一次，连接数与复制请求数来自源端 Connections 差值和通用查询日志。V01 用 8.0.46、FULL，对同一前缀计时至 `events()` 首个模拟 ROTATE，不含后续业务写入和回调。
+
+| P0 与 P1 相同 | `ad35060` | 本轮 | 总连接数 | Binlog Dump 次数 |
+|---|---:|---:|---:|---:|
+| 1,049,050 | 36.16 ms | 19.26 ms | 3 → 2 | 2 → 1 |
+| 134,258,461 | 1,350.38 ms | 681.42 ms | 3 → 2 | 2 → 1 |
+
+另在 [HistoryTest](tests/Integration/HistoryTest.php) 验证初始落盘失败时不交付，排除冲突后可重试。直接 AUTO 订阅跳过起点前的 900000，只交付 900001，RESUME 后收到 900002。未测 1,024 MiB、实际网络字节数和所有入口的首笔回调延迟。
+
+V05 用 8.4.13、MINIMAL，每表一个主键和一个普通索引。只计 `SchemaSnapshotReader::read()`，100、1,000、5,000 张表分别执行 100、1,000、5,000 次 SHOW CREATE TABLE，另各有 3 次批量查询，耗时 50.8、468.6、2,468.5 ms。另在 5,000 张表上用通用查询日志确认以下注入均发生在两次源端位点查询之间。
+
+| 窗口内操作 | P0 → P1 | 实际结果 |
+|---|---|---|
+| 100 笔 INSERT | `binlog.000019:1999` → `30599` | 2 次 Binlog Dump，首回调约 2,496 ms，依次收到 id 1 至 100，最终确认 30599 |
+| 1 条 ALTER | `binlog.000020:1999` → `2203` | 窗口检查失败，无新断点 |
+| 1 次轮转 | `binlog.000021:1999` → `binlog.000022:1999` | 拒绝跨文件采集，无新断点 |
+
+#### V07 与 V08 本地对照
+
+[RowStreamTest](tests/Workload/RowStreamTest.php) 构造连续事件，核对每行主键、回调次数、最终位点和 SQLite 写入次数。按工作区与基线交替执行各三次，取中位数。包含构造流、解码、回调、SQLite WAL 和 `synchronous=FULL` 确认，SQLite 位于本机临时目录，未计网络及下游 I/O。
+
+| 10 万行的拆分方式 | `ad35060` | 本轮 | 两组 PHP 峰值 |
+|---|---:|---:|---:|
+| 1 笔、100 个 WRITE_ROWS | 129.7 ms | 105.9 ms | 69.8 MiB |
+| 1 笔、1,000 个 WRITE_ROWS | 132.5 ms | 109.3 ms | 69.9 MiB |
+| 1 笔、10,000 个 WRITE_ROWS | 160.3 ms | 135.5 ms | 69.9 MiB |
+| 10 万笔、每笔一行 | 5,217.4 ms | 4,862.1 ms | 9.9 MiB |
+
+V07 按代码路径推导，严格检查从每行一次变为每个 ROWS 事件一次，未插桩计数。V08 每秒约 19,167 → 20,567 笔，另用 PDO 语句类单独计数，普通位点 UPDATE 预处理从 100,000 次降至 1 次，两组均独立确认 100,000 次。DDL 交替、写入失败重试、旧位点冲突和重开由 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 覆盖。所有耗时仅描述本机样本。
+
+### ad35060 验证
 
 基线 `67d1f5c`，含本轮工作区变更。PHP 8.5.11、PHPUnit 10.5.67，单元套件 **2,571 项、12,229 次断言通过**。使用两个隔离的 Docker 实例，均为 ROW、完整行镜像和 CRC32。每次切换 `binlog_row_metadata` 后重新建立连接，分别执行集成套件和独立的 [S12 回放](tests/Workload/ReplayTest.php)。各行是同一套用例在不同配置下的结果。
 
@@ -644,7 +707,7 @@ SELECT id, HEX(e), HEX(s) FROM t ORDER BY id;
 
 ## 5. 下一轮规模和故障验证
 
-以下均为计划，尚未执行。每组固定 MySQL 版本、GTID、元数据、校验方式、TLS、网络压缩和 SQLite 所在磁盘。记录实际字节数、每组重复次数、机器配置和回调工作量。先核对行、事务、表结构与位点，再比较延迟和容量。
+以下给出测量方法，已执行的范围和结果单列于验证记录。每组固定 MySQL 版本、GTID、元数据、校验方式、TLS、网络压缩和 SQLite 所在磁盘。记录实际字节数、每组重复次数、机器配置和回调工作量。先核对行、事务、表结构与位点，再比较延迟和容量。
 
 | 编号 | 数据量和操作 | 必须满足的结果 | 额外记录 |
 |---|---|---|---|
@@ -652,8 +715,10 @@ SELECT id, HEX(e), HEX(s) FROM t ORDER BY id;
 | V02 普通大事务 | 固定 10 万行、每行 128 字节载荷，分别拆成 1、100、1,000 笔等量事务 | 三组主键集合和值相同，回调数分别为 1、100、1,000。中断后只能从完整边界重读 | 单笔组装峰值、回调时长、SQLite 确认延迟 |
 | V03 XA 积压 | 分别准备 1、32、256 个分支，每支 100 行。穿插 1 笔普通事务后重启。偶数分支回滚，奇数分支逆序提交，编号从 1 开始 | 普通事务先交付，恢复后分别收到 1、16、128 笔 XA 提交及 0、16、128 笔 XA 回滚，每笔均有 100 行。应用过滤回滚后只写入提交行，最后待决数为 0 | 准备段总字节、SQLite 和 WAL 峰值、序列化及恢复内存 |
 | V04 本地写入失败 | 使用限额临时卷，分别在 PREPARE、DDL 确认、XA COMMIT 或 XA ROLLBACK 确认时耗尽空间，释放空间后续读 | 写入失败不得留下部分更新。重开数据库后检查位点、列序、待决数，允许重试尚未确认的回调 | 错误原因、故障前后位点、重试次数 |
-| V05 并发采集 | 采集 100 张表期间持续写入带递增 id 的行。另分两轮在确认的 P0 与 P1 之间分别注入 1 条 ALTER、1 次轮转 | 仅普通 DML 时不漏掉 P0 之后的行。含 DDL 或轮转时不发布新快照。若无法证明注入在窗口内则本次无效 | P0、P1、注入位置、首笔回调和采集耗时 |
+| V05 并发采集 | 分别采集 100、1,000、5,000 张表，记录有索引表数、SHOW CREATE TABLE 查询数。采集期间持续写入带递增 id 的行。另分两轮在确认的 P0 与 P1 之间分别注入 1 条 ALTER、1 次轮转 | 仅普通 DML 时不漏掉 P0 之后的行。含 DDL 或轮转时不发布新快照。若无法证明注入在窗口内则本次无效 | P0、P1、注入位置、首笔回调和采集耗时 |
 | V06 Group Replication 兼容性 | 在隔离 MGR 集群采集 100 张表，分别在普通写入、视图切换时记录 P0 至 P1 的完整事件类型及位置 | 当前策略遇到窗口白名单外事件时拒绝发布，旧快照和待决 XA 不变。采集到真实样本后再评估哪些事件可安全接受 | 成员角色、源 UUID、是否实际出现 TRANSACTION_CONTEXT、VIEW_CHANGE、IGNORABLE、首次拒绝位置 |
+| V07 行解码 | 同一笔 10 万行，按 100、1,000、10,000 个 WRITE_ROWS 事件拆分，主键为 1 至 100000 | 各交付一次，校验所有行的顺序与值。严格模式按事件检查列集合，UPDATE 分别检查两侧，NULL 位图仍逐行处理 | 事件数、耗时、峰值内存，分开记录校验次数的推导与实测 |
+| V08 高频确认 | 10 万笔单行事务，复用一个本地写连接。另测 DDL 交替、确认失败及重开 | 每次成功仅推进一笔，旧位点冲突仍报错。无结构更新的 UPDATE 按写连接复用，重开后重新准备 | 成功确认次数、预处理次数、耗时和吞吐，区分本地确认和端到端 |
 
 ### V01 的计量口径
 
@@ -662,21 +727,25 @@ SELECT id, HEX(e), HEX(s) FROM t ORDER BY id;
 | 路径 | 当前预计扫描次数 | 若起点前缀为 128 MiB，预计读取的历史事件量 |
 |---|---:|---:|
 | 独立 `initialize()` 创建快照，不接续消费 | 1 | 约 128 MiB，仅核对起点 |
-| 直接 `subscribe()`，AUTO 无断点 | 2 | 约 256 MiB |
+| 任一流式入口，首次 AUTO 且 P0 = P1 | 1 | 约 128 MiB，复用正式连接 |
+| 任一流式入口，首次 AUTO 且 P0 < P1 | 2 | 约 256 MiB 加采集窗口，仍从 P0 交付 |
 | `reset()` 后以 RESUME 订阅 | 2 | 约 256 MiB |
 | 已有有效断点，直接 RESUME 订阅 | 1 | 约 128 MiB |
 | 独立初始化后再以 RESUME 订阅 | 合计 2 | 约 256 MiB |
 
-次数是当前实现的测量基线，允许未来减少。必须保持的结果是有消费的各组都只收到一次 id=900001，确认后重启不重发。协议头、TLS 和 zlib 会改变线上字节数，不能将两次逻辑扫描直接换算为两倍网络流量。采集窗口有并发写入时另按 V05 核对，不能因复用连接跳过 P0 到 P1 的数据。
+`ad35060` 的首次 AUTO 两种情况都扫描两次。新路径不预读 P0 之后的第一笔，初始断点保存失败必须关闭正式流且不能交付。必须保持的结果是有消费的各组都只收到一次 id=900001，确认后重启不重发。协议头、TLS 和 zlib 会改变线上字节数，不能将两次逻辑扫描直接换算为两倍网络流量。采集窗口有并发写入时另按 V05 核对，不能因复用连接跳过 P0 到 P1 的数据。
 
 ### 集中验证入口
 
-先审查状态转换和失败路径。方案稳定或需要规模验证时再运行以下命令。常规套件不包含独立 Docker 和回放目录。V01 至 V06 还需要各自的测试准备。以下命令仅覆盖现有用例，新增的目标行为需补齐对应断言并单独记录结果。
+先审查状态转换和失败路径。方案稳定或需要规模验证时再运行以下命令。常规套件不包含独立 Docker 和回放目录。V01 至 V08 需要各自的测试准备。以下命令仅覆盖现有用例，新增的目标行为需补齐对应断言并单独记录结果。
 
 ```sh
 # 离线解析、事务边界和 SQLite
 vendor/bin/phpunit --testsuite unit
 vendor/bin/phpunit --testsuite unit --filter 'Canal/|Maxwell/'
+
+# V07、V08。本地构造 10 万行，使用临时 SQLite
+php -d memory_limit=384M vendor/bin/phpunit tests/Workload/RowStreamTest.php
 
 # 独立创建、重置、重启和销毁测试容器，不使用外部 CDC_TEST_PORT
 vendor/bin/phpunit tests/Docker/RecoveryTest.php

@@ -27,4 +27,9 @@ final class AlterTable implements DdlStatement
         }
         return null;
     }
+
+    public function isSingleTable(): bool
+    {
+        return $this->exchange === null;
+    }
 }

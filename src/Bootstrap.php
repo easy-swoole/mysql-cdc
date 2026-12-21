@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use Closure;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
@@ -16,14 +17,16 @@ use EasySwoole\Mysqli\Protocol\Connection;
 /** @internal 在持有订阅锁期间采集或校验断点，只在启动时连接源库。 */
 final class Bootstrap
 {
+    /** @param null|Closure(string, string, int): string $openStream 仅用于无并发写入的首次流式启动 */
     public static function initialize(
         Config $config, CheckpointStore $store, StartupMode $mode, ?BinlogHistory $history = null,
+        ?Closure $openStream = null,
     ): StartupSnapshot {
         $snapshot = $store->loadSnapshot();
         if ($snapshot === null && $mode === StartupMode::RESUME) {
             throw new CheckpointException(CheckpointError::NOT_FOUND, '没有可恢复的订阅断点');
         }
-        return self::start($config, $store, $snapshot, $history);
+        return self::start($config, $store, $snapshot, $history, $openStream);
     }
 
     public static function reset(Config $config, CheckpointStore $store): Checkpoint
@@ -32,7 +35,8 @@ final class Bootstrap
     }
 
     private static function start(
-        Config $config, CheckpointStore $store, ?StartupSnapshot $snapshot, ?BinlogHistory $history, bool $replace = false,
+        Config $config, CheckpointStore $store, ?StartupSnapshot $snapshot, ?BinlogHistory $history,
+        ?Closure $openStream = null, bool $replace = false,
     ): StartupSnapshot {
         if ($config->getDatabase() === '') {
             throw new \InvalidArgumentException('请指定订阅的 database');
@@ -102,7 +106,10 @@ final class Bootstrap
             if ($lastFile !== $file || $end < $position) {
                 throw new BootstrapException('采集表结构期间 binlog 发生轮转或回退，请重新初始化');
             }
-            $digest = (new ReplicationConnection($config))->inspect($source['uuid'], $file, $position, $end);
+            // 有并发写入时临时连接必须读到 P1，正式连接仍从 P0 重放窗口内的事务。
+            $digest = $position === $end && $openStream !== null
+                ? $openStream($source['uuid'], $file, $position)
+                : (new ReplicationConnection($config))->inspect($source['uuid'], $file, $position, $end);
             $checkpoint = new Checkpoint(
                 $source['uuid'], $source['db_name'], $file, $position, $tables, $metadata, $lowerCaseTableNames,
                 historyDigest: $digest,

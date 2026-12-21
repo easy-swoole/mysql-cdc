@@ -15,4 +15,9 @@ final class CreateTable implements DdlStatement
         public readonly ?TableName $like = null,
     ) {
     }
+
+    public function isSingleTable(): bool
+    {
+        return true;
+    }
 }

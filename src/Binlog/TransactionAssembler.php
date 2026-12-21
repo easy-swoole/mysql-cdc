@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
-use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
+use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
+use EasySwoole\MysqlCdc\EventType as ChangeType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionStatus;
 
@@ -24,19 +26,19 @@ final class TransactionAssembler
     /** @var list<ChangeEvent> */
     private array $changes = [];
 
-    public function __construct(
-        private readonly string $serverUuid,
-        private readonly bool $allowPartialRowImages,
-    ) {
+    public function __construct(private readonly string $serverUuid)
+    {
     }
 
-    public function add(NamedRow $row): void
+    public function add(Event $event, TableMap $map, Table $table, ?array $before, ?array $after): void
     {
-        $event = ChangeEvent::row($row, $this->sql);
-        if (!$this->allowPartialRowImages && $event->hasPartialImage()) {
-            throw new BinlogException("{$event->getDatabase()}.{$event->getTable()} 行镜像不完整");
-        }
-        $this->changes[] = $event;
+        $type = match ($event->type) {
+            EventType::WRITE_ROWS => ChangeType::INSERT,
+            EventType::UPDATE_ROWS => ChangeType::UPDATE,
+            EventType::DELETE_ROWS => ChangeType::DELETE,
+        };
+        $this->changes[] = ChangeEvent::dml($type, $map->database, $map->table, $table,
+            $before, $after, $event->timestamp, $this->sql);
     }
 
     public function query(Event $event, string $file, ChangeEvent|QueryKind|XaCommand $query): ?Transaction

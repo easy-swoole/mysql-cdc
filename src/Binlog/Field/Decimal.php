@@ -6,19 +6,18 @@ namespace EasySwoole\MysqlCdc\Binlog\Field;
 
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Schema\DecimalStorage;
 
 /** @internal NEWDECIMAL 每九位十进制数占四字节。始终返回定标字符串。 */
 final class Decimal
 {
-    private const BYTES = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-
     public static function decode(Reader $input, int $precision, int $scale): string
     {
         if ($precision < 1 || $precision > 65 || $scale > 30 || $scale > $precision) {
             throw new BinlogException("无效的 DECIMAL({$precision},{$scale})");
         }
         $integer = $precision - $scale;
-        $size = self::size($integer) + self::size($scale);
+        $size = DecimalStorage::bytes($precision, $scale);
         $packed = $input->take($size);
         $negative = (ord($packed[0]) & 0x80) === 0;
         $packed[0] = chr(ord($packed[0]) ^ 0x80);
@@ -38,17 +37,12 @@ final class Decimal
         return $value;
     }
 
-    private static function size(int $digits): int
-    {
-        return intdiv($digits, 9) * 4 + self::BYTES[$digits % 9];
-    }
-
     private static function group(Reader $digits, int $width): string
     {
         if (!$width) {
             return '';
         }
-        $n = $digits->bigEndian(self::BYTES[$width]);
+        $n = $digits->bigEndian(DecimalStorage::groupBytes($width));
         if ($n >= 10 ** $width) {
             throw new BinlogException('DECIMAL 数字段超出位数');
         }

@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
-use EasySwoole\MysqlCdc\Binlog\EventType as BinlogType;
 use EasySwoole\MysqlCdc\Schema\Table;
 
 /** 一行 DML 或一条 DDL。多表 DDL 通过 getSchemaChanges() 读取所有受影响的表。 */
@@ -25,18 +23,6 @@ final class Event
         /** @internal DDL 后的库默认排序规则，删库后为 null。 */
         public readonly ?string $databaseCollation,
     ) {
-    }
-
-    /** @internal */
-    public static function row(NamedRow $row, ?string $sql): self
-    {
-        $type = match ($row->event->type) {
-            BinlogType::WRITE_ROWS => EventType::INSERT,
-            BinlogType::UPDATE_ROWS => EventType::UPDATE,
-            BinlogType::DELETE_ROWS => EventType::DELETE,
-        };
-        return self::dml($type, $row->database, $row->table, $row->schema, $row->before, $row->after,
-            $row->event->timestamp, $sql);
     }
 
     /** @internal 从行事件或 XA 准备段恢复一行。 */

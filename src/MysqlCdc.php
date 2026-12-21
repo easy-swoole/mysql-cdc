@@ -130,11 +130,20 @@ class MysqlCdc
         $connection = null;
         try {
             $history = $subscription?->history ?? new BinlogHistory();
-            $snapshot = Bootstrap::initialize($config, $store, $mode, $history);
-            $config->setDatabase('');
-            $connection = new ReplicationConnection($config);
+            $replica = clone $config;
+            $replica->setDatabase('');
+            $connection = new ReplicationConnection($replica);
             // 订阅依靠心跳检查停止请求和空事务刷新期限，原始流沿用原心跳周期。
-            $events = $connection->events($snapshot->checkpoint, $serverId, $subscription === null ? 30.0 : 1.0);
+            $heartbeat = $subscription === null ? 30.0 : 1.0;
+            $events = null;
+            $openStream = static function (string $uuid, string $file, int $position) use (
+                $connection, $serverId, $heartbeat, &$events,
+            ): string {
+                [$digest, $events] = $connection->open($uuid, $file, $position, $serverId, $heartbeat);
+                return $digest;
+            };
+            $snapshot = Bootstrap::initialize($config, $store, $mode, $history, $openStream);
+            $events ??= $connection->events($snapshot->checkpoint, $serverId, $heartbeat);
             // 订阅在 run 内跟踪同一条流并冻结确认摘要。只读入口也须验证实时位置。
             if ($subscription === null) {
                 $events = $history->track($snapshot->checkpoint, $events);

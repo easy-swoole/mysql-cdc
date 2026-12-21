@@ -79,6 +79,28 @@ final class RowDecoderTest extends TestCase
         return self::event($type, pack('VvvvC', $id, 0, 1, 2, $columns) . $bytes);
     }
 
+    #[TestWith(["\x01\x03"])]
+    #[TestWith(["\x03\x02"])]
+    public function testStrictUpdateChecksBothColumnSetsBeforeReadingValues(string $bitmaps): void
+    {
+        $decoder = new RowDecoder(self::map("\x01\x01", '', "\x01\x01\x00")->data);
+        $rows = self::rows($bitmaps . "\0", 2, 1, EventType::UPDATE_ROWS);
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('d.t 行镜像不完整');
+        $decoder->decode($rows, false)->current();
+    }
+
+    public function testStrictUpdateAcceptsDifferentNullsInEachRow(): void
+    {
+        $decoder = new RowDecoder(self::map("\x01\x01", '', "\x01\x01\x00")->data);
+        $rows = self::rows("\x03\x03\x01\x07\x02\x08\x03\x00\x09\x0a", 2, 1, EventType::UPDATE_ROWS);
+        $changes = iterator_to_array($decoder->decode($rows, false));
+        self::assertSame([null, 7], $changes[0]->before);
+        self::assertSame([8, null], $changes[0]->after);
+        self::assertSame([null, null], $changes[1]->before);
+        self::assertSame([9, 10], $changes[1]->after);
+    }
+
     public function testSparseUpdateUsesPresentColumnOrdinalForNulls(): void
     {
         $map = self::map(str_repeat("\x01", 10), '', "\x01\x02\x00\x00");

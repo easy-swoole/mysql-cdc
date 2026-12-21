@@ -10,4 +10,9 @@ final class TruncateTable implements DdlStatement
         public readonly TableName $table,
     ) {
     }
+
+    public function isSingleTable(): bool
+    {
+        return true;
+    }
 }
