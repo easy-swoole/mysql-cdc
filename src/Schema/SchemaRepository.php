@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Schema\Builder\SchemaApplier;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
+use EasySwoole\MysqlCdc\SchemaChange;
 
 /** 仅管理当前消费位点的内存结构。默认保留库表名大小写。 */
 final class SchemaRepository
@@ -23,7 +24,7 @@ final class SchemaRepository
 
     private function normalize(string $name): string
     {
-        return $this->lowerCaseTableNames ? IdentifierCase::lower($name) : $name;
+        return IdentifierCase::databaseOrTable($name, $this->lowerCaseTableNames);
     }
 
     public static function fromCheckpoint(Checkpoint $checkpoint): self
@@ -90,10 +91,12 @@ final class SchemaRepository
         $this->applyStatement($database, DdlParser::parse($sql, $serverVersion, $sqlMode));
     }
 
-    public function applyStatement(string $database, DdlStatement $statement): void
+    /** @return list<SchemaChange> 整条语句成功后按执行顺序发布。 */
+    public function applyStatement(string $database, DdlStatement $statement): array
     {
         $applier = new SchemaApplier(new SchemaContext($database, $this->lowerCaseTableNames));
-        [$this->tables, $this->collations] = $applier->apply($statement, $this->tables, $this->collations);
+        [$this->tables, $this->collations, $changes] = $applier->apply($statement, $this->tables, $this->collations);
+        return $changes;
     }
 
     /** 导出指定库的有序列和索引，供后续与消费位点一起保存。 */

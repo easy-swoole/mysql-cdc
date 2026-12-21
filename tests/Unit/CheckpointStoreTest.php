@@ -163,7 +163,7 @@ final class CheckpointStoreTest extends TestCase
     {
         $snapshot = $this->saveOrders();
         $store = new CheckpointStore($this->path);
-        $prepare = new Transaction(null, null, 1, 'source', 'binlog.000031', 550, 600, 123, [],
+        $prepare = new Transaction(null, null, 1, 'source', 'binlog.000031', 550, 600, 123, [], [],
             XaPhase::PREPARE, "X'61',X'',1");
         $store->advance($prepare, 'binlog.000031', 550, 0, hash('sha256', 'prepare'));
         $before = $store->load();

@@ -19,15 +19,15 @@ final class QueryRoutingTest extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->run($this->initial, [self::query(300, 'CREATE TABLE t (id INT)')],
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $this->initial = $this->store->load();
     }
 
     public function testDdlRollbackStopsBeforeMarkerAndReplaysFromOldSchema(): void
     {
-        $events = [self::query(400, 'BEGIN'), self::query(500, 'CREATE TABLE tmp (id INT)'),
-            self::query(600, 'ROLLBACK'), self::query(700, 'TRUNCATE TABLE t')];
+        $events = [$this->query('BEGIN'), $this->query('CREATE TABLE tmp (id INT)'),
+            $this->query('ROLLBACK'), $this->query('TRUNCATE TABLE t')];
         for ($pass = 0; $pass < 2; ++$pass) {
             try {
                 (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
@@ -38,7 +38,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
             }
             $this->store->close();
             self::assertEquals($this->initial, $this->store->load());
-            self::assertSame([300], $this->writes());
+            self::assertSame([$this->initial->position], $this->writes());
         }
     }
 
@@ -61,31 +61,31 @@ final class QueryRoutingTest extends SubscriptionTestCase
     #[TestWith(["CREATE AGGREGATE FUNCTION f RETURNS INTEGER SONAME 'f.so'"])]
     public function testMaintenanceConfirmsOnStopWithoutChangingSchema(string $sql): void
     {
-        $this->consume([self::query(400, $sql)]);
+        $this->consume([$this->query($sql)]);
         $this->store->close();
         $checkpoint = $this->store->load();
-        self::assertSame(400, $checkpoint->position);
+        self::assertSame($this->position, $checkpoint->position);
         self::assertSame($this->initial->tables, $checkpoint->tables);
         self::assertSame($this->initial->schemaMetadata, $checkpoint->schemaMetadata);
         self::assertNotSame($this->initial->historyDigest, $checkpoint->historyDigest);
         $seen = [];
-        (new SubscriptionSession())->run($checkpoint, [self::query(500, 'BEGIN'), ...self::insert(600, 't', 9),
-            self::query(700, 'COMMIT')], $this->store, static function (Transaction $tx) use (&$seen): void {
+        (new SubscriptionSession())->run($checkpoint, [$this->query('BEGIN'), ...$this->insert('t', 9),
+            $this->query('COMMIT')], $this->store, static function (Transaction $tx) use (&$seen): void {
                 self::assertCount(1, $tx->getEvents());
                 $seen[] = $tx->getEvents()[0]->getAfter();
             });
         self::assertSame([['id' => 9]], $seen);
-        self::assertSame([300, 400, 700], $this->writes());
+        self::assertSame([$this->initial->position, $checkpoint->position, $this->position], $this->writes());
     }
 
     public function testSystemDatabaseDoesNotIgnoreGrants(): void
     {
-        $this->initial = new Checkpoint('source', 'mysql', 'log.1', 300, $this->initial->tables,
+        $this->initial = new Checkpoint('source', 'mysql', 'log.1', $this->position, $this->initial->tables,
             $this->initial->schemaMetadata, 0, historyDigest: $this->initial->historyDigest);
         $this->store->initialize($this->initial, true);
         $this->expectException(BinlogException::class);
         $this->expectExceptionMessage('无法判断 QUERY');
-        $this->consume([self::query(400, "GRANT SELECT ON test.t TO 'u'")]);
+        $this->consume([$this->query("GRANT SELECT ON test.t TO 'u'")]);
     }
 
     #[TestWith(['standalone', 'REPAIR TABLE t', '无法判断 QUERY'])]
@@ -113,19 +113,19 @@ final class QueryRoutingTest extends SubscriptionTestCase
     ): void {
         $events = [];
         if ($phase !== 'standalone') {
-            $events[] = self::query(400, $phase === 'ordinary' ? 'BEGIN' : 'XA START ' . self::XA);
-            array_push($events, ...self::insert(500, 't', 7));
+            $events[] = $this->query($phase === 'ordinary' ? 'BEGIN' : 'XA START ' . self::XA);
+            array_push($events, ...$this->insert('t', 7));
             if ($phase === 'ended') {
-                $events[] = self::query(600, 'XA END ' . self::XA);
+                $events[] = $this->query('XA END ' . self::XA);
             }
         }
-        $events[] = self::event(EventType::QUERY, pack('VVCvv', 1, 0, 4, $errorCode, 0) . "test\0" . $sql, 700);
-        $events[] = self::query(800, 'TRUNCATE TABLE t');
+        $events[] = $this->nextEvent(EventType::QUERY, pack('VVCvv', 1, 0, 4, $errorCode, 0) . "test\0" . $sql);
+        $events[] = $this->query('TRUNCATE TABLE t');
         try {
             $this->consume($events);
             self::fail('不能确认异常语句');
         } catch (BinlogException $error) {
-            self::assertStringContainsString('log.1 QUERY 下一位置 700', $error->getMessage());
+            self::assertStringContainsString('log.1 QUERY 下一位置 ' . $events[count($events) - 2]->nextPosition, $error->getMessage());
             self::assertStringContainsString($reason, $error->getMessage());
         }
         self::assertEquals($this->initial, $this->store->load());
@@ -136,59 +136,60 @@ final class QueryRoutingTest extends SubscriptionTestCase
     #[TestWith(['ROLLBACK WORK TO SAVEPOINT s'])]
     public function testSavepointDoesNotEndOrdinaryTransaction(string $rollback): void
     {
-        $events = [self::query(400, 'BEGIN'), self::query(500, 'SAVEPOINT s'), self::query(600, $rollback),
-            ...self::insert(700, 't', 7), self::event(EventType::XID, pack('P', 42), 800)];
+        $events = [$this->query('BEGIN'), $this->query('SAVEPOINT s'), $this->query($rollback),
+            ...$this->insert('t', 7), $this->nextEvent(EventType::XID, pack('P', 42))];
         $this->session->run($this->initial, $events, $this->store, function (Transaction $tx): void {
-            self::assertSame([300], $this->writes());
+            self::assertSame([$this->initial->position], $this->writes());
             self::assertTrue($tx->isCommitted());
             self::assertSame(42, $tx->getXid());
             self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
         });
-        self::assertSame([300, 800], $this->writes());
+        self::assertSame([$this->initial->position, $this->position], $this->writes());
     }
 
     public function testSavepointInXaOnlyConfirmsAtPrepareAndCommit(): void
     {
-        $this->consume([self::query(400, 'XA START ' . self::XA), self::query(500, 'SAVEPOINT s'),
-            self::query(600, 'RELEASE SAVEPOINT s'), ...self::insert(700, 't', 8),
-            self::query(800, 'XA END ' . self::XA),
-            self::event(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a', 900)]);
-        self::assertSame([300, 900], $this->writes());
+        $this->consume([$this->query('XA START ' . self::XA), $this->query('SAVEPOINT s'),
+            $this->query('RELEASE SAVEPOINT s'), ...$this->insert('t', 8),
+            $this->query('XA END ' . self::XA),
+            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')]);
+        $prepared = $this->position;
+        self::assertSame([$this->initial->position, $prepared], $this->writes());
         self::assertCount(1, $this->store->pendingXa());
-        (new SubscriptionSession())->run($this->store->load(), [self::query(1000, 'XA COMMIT ' . self::XA)],
+        (new SubscriptionSession())->run($this->store->load(), [$this->query('XA COMMIT ' . self::XA)],
             $this->store, static function (Transaction $tx): void {
                 self::assertTrue($tx->isCommitted());
                 self::assertSame(['id' => 8], $tx->getEvents()[0]->getAfter());
             });
         self::assertSame([], $this->store->pendingXa());
-        self::assertSame([300, 900, 1000], $this->writes());
+        self::assertSame([$this->initial->position, $prepared, $this->position], $this->writes());
     }
 
     public function testMaintenanceCannotConfirmAnOpenTransaction(): void
     {
-        $events = [self::query(400, 'BEGIN'), ...self::insert(500, 't', 7),
-            self::query(600, 'FLUSH STATUS'), self::query(700, 'COMMIT')];
+        $events = [$this->query('BEGIN'), ...$this->insert('t', 7),
+            $this->query('FLUSH STATUS'), $this->query('COMMIT')];
         $this->session->run($this->initial, $events, $this->store, function (Transaction $tx): void {
-            self::assertSame([300], $this->writes());
-            self::assertSame(700, $tx->getEndPosition());
+            self::assertSame([$this->initial->position], $this->writes());
+            self::assertSame($this->position, $tx->getEndPosition());
             self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
         });
-        self::assertSame([300, 700], $this->writes());
+        self::assertSame([$this->initial->position, $this->position], $this->writes());
     }
 
     public function testFilteredAndUnrelatedQueriesKeepBoundaries(): void
     {
-        $events = [self::query(400, 'BEGIN'), self::query(500, 'CREATE TABLE other.t (id INT)'),
-            ...self::insert(600, 't', 8, 'other'), self::query(700, 'COMMIT'),
-            self::query(900, 'CREATE DEFINER=`u`@`%` PROCEDURE p() BEGIN DROP TABLE t; END'),
-            self::query(1100, 'CREATE OR REPLACE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW v AS SELECT * FROM t'),
-            self::query(1200, 'BEGIN'), ...self::insert(1300, 't', 9), self::query(1400, 'COMMIT')];
+        $events = [$this->query('BEGIN'), $this->query('CREATE TABLE other.t (id INT)'),
+            ...$this->insert('t', 8, 'other'), $this->query('COMMIT'),
+            $this->query('CREATE DEFINER=`u`@`%` PROCEDURE p() BEGIN DROP TABLE t; END'),
+            $this->query('CREATE OR REPLACE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW v AS SELECT * FROM t'),
+            $this->query('BEGIN'), ...$this->insert('t', 9), $this->query('COMMIT')];
         $seen = [];
         $this->session->run($this->initial, $events, $this->store, static function (Transaction $tx) use (&$seen): void {
             $seen[] = $tx->getEvents()[0]->getAfter();
         });
         self::assertSame([['id' => 9]], $seen);
-        self::assertSame([300, 1400], $this->writes());
+        self::assertSame([$this->initial->position, $this->position], $this->writes());
         self::assertSame($this->initial->tables, $this->store->load()->tables);
     }
 }

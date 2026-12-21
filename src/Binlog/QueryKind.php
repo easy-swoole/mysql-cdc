@@ -11,21 +11,7 @@ enum QueryKind
     case COMMIT;
     case ROLLBACK;
     case SAVEPOINT;
-    case XA;
+    case MAINTENANCE;
     case FILTERED;
     case IGNORED;
-
-    public static function control(string $sql): ?self
-    {
-        $sql = trim($sql, " \t\r\n;");
-        return match (true) {
-            strcasecmp($sql, 'BEGIN') === 0 => self::BEGIN,
-            strcasecmp($sql, 'COMMIT') === 0 => self::COMMIT,
-            strcasecmp($sql, 'ROLLBACK') === 0 => self::ROLLBACK,
-            (bool) preg_match('/^XA\s/i', $sql) => self::XA,
-            (bool) preg_match('/^(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+\S/i', $sql)
-                => self::SAVEPOINT,
-            default => null,
-        };
-    }
 }

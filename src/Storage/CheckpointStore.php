@@ -8,7 +8,6 @@ use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Event;
-use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
@@ -219,7 +218,7 @@ final class CheckpointStore
             }
             $table = $change->afterSchema;
             if ($table !== null && ($change->beforeSchema !== $table || $change->beforeTable !== $change->afterTable)) {
-                self::saveTable($db, $change->afterTable, $table->getColumns(), SnapshotCodec::encodeMetadata($table));
+                self::saveTable($db, $change->afterTable, ...SnapshotCodec::encodeTable($table));
             }
         }
     }
@@ -245,12 +244,10 @@ final class CheckpointStore
                 XaStore::forget($db, $transaction);
             }
             $metadata = null;
-            foreach ($transaction->getEvents() as $event) {
-                if ($event->getType() === EventType::DDL) {
-                    self::applyDdl($db, $event);
-                    $metadata = $event->databaseCollation === null
-                        ? ['dropped' => true] : ['collation' => $event->databaseCollation];
-                }
+            foreach ($transaction->getDdlEvents() as $event) {
+                self::applyDdl($db, $event);
+                $metadata = $event->databaseCollation === null
+                    ? ['dropped' => true] : ['collation' => $event->databaseCollation];
             }
             if ($metadata !== null) {
                 $count = (int) $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn();

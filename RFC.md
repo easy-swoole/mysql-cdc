@@ -46,6 +46,8 @@
 
 ### 启动和清空
 
+`events()`、`rows()` 和 `subscribe()` 共用日志连续性要求。校验历史前缀后，每个普通物理事件都必须紧接上个已验证位置。遇到断档、回退或缺少轮转依据时抛 `HISTORY_MISMATCH`。错误位置及其后续事件不能交付或确认。已返回的原始事件和行无法撤回。验收见 [S40、S41](#continuity)。
+
 `initialize()`、`subscribe($callback)`、`events()`、`rows()` 的启动模式只有 `StartupMode::AUTO`（默认）和 `StartupMode::RESUME`。可直接调用 `subscribe($callback)`。需要单独建立或检查起点时调用 `initialize()`，它返回 `Checkpoint` 并释放订阅锁。`events()` 和 `rows()` 开始迭代时才启动，读取期间不确认进度。
 
 | 操作 | 无断点 | 断点有效 | 断点无效或日志不连续 |
@@ -213,15 +215,15 @@ flowchart LR
     A{"首次异常"} -->|启动或恢复| B{"核对起点"}
     B --> C["锁冲突 · S09"]
     B --> D["采集或重置 · S01、S11、S14、S16"]
-    B --> E["文件、摘要或心跳 · S02、S07、S14、S28、S30"]
+    B --> E["文件、摘要或心跳 · S02、S07、S14、S28、S30、S40、S41"]
     A -->|字段和值| F{"核对行"}
-    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37"]
+    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44"]
     F --> H["缺列或 NULL · S05、S13、S31"]
     A -->|回滚交付| R["状态、过滤和重试 · S21 至 S25、S34、S36"]
     A -->|QUERY| Q["对象归属与语句分类 · S26、S27、S32、S33、S35、S38"]
     A -->|交付或确认| I{"核对事务"}
-    I --> J["XA · S07、S08、S13、S15 至 S18"]
-    I --> K["普通事务 · S06、S10、S12、S19"]
+    I --> J["XA · S07、S08、S13、S15 至 S18、S44"]
+    I --> K["普通事务 · S06、S10、S12、S19、S43"]
 ```
 
 | 观察到的错误 | 先核对什么 | 定位入口 |
@@ -247,7 +249,7 @@ flowchart LR
 
 ### 验证进度
 
-以 `24466df` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
+以 `c006f00` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
 
 | 场景 | 现有证据 | 下一次验证 |
 |---|---|---|
@@ -265,6 +267,8 @@ flowchart LR
 | S37 | 二进制成员、SQLite 和 XA 恢复已离线验证 | 采集源端字典和 TABLE_MAP 样本 |
 | S38 | 待采样 | 核对保存点注释是否进入 QUERY |
 | S39 | 已离线验证本地重建和回滚、清空、严格续读及回调确认 | 实机核对 `reset()` 采集失败与成功后跳过积压的分支 |
+| S40、S41 | 离线验证通过，覆盖原始事件流、具名行解码、事务订阅及轮转 | 实机复验三个公开入口从历史前缀切入实时流、轮转后重连 |
+| S42 至 S44 | 离线验证通过，覆盖连续改名、10 万行事务、混合事务重试、XA 重启及切换镜像策略 | 实机对照源端列序、建表写入的日志边界和 XA 准备段 |
 
 ### 已建立的恢复与字段用例
 
@@ -313,9 +317,9 @@ flowchart LR
 
 <a id="review-cases"></a>
 
-### 新增验收 · S25 至 S39
+### 新增验收 · S25 至 S44
 
-这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S36、S38 待实机采样。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
+这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S36、S38 待实机采样。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。S40、S41 见 [ContinuityTest](tests/Unit/ContinuityTest.php)，S42 至 S44 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 和 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
 
 #### S25　同一条 XA ROLLBACK 的三种上下文
 
@@ -350,7 +354,7 @@ flowchart LR
 
 | 输入 | 预期结果 |
 |---|---|
-| `CREATE SPATIAL REFERENCE SYSTEM` 开头的有效语句 | `parseQuery()` 返回 `null`。不生成表 DDL、不报「缺少 INDEX」。紧随其后的 INSERT id=9 是首笔业务回调 |
+| `CREATE SPATIAL REFERENCE SYSTEM` 开头的有效语句 | 不生成表 DDL、不报「缺少 INDEX」。紧随其后的 INSERT id=9 是首笔业务回调 |
 | `CREATE SPATIAL INDEX sx ON shop.geo(pt)` | 1 条 DDL。确认后索引 sx 类型为 SPATIAL，列为 `['pt']`，重启仍存在 |
 
 另用 `CREATE UNIQUE INDEX uq ON shop.t(a)` 和 `CREATE FULLTEXT INDEX ft ON shop.docs(body)` 验证两个正例。预先准备无重复值的 a 和 TEXT 类型的 body。分别核对唯一属性、全文索引类型和列名。
@@ -521,17 +525,52 @@ CREATE TABLE t (
 | 回调主动过滤并返回 `false`，或在回调中调用 `stop()` 后正常返回 | 两者都确认本笔。请求停止时不交付下一笔 |
 | DDL 回调抛异常，重新从同一断点消费 | 重试仍基于原列序，成功后只提交一次结构变化 |
 
+<a id="continuity"></a>
+
+#### S40　实时日志缺少物理事件
+
+使用 [MySQL 8.0 CRC32 样本](tests/fixtures/binlog/mysql80-crc32.hex) 中的 `cdc_test.probe`。从位置 157 开始，建表在 384 确认。下一笔依次结束于 463、542、605、649、680，对应匿名 GTID、BEGIN、TABLE_MAP、WRITE_ROWS 和 XID。最后一笔删表结束于 895。
+
+| 独立输入 | 预期 |
+|---|---|
+| 完整日志 | 按顺序交付 CREATE、INSERT、DROP，最终位点 895 |
+| 移除第 8 条 WRITE_ROWS，保留其余原始字节及 CRC | 读到 XID 时发现起始位置 649 与已读位置 605 不符。仅交付 CREATE，SQLite 仍为 384 且保留 probe，不能越过断档交付 DROP |
+| 重复 TABLE_MAP，或在缺行处插入报告位置 649 的心跳 | 同样停止，不能以心跳填补缺口 |
+| 从故障后的 384 重放完整后续日志 | 依次交付 INSERT 和 DROP，最终位点及摘要与完整组一致 |
+
+#### S41　三种入口的连续性
+
+对 S40 的缺行输入分别读取原始事件、具名行和事务。三者都应报 `HISTORY_MISMATCH`。原始入口最后一个有效物理事件为 TABLE_MAP，具名行入口无行，事务入口只交付已完成的建表。前两个入口不推进消费断点。另验证完整轮转、真实 ROTATE 前断档、无依据的模拟轮转及目标文件头异常。完成轮转时只有订阅可确认新文件位置 4，恢复后从格式描述之后继续。
+
+#### S42　多对改名和后续 ALTER
+
+建立 `a(id, left_v)` 和 `b(id, right_v)`，执行 `RENAME TABLE a TO tmp, b TO a, tmp TO b`。预期只有一条 DDL，表名为空，变更列表按原顺序包含三对改名。每一对的前后定义相同。确认并重开 SQLite 后仅有 `a(id, right_v)` 和 `b(id, left_v)`。再执行 `ALTER TABLE b ADD score INT, RENAME TO c`，预期原表 b，目标 c，后续 c 的有序列为 `id, left_v, score`。任一步失败都不能发布中间名称。
+
+#### S43　纯行事务与混合事务
+
+一笔事务插入 10 万行，主键依次为 1 至 100000。预期一次回调，`isDdl()` 为 false，结构无写入。另用一笔建表并插入两行的事务，预期 `isDdl()` 为 true，有序事件为 DDL、INSERT、INSERT，后两行 id 为 7、8。回调失败时表与位点均不发布，重试成功只写一次该表结构。
+
+#### S44　普通断点和 XA 的历史结构
+
+沿用 [S37](#binary-members) 的二进制成员和行值，使用 `PRIMARY KEY(s,e)`、InnoDB 和 `utf8mb4_bin`。对照 DDL 确认后重开的 SQLite 列定义与 XA 结束段回调中的历史列定义，逐项比较列序、成员、排序规则、索引和引擎。准备段持久化后重启，预期成员原始字节、行值及主键顺序均保持一致，待决记录只在确认结束段后删除。
+
+另建 `t(id INT, v INT)`，准备段只含 `id=7`。严格模式在收到行时停止，准备段不落盘。允许部分镜像后重放并持久化准备段，再切回严格模式恢复，预期拒绝交付并保留待决记录和准备位点。再次允许部分镜像后重试结束段，预期交付 `['id' => 7]`，不补 `v`，回调确认后清除该分支。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
 
 ### 当前离线回归
 
-以 `24466df` 为基线的开发工作区，PHP 8.5.11、PHPUnit 10.5.67。执行 `php vendor/bin/phpunit --testsuite unit --do-not-cache-result --no-progress`，**2,540 项测试、12,045 次断言全部通过**。未运行 MySQL 或 Docker。
+基于 `c006f00` 之后的开发工作区，PHP 8.5.11、PHPUnit 10.5.67。运行 `php vendor/bin/phpunit --testsuite unit --no-progress --do-not-cache-result`，**2,566 个测试、12,194 个断言全部通过**。这次使用本地 SQLite、固定日志和构造的事件，未连接 MySQL。下表列出可复核的结果。
 
-- S39 在重建表并写入新位点后模拟列定义序列化失败。重新打开 SQLite 后旧断点、原列定义和待决 XA 均保留。成功重置后待决数为 0。
-- 同一启动快照重试 ALTER 时复用原表对象。第一次回调抛异常，第二次返回 `false` 并请求停止。两次都得到 `id, value`，只有第二次确认到 400，后续 500 的 DROP 未交付。
-- 非法 SQL 的诊断由词法、语法和结构演进用例分别覆盖。仓库层只抽取代表性失败验证原子性。Canal 和 Maxwell 样本保持不变。
+| 场景 | 实际结果 |
+|---|---|
+| S40、S41 | 重构前移除 WRITE_ROWS 后只交付 CREATE 和 DROP，位点仍到 895。修复后在 XID 处报 `HISTORY_MISMATCH`，位点保留在 384。恢复完整日志后依次交付 INSERT 和 DROP，位点 895，摘要与完整组一致。只读路径在历史跟踪与具名行解码层验证 |
+| S42 | SQLite 重开后 a 的列为 `id, right_v`，b 的列为 `id, left_v`。后续改名后的 c 为 `id, left_v, score`，不存在 tmp |
+| S43 | 逐行核对 1 至 100000，回调 1 次。SQLite 触发器记录到 0 次表结构写入。混合事务首次失败无写入，重试成功后结构插入 1 次 |
+| S44 | MINIMAL 和带成员元数据的行事件均恢复原始字节。列顺序为 e、s，主键顺序为 s、e。严格模式拒绝不完整 XA 镜像，允许部分镜像后可重试 |
+| 首次采集 | [字典样本](tests/Unit/SchemaSnapshotReaderTest.php) 按建表声明还原索引 z、a 及复合列顺序。字典与建表语句的索引算法冲突时停止。采集窗口拒绝带错误码的 BEGIN、保存点、运维和 XA 控制语句 |
 
 ### 首轮实测
 

@@ -8,10 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
-use EasySwoole\MysqlCdc\Schema\Parser\IndexParser;
-use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use EasySwoole\Mysqli\Protocol\Connection;
@@ -60,9 +57,7 @@ final class Bootstrap
                 if ($checkpoint->serverUuid !== $source['uuid']) {
                     throw new CheckpointException(CheckpointError::SERVER_CHANGED, '断点所属的 MySQL 实例与当前订阅不一致');
                 }
-                if ($lowerCaseTableNames === 1) {
-                    $database = IdentifierCase::lower($database);
-                }
+                $database = IdentifierCase::databaseOrTable($database, $lowerCaseTableNames === 1);
                 if ($checkpoint->database !== $database) {
                     throw new CheckpointException(CheckpointError::DATABASE_CHANGED, '断点所属的数据库与当前订阅不一致');
                 }
@@ -83,12 +78,11 @@ final class Bootstrap
                 return $snapshot;
             }
 
-            $sql = version_compare($source['version'], '8.4', '>=')
-                ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
+            $version = ServerVersion::number($source['version'])
+                ?? throw new BootstrapException("无法识别源版本：{$source['version']}");
+            $sql = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
             // 专用采集连接使用固定引号和转义规则，避免受源库默认 SQL_MODE 影响。
             $connection->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
-            [$major, $minor, $patch] = explode('.', $source['version']);
-            $version = (int) $major * 10000 + (int) $minor * 100 + (int) $patch;
             // 记录采集前的起点。结束时只允许同一文件内可验证的普通行事务。
             $before = self::position($connection, $sql);
             if ($config->isCheckPendingXa() && $connection->query('XA RECOVER')) {
@@ -102,7 +96,7 @@ final class Bootstrap
                     throw new BootstrapException("级联外键可能缺少行事件：{$cascade[0]['TABLE_NAME']}.{$cascade[0]['CONSTRAINT_NAME']}");
                 }
             }
-            [$tables, $metadata] = self::tables($connection, $version);
+            [$tables, $metadata] = (new SchemaSnapshotReader($connection->query(...)))->read($version);
             [$file, $position] = $before;
             [$lastFile, $end] = self::position($connection, $sql);
             if ($lastFile !== $file || $end < $position) {
@@ -157,77 +151,5 @@ final class Bootstrap
     {
         $row = $connection->query($sql)[0] ?? throw new BootstrapException('未获取到源库 binlog 位点');
         return [$row['File'], (int) $row['Position']];
-    }
-
-    private static function tables(Connection $connection, int $version): array
-    {
-        $rows = $connection->query("SELECT t.TABLE_COLLATION, t.ENGINE, c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION,
-                c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.CHARACTER_SET_NAME,
-                c.COLLATION_NAME, c.EXTRA, c.GENERATION_EXPRESSION
-            FROM information_schema.COLUMNS c
-            JOIN information_schema.TABLES t USING (TABLE_SCHEMA, TABLE_NAME)
-            WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
-            ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION");
-        $tables = [];
-        $metadata = [
-            'collation' => $connection->query('SELECT @@collation_database AS db_collation')[0]['db_collation'],
-            'tables' => [],
-        ];
-        foreach ($rows as $row) {
-            $name = $row['TABLE_NAME'];
-            if (!isset($tables[$name])) {
-                $metadata['tables'][$name] = ['collation' => $row['TABLE_COLLATION'], 'indexes' => []];
-                $engine = strtoupper($row['ENGINE']);
-                if ($engine !== 'INNODB') {
-                    $metadata['tables'][$name]['engine'] = $engine;
-                }
-            }
-            unset($row['TABLE_NAME'], $row['TABLE_COLLATION'], $row['ENGINE']);
-            $tables[$name][] = SnapshotCodec::normalizeDictionaryColumn($row);
-        }
-        // COLUMN_KEY 无法表示联合主键顺序，也不能区分部分唯一索引与显式主键。
-        $indexes = $connection->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART
-            FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
-            ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX');
-        $byTable = [];
-        foreach ($indexes as $index) {
-            $table = $index['TABLE_NAME'];
-            $name = $index['INDEX_NAME'];
-            $byTable[$table][$name] ??= [
-                'unique' => !(bool) $index['NON_UNIQUE'],
-                'type' => $index['INDEX_TYPE'],
-            ];
-            $byTable[$table][$name]['columns'][] = $index['COLUMN_NAME'];
-            if ($index['SUB_PART'] !== null) {
-                $byTable[$table][$name]['prefixes'][$index['SEQ_IN_INDEX'] - 1] = (int) $index['SUB_PART'];
-            }
-        }
-        foreach ($byTable as $table => $definitions) {
-            $metadata['tables'][$table]['indexes'] = self::orderedIndexes($connection, (string) $table, $definitions, $version);
-        }
-        return [$tables, $metadata];
-    }
-
-    /** STATISTICS 不区分默认和显式算法，也没有多个唯一键的声明顺序。 */
-    private static function orderedIndexes(Connection $connection, string $table, array $indexes, int $version): array
-    {
-        $quoted = str_replace('`', '``', $table);
-        $ddl = $connection->query("SHOW CREATE TABLE `{$quoted}`")[0]['Create Table'];
-        $ordered = [];
-        foreach (IndexParser::fromShowCreate($ddl, $version) as $name => $declaration) {
-            $index = $indexes[$name] ?? throw new BootstrapException("数据字典缺少索引：{$table}.{$name}");
-            if ($declaration->explicitAlgorithm && in_array($declaration->kind, [IndexType::BTREE, IndexType::HASH], true)) {
-                if ($declaration->kind->name !== $index['type']) {
-                    throw new BootstrapException("索引算法与数据字典不一致：{$table}.{$name}");
-                }
-                $index['explicitAlgorithm'] = true;
-            }
-            $ordered[$name] = SnapshotCodec::decodeIndex($index)->toArray();
-            unset($indexes[$name]);
-        }
-        if ($indexes) {
-            throw new BootstrapException("建表语句缺少索引：{$table}." . array_key_first($indexes));
-        }
-        return $ordered;
     }
 }

@@ -96,6 +96,11 @@ final class IdentifierCase
         'Ｕ' => 'ｕ', 'Ｖ' => 'ｖ', 'Ｗ' => 'ｗ', 'Ｘ' => 'ｘ', 'Ｙ' => 'ｙ', 'Ｚ' => 'ｚ',
     ];
 
+    public static function databaseOrTable(string $name, bool $lowerCaseTableNames): string
+    {
+        return $lowerCaseTableNames ? self::lower($name) : $name;
+    }
+
     public static function lower(string $name): string
     {
         $name = strtr($name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz');

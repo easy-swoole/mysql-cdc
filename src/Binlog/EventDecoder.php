@@ -51,8 +51,7 @@ final class EventDecoder
             }
             $covered = substr($raw, 0, -4);
             if ($format) {
-                // 源库打开文件时会修改 LOG_EVENT_BINLOG_IN_USE_F，写入 CRC 时该位为零。
-                $covered[17] = chr(ord($covered[17]) & 0xfe);
+                $covered = FormatDescription::normalizeFlags($covered);
             }
             if (pack('V', crc32($covered)) !== substr($raw, -4)) {
                 throw new BinlogException("Binlog CRC32 校验失败，类型 {$header['type']}，下一位置 {$header['nextPosition']}");

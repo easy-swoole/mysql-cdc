@@ -2,7 +2,7 @@
 
 **开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php)
 
-> 本文描述以 `24466df` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
+> 本文描述以 `c006f00` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
 
 一次订阅对应一个源实例、一个数据库和一个本地 SQLite 文件。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
@@ -17,7 +17,8 @@ flowchart TD
     A["MysqlCdc 持有订阅锁"] --> B["Bootstrap 建立或恢复断点"]
     B --> C["ReplicationConnection 校验文件历史并续读"]
     C --> D["EventDecoder 解码物理事件"]
-    D --> E{"读取入口"}
+    D --> P["BinlogHistory 验证位置与轮转"]
+    P --> E{"读取入口"}
     E -->|events| F["实例级 Binlog Event"]
     E -->|rows 或 subscribe| G["SchemaDecoder 应用 DDL 并映射行"]
     G -->|rows| H["逐行返回 NamedRow"]
@@ -38,6 +39,23 @@ flowchart TD
 [协议适配层](src/Protocol/ReplicationConnection.php) 复用 mysqli 的连接、认证、TLS、网络压缩和报文读取。CDC 自己负责复制命令、校验码、事件解析、事务和恢复。采集连接只在启动阶段使用，日常应用 DDL 无需额外的 MySQL 连接。
 
 四个启动入口共享 AUTO 和 RESUME。重置只通过独立的管理方法执行。`stop()` 仅向当前 `subscribe()` 会话发出停止请求。原始事件和具名行由调用方结束迭代并释放生成器。各入口的起点和副作用见 [RFC 启动与清空](RFC.md#startup)。
+
+### 模块职责
+
+| 模块 | 职责和状态 |
+|---|---|
+| MysqlCdc | 管理锁、会话和公开入口 |
+| Bootstrap、SchemaSnapshotReader | 前者选择采集或恢复，校验源端与窗口。后者使用采集连接读取字典和索引 |
+| ReplicationConnection、EventDecoder | 前者管理复制报文，后者按文件校验并解码物理事件 |
+| BinlogHistory | 维护文件、已读位置、轮转证据和摘要，向三个入口提供连续事件 |
+| QueryClassifier、DdlParser | 分类器识别控制、XA、运维和对象类别。解析器只处理结构语法 |
+| SubscriptionSchema、SchemaRepository | 前者判断订阅范围和原语句归属。后者原子演进表结构并返回有序变化 |
+| SchemaDecoder | 按源版本和语句维护表映射，解码具名行 |
+| TransactionAssembler | 按事务阶段组装有序事件，同时记录 DDL 引用 |
+| SubscriptionSession | 管理停止请求、交付、空事务批次和已确认边界 |
+| CheckpointStore、XaStore | 前者提交本地事务，后者使用同一连接保存和恢复待决分支 |
+
+Schema 不依赖复制连接、SQLite 或业务回调。存储层消费结构变更结果，不重新解析 SQL。同一份状态由一个模块维护，读取位置与已确认位置分别由历史跟踪和订阅会话持有。
 
 ### 并发边界
 
@@ -77,7 +95,7 @@ flowchart TD
 
 ### 为什么保存 P0
 
-[Bootstrap](src/Bootstrap.php) 在读表结构前后各采样一次。采集连接克隆调用方配置，固定使用 utf8mb4，并设置会话引号和转义规则。通过字典和 `SHOW CREATE TABLE` 取得列序、类型、字符集、生成列、索引顺序、引擎与库表排序规则。
+[Bootstrap](src/Bootstrap.php) 在读表结构前后各采样一次。采集连接克隆调用方配置，固定使用 utf8mb4，并设置会话引号和转义规则。由 [SchemaSnapshotReader](src/SchemaSnapshotReader.php) 使用同一连接的查询方法，通过字典和 `SHOW CREATE TABLE` 取得列序、类型、字符集、生成列、索引顺序、引擎与库表排序规则。
 
 若 P0 至 P1 只有可识别的普通 ROW 事务，窗口内表结构未改变。保存 P0 可以交付采集期间的写入。保存 P1 会漏掉这些写入。[BinlogHistory](src/Binlog/BinlogHistory.php) 对整个实例的窗口做保守判断，遇到 DDL、XA、未知事件、跨文件或回退就停止此次采集。失败后需重新尝试。
 
@@ -113,6 +131,12 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 
 首次 AUTO 直接订阅，或 `reset()` 后立即续读时，临时连接读到 P1，正式连接再次校验到 P0。两次扫描覆盖的公共前缀约为 `P0 - 4` 字节，详见 [V01](RFC.md#capacity)。如果将来复用同一连接，需要保留 P0 到 P1 的完整事件并从 P0 交付，不能直接从 P1 开始。
 
+### 实时连续性
+
+[BinlogHistory](src/Binlog/BinlogHistory.php) 在返回原始事件或送入结构解码前验证实时事件。历史扫描和实时读取共用物理边界检查，普通事件的结束位置应等于已读位置加原始事件长度。实际 ROTATE 和 STOP 也需要验证。断档、重叠或回退时先报 `HISTORY_MISMATCH`，不能把错误事件交给字段映射、事务组装或确认逻辑。详见 [S40、S41](RFC.md#continuity)。
+
+复制连接在前缀验证后再次输出起始模拟轮转和格式描述，供下游设置文件和版本。它们不重复计入摘要，断点为 4 时读取位置移到格式描述末尾。模拟轮转和心跳不按普通物理事件计长。格式描述的使用标志在 CRC 与历史摘要计算前采用相同的规范化规则。
+
 ### 文件轮转
 
 轮转必须处在事务边界。真实 ROTATE 声明目标文件。源端正常重启可能只留下 STOP，再由复制连接发出模拟轮转。缺少 STOP 时，仅当启动时的日志清单证明旧文件大小等于已读位置且目标是紧邻后继，才接受该模拟跳转。
@@ -143,7 +167,7 @@ flowchart TD
 
 [SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 按实际对象名判定订阅范围。限定库名优先于 QUERY 默认库。确定属于外库的操作可以过滤。跨订阅边界迁表、从外库 LIKE 复制未知结构、涉及本库的非 ASCII DDL 缺少 UTF-8 写入上下文时停止。
 
-[DdlParser](src/Schema/Parser/DdlParser.php) 负责语法，[SchemaRepository](src/Schema/SchemaRepository.php) 负责按序演进结构。[SchemaDecoder](src/Binlog/SchemaDecoder.php) 把当前表定义绑定到语句使用的 table_id。语句结束及轮转时清除映射，已演进的结构继续保留。独立 DDL 在 QUERY 结束时交付，事务内的 `CREATE TABLE ... SELECT` 等到事务结束才一起确认。
+[DdlParser](src/Schema/Parser/DdlParser.php) 负责语法，[SchemaRepository](src/Schema/SchemaRepository.php) 在执行每一步操作时记录前后定义。整条成功后一次发布新映射，并按操作顺序返回 `SchemaChange` 列表。连续改名按当时的名称取表。订阅层在过滤之前记录原语句归属，再用返回的变化和库默认排序规则构建事件。分区交换的双方校验仍由订阅层负责。[SchemaDecoder](src/Binlog/SchemaDecoder.php) 把当前表定义绑定到语句使用的 table_id。语句结束及轮转时清除映射，已演进的结构继续保留。独立 DDL 在 QUERY 结束时交付，事务内的 `CREATE TABLE ... SELECT` 等到事务结束才一起确认。
 
 MINIMAL 缺少列名时，列数和类型相同也无法独立证明列序正确。发生 DDL 时，只有回调成功且 SQLite 提交后，新的列序才成为恢复依据。逐笔输入、列值和重试预期见 [RFC 停机改表示例](RFC.md#ddl-examples)。
 
@@ -153,7 +177,7 @@ MINIMAL 缺少列名时，列数和类型相同也无法独立证明列序正确
 
 ### QUERY 的分类与事务边界
 
-[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 先检查源端错误码，再将 QUERY 解析为订阅库 DDL 事件或内部枚举 [QueryKind](src/Binlog/QueryKind.php)。枚举区分事务控制、仅涉及外库的 `FILTERED` 和已知无影响的 `IGNORED`。无法确定语义时直接报错。[TransactionAssembler](src/Binlog/TransactionAssembler.php) 根据当前事务阶段处理分类结果，业务回调类型保持不变。
+[QueryClassifier](src/Binlog/QueryClassifier.php) 检查源端错误码并按版本和 SQL_MODE 分类。XA 控制命令携带规范化分支标识，与二进制准备事件共用标识编码。运维类别交给 [SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 按订阅库决定是否忽略。组装器只判断事务阶段。采集窗口仅复用普通事务控制的识别，保持更严格的白名单。
 
 ```mermaid
 flowchart TD
@@ -240,7 +264,7 @@ flowchart TD
 
 **提案**　后续可用 `getDdlOperations()` 提供按语句顺序排列的操作列表，每项描述操作类型、目标库表、分区名和可选的交换表。多子句 ALTER 可以有多个操作。API 名称与返回类型尚未确定，当前可取 `getSql()`。验收先约定可观察的数据和行为，见 [RFC DDL 示例](RFC.md#ddl-examples)。
 
-[顶层 QUERY 识别](src/Schema/Parser/DdlParser.php) 按对象关键字组合判断。`CREATE SPATIAL REFERENCE SYSTEM` 不改变订阅库表，按无相关事件处理。`CREATE SPATIAL INDEX`、`CREATE FULLTEXT INDEX` 和 `CREATE UNIQUE INDEX` 仍进入索引解析。已经识别为相关表结构语句却解析失败时必须停止。
+[顶层 QUERY 识别](src/Binlog/QueryClassifier.php) 按对象关键字组合判断。`CREATE SPATIAL REFERENCE SYSTEM` 不改变订阅库表，按无相关事件处理。`CREATE SPATIAL INDEX`、`CREATE FULLTEXT INDEX` 和 `CREATE UNIQUE INDEX` 仍进入索引解析。已经识别为相关表结构语句却解析失败时必须停止。
 
 <a id="transaction-status"></a>
 
@@ -249,6 +273,8 @@ flowchart TD
 `subscribe()` 按 binlog 结束段顺序交付包含订阅库事件的事务。提交和回滚共用一个回调，**不提供回滚过滤开关**。CDC 保留日志中实际出现的行及原顺序，调用方根据事务结果、事件类型和历史表结构决定是否处理。
 
 [TransactionAssembler](src/Binlog/TransactionAssembler.php) 保留本段行并判断结束方式。[SubscriptionSession](src/SubscriptionSession.php) 和 [CheckpointStore](src/Storage/CheckpointStore.php) 共用 `XaPhase::usesPreparedBranch()`，只对独立的两阶段结束段执行恢复与清理。含 DDL 的普通事务如果出现回滚，内存结构已发生变化，当前会停止并保留旧断点。
+
+组装器保留完整的事件顺序，并单独收集其中的 DDL 引用。`isDdl()` 直接判断列表是否为空。确认时仅遍历 DDL 列表，混合事务保持一次交付和一次原子确认。普通行在组装时检查镜像，恢复 XA 时按当前配置重新检查。两处都只检查实际存在的那一侧镜像，INSERT 缺少前镜像、DELETE 缺少后镜像均属正常。行事件的语句结束标志统一决定表映射和原始 SQL 的清理时机。
 
 ### 公开结果与内部阶段
 
@@ -351,7 +377,7 @@ $cdc->subscribe(function (Transaction $tx) use ($sync) {
 | `cdc_schema` | 每表一行，有序列定义、索引和解码元数据 | 初始化、重置及受影响的 DDL。普通 DML 不重写 |
 | `cdc_xa_transaction` | 每个待决分支一行，准备段 GTID、位点、版本头、校验摘要和二进制载荷 | 两阶段 PREPARE 插入，结束段确认时删除 |
 
-断点格式为 v5，XA 载荷格式为 v1。只读取当前格式，版本不兼容时停止，不补列或迁移历史记录。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
+表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点格式为 v5，XA 载荷格式为 v1。只读取当前格式，版本不兼容时停止，不补列或迁移历史记录。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
 
 | 中断时刻 | 下次恢复会发生什么 |
 |---|---|

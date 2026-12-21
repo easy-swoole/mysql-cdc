@@ -14,29 +14,150 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use PDO;
 use RuntimeException;
 
 final class SubscriptionSessionTest extends SubscriptionTestCase
 {
+    private function trackSchemaWrites(): PDO
+    {
+        $db = new PDO('sqlite:' . $this->store->path);
+        $db->exec('CREATE TABLE schema_writes (op TEXT)');
+        foreach (['INSERT', 'UPDATE', 'DELETE'] as $op) {
+            $db->exec("CREATE TRIGGER track_{$op} AFTER {$op} ON cdc_schema
+                BEGIN INSERT INTO schema_writes VALUES ('{$op}'); END");
+        }
+        return $db;
+    }
+
+    public function testLargeRowTransactionOnlyWritesPosition(): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')],
+            $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        $db = $this->trackSchemaWrites();
+        $start = $this->store->load();
+        $rows = pack('VvvvCC', 1, 0, 1, 2, 1, 1);
+        for ($id = 1; $id <= 100000; $id++) {
+            $rows .= pack('CV', 0, $id);
+        }
+        $calls = 0;
+        (new SubscriptionSession())->run($start, [
+            $this->query('BEGIN'),
+            $this->nextEvent(EventType::TABLE_MAP, pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x01\x03\x00\x00"),
+            $this->nextEvent(EventType::WRITE_ROWS, $rows),
+            $this->query('COMMIT'),
+        ], $this->store, static function (Transaction $tx) use (&$calls): void {
+            $calls++;
+            self::assertFalse($tx->isDdl());
+            self::assertSame([], $tx->getDdlEvents());
+            self::assertCount(100000, $tx->getEvents());
+            foreach ($tx->getEvents() as $i => $event) {
+                if ($event->getAfter()['id'] !== $i + 1) {
+                    self::fail("第 {$i} 个事件的主键顺序错误");
+                }
+            }
+        });
+        self::assertSame(1, $calls);
+        self::assertSame([$start->position, $this->position], $this->writes());
+        self::assertSame([], $db->query('SELECT op FROM schema_writes')->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    public function testMixedDdlAndRowsRetryTogether(): void
+    {
+        $db = $this->trackSchemaWrites();
+        $events = [
+            $this->query('BEGIN'), $this->query('CREATE TABLE t (id INT)'),
+            ...$this->insert('t', 7), ...$this->insert('t', 8), $this->query('COMMIT'),
+        ];
+        $calls = 0;
+        $accept = static function (Transaction $tx) use (&$calls): void {
+            self::assertTrue($tx->isDdl());
+            self::assertCount(3, $tx->getEvents());
+            [$ddl, $first, $second] = $tx->getEvents();
+            self::assertSame([$ddl], $tx->getDdlEvents());
+            self::assertSame(['DDL', 'INSERT', 'INSERT'], [
+                $ddl->getType()->name, $first->getType()->name, $second->getType()->name,
+            ]);
+            self::assertSame([7, 8], [$first->getAfter()['id'], $second->getAfter()['id']]);
+            if (++$calls === 1) {
+                throw new RuntimeException('下游失败');
+            }
+        };
+        try {
+            $this->session->run($this->initial, $events, $this->store, $accept);
+            self::fail('混合事务必须整体重试');
+        } catch (RuntimeException $error) {
+            self::assertSame('下游失败', $error->getMessage());
+        }
+        $this->store->close();
+        self::assertEquals($this->initial, $this->store->load());
+        self::assertSame([], $this->writes());
+        (new SubscriptionSession())->run($this->store->load(), $events, $this->store, $accept);
+        self::assertSame(2, $calls);
+        self::assertSame([$this->position], $this->writes());
+        self::assertSame(['INSERT'], $db->query('SELECT op FROM schema_writes')->fetchAll(PDO::FETCH_COLUMN));
+        self::assertArrayHasKey('t', $this->store->load()->tables);
+    }
+
+    public function testStrictModeChecksLiveAndRestoredXaImages(): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT, v INT)')],
+            $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        $before = $this->store->load();
+        $xa = "X'00ff',X'01',1";
+        $prepare = [
+            $this->query("XA START {$xa}"),
+            $this->nextEvent(EventType::TABLE_MAP, pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x02\x03\x03\x00\x03"),
+            $this->nextEvent(EventType::WRITE_ROWS, pack('VvvvCCCV', 1, 0, 1, 2, 2, 1, 0, 7)),
+            $this->query("XA END {$xa}"),
+            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 2, 1) . "\x00\xff\x01"),
+        ];
+        $commit = [$this->query("XA COMMIT {$xa}")];
+        $noDelivery = static fn() => self::fail('不能交付未准备或镜像不完整的分支');
+        foreach ([$prepare, $commit] as $i => $segment) {
+            $start = $this->store->load();
+            try {
+                (new SubscriptionSession())->run($start, $segment, $this->store, $noDelivery);
+                self::fail('严格模式必须拒绝不完整镜像');
+            } catch (BinlogException $error) {
+                self::assertStringContainsString('test.t 行镜像不完整', $error->getMessage());
+            }
+            self::assertEquals($start, $this->store->load());
+            self::assertCount($i, $this->store->pendingXa());
+            if ($i === 0) {
+                (new SubscriptionSession(true))->run($before, $prepare, $this->store, $noDelivery);
+                $this->store->close();
+            }
+        }
+        (new SubscriptionSession(true))->run($this->store->load(), $commit, $this->store,
+            static function (Transaction $tx) use ($xa): void {
+                self::assertSame($xa, $tx->getXaId());
+                self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
+            });
+        self::assertSame([], $this->store->pendingXa());
+        self::assertSame($this->position, $this->store->load()->position);
+    }
+
     public function testWrongByteOrderCannotAcknowledgeAndCorrectMapCanRetry(): void
     {
-        $this->session->run($this->initial, [self::query(300,
+        $this->session->run($this->initial, [$this->query(
             'CREATE TABLE t (e ENUM(X\'00E9\') CHARACTER SET utf16)')], $this->store,
             static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $before = $this->store->load();
-        $events = static function (string $member): array {
+        $events = function (string $member) use ($before): array {
+            $this->position = $before->position;
             $map = pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x01\xfe\x02\xf7\x01\x01"
                 . "\x06\x04\x01\x02" . $member;
             $row = pack('VvvvCCCC', 1, 0, 1, 2, 1, 1, 0, 1);
-            return [self::query(400, 'BEGIN'), self::event(EventType::TABLE_MAP, $map, 500),
-                self::event(EventType::WRITE_ROWS, $row, 600), self::query(700, 'COMMIT')];
+            return [$this->query('BEGIN'), $this->nextEvent(EventType::TABLE_MAP, $map),
+                $this->nextEvent(EventType::WRITE_ROWS, $row), $this->query('COMMIT')];
         };
         try {
             (new SubscriptionSession())->run($before, $events("\xe9\x00"), $this->store,
                 static fn() => self::fail('成员字节序错误时不能交付'));
             self::fail('应在 TABLE_MAP 处拒绝错误的成员定义');
         } catch (BinlogException $error) {
-            self::assertStringContainsString('TABLE_MAP 下一位置 500', $error->getMessage());
+            self::assertStringContainsString('TABLE_MAP 下一位置', $error->getMessage());
         }
         self::assertEquals($before, $this->store->load());
         $seen = [];
@@ -45,16 +166,16 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
                 $seen[] = $tx->getEvents()[0]->getAfter();
             });
         self::assertSame([['e' => 'é']], $seen);
-        self::assertSame([300, 700], $this->writes());
+        self::assertSame([$before->position, $this->position], $this->writes());
     }
 
     public function testReplayReusesTablesButIsolatesUnconfirmedDdl(): void
     {
-        $this->session->run($this->initial, [self::query(300, 'CREATE TABLE t (id INT)')],
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $snapshot = $this->store->loadSnapshot();
         $original = $snapshot->repository()->getTable('test', 't');
-        $events = [self::query(400, 'ALTER TABLE t ADD value INT'), self::query(500, 'DROP TABLE t')];
+        $events = [$this->query('ALTER TABLE t ADD value INT'), $this->query('DROP TABLE t')];
         $failure = new RuntimeException('回调失败');
         $seen = [];
         foreach ([true, false] as $fail) {
@@ -78,33 +199,37 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
             self::assertSame(['id'], $snapshot->repository()->getTable('test', 't')->getColumnNames());
         }
         self::assertSame([['id', 'value'], ['id', 'value']], $seen);
-        self::assertSame([300, 400], $this->writes());
+        self::assertSame([$snapshot->checkpoint->position, $events[0]->nextPosition], $this->writes());
         self::assertSame(['id', 'value'], array_column($this->store->load()->tables['t'], 'COLUMN_NAME'));
     }
 
     public function testBatchSizeAndCleanEnd(): void
     {
-        $events = (function () {
+        $size = strlen($this->query()->raw);
+        $this->position = $this->initial->position;
+        $batch = $this->position + $size * 1000;
+        $events = (function () use ($batch) {
             for ($i = 1; $i <= 1001; ++$i) {
-                yield self::query(200 + 100 * $i);
+                yield $this->query();
             }
-            self::assertSame([100200], $this->writes());
+            self::assertSame([$batch], $this->writes());
         })();
         $this->consume($events);
-        self::assertSame([100200, 100300], $this->writes());
+        self::assertSame([$batch, $batch + $size], $this->writes());
     }
 
     public function testHeartbeatFlushesOnlyPreviouslyConfirmedPosition(): void
     {
-        $this->consume((function () {
-            yield self::query(300);
+        $empty = $this->query();
+        $this->consume((function () use ($empty) {
+            yield $empty;
             self::assertSame([], $this->writes());
             usleep(1_020_000);
             yield self::event(EventType::HEARTBEAT, 'log.1', 800);
-            self::assertSame([300], $this->writes());
+            self::assertSame([$empty->nextPosition], $this->writes());
         })());
-        self::assertSame(300, $this->store->load()->position);
-        self::assertSame(hash('sha256', $this->initial->historyDigest . self::query(300)->raw), $this->store->load()->historyDigest);
+        self::assertSame($empty->nextPosition, $this->store->load()->position);
+        self::assertSame(hash('sha256', $this->initial->historyDigest . $empty->raw), $this->store->load()->historyDigest);
     }
 
     public function testIdleHeartbeatsDoNotWriteAndAllowStop(): void
@@ -160,28 +285,29 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
 
     public function testStopDuringAssemblyOnlyFlushesPreviousEmptyTransaction(): void
     {
-        $this->consume((function () {
-            yield self::query(300);
-            yield self::query(400, 'BEGIN');
-            yield self::query(500, 'CREATE TABLE partial (id INT)');
+        $empty = $this->query();
+        $this->consume((function () use ($empty) {
+            yield $empty;
+            yield $this->query('BEGIN');
+            yield $this->query('CREATE TABLE partial (id INT)');
             $this->session->stop();
-            yield self::query(600, 'COMMIT');
+            yield $this->query('COMMIT');
             self::fail('停止后不应继续拉取');
         })());
-        self::assertSame([300], $this->writes());
+        self::assertSame([$empty->nextPosition], $this->writes());
         self::assertSame([], $this->store->load()->tables);
-        self::assertSame(hash('sha256', $this->initial->historyDigest . self::query(300)->raw), $this->store->load()->historyDigest);
+        self::assertSame(hash('sha256', $this->initial->historyDigest . $empty->raw), $this->store->load()->historyDigest);
     }
 
     public function testCallbackAndDdlAbsorbPriorEmptyTransactionsAtomically(): void
     {
-        $events = [self::query(300), self::query(400), self::query(500, 'CREATE TABLE t (id INT)')];
+        $events = [$this->query(), $this->query(), $this->query('CREATE TABLE t (id INT)')];
         $this->session->run($this->initial, $events, $this->store, function (Transaction $tx): void {
             self::assertSame([], $this->writes());
             self::assertTrue($tx->isDdl());
             $this->session->stop();
         });
-        self::assertSame([500], $this->writes());
+        self::assertSame([$this->position], $this->writes());
         self::assertArrayHasKey('t', $this->store->load()->tables);
     }
 
@@ -191,7 +317,8 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         $decoder = new EventDecoder(Checksum::CRC32);
         $this->consume((function () use ($lines, $decoder) {
             yield self::event(EventType::ROTATE, pack('P', 157) . 'log.1', 0, 32);
-            yield self::query(300);
+            yield $this->query();
+            yield $this->nextEvent(EventType::IGNORABLE, str_repeat('x', 895 - $this->position - 19));
             yield $decoder->decode(hex2bin($lines[11]));
             yield $decoder->decode(hex2bin($lines[12]));
             self::assertSame([], $this->writes(), '要先验证新文件头');
@@ -216,13 +343,13 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
     public function testRotationCannotSkipUnverifiedPrefix(): void
     {
         $this->expectException(CheckpointException::class);
-        $this->consume([self::event(EventType::ROTATE, pack('P', 27) . 'log.2', 360)]);
+        $this->consume([$this->nextEvent(EventType::ROTATE, pack('P', 27) . 'log.2')]);
     }
 
     public function testRotationInOpenTransactionCannotAdvance(): void
     {
         try {
-            $this->consume([self::query(300, 'BEGIN'), self::event(EventType::ROTATE, pack('P', 4) . 'log.2', 360)]);
+            $this->consume([$this->query('BEGIN'), $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2')]);
             self::fail('事务中途轮转必须停止');
         } catch (BinlogException $error) {
             self::assertStringContainsString('事务尚未结束', $error->getMessage());

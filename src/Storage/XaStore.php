@@ -37,7 +37,7 @@ final class XaStore
         foreach ($tx->getEvents() as $event) {
             $table = $event->getTable();
             $schema = $event->getSchema();
-            $tables[$table] ??= [$schema->getColumns(), SnapshotCodec::encodeMetadata($schema)];
+            $tables[$table] ??= SnapshotCodec::encodeTable($schema);
             // 批量写入时整条原始 SQL 只保存一次，避免按行复制大语句。
             $sql = $event->getSql();
             if ($sql !== null && !isset($sqlIds[$sql])) {

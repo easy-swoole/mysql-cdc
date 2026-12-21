@@ -19,15 +19,17 @@ use RuntimeException;
 
 final class RollbackTest extends SubscriptionTestCase
 {
+    private int $first;
     private const XA = "X'61',X'',1";
 
     protected function setUp(): void
     {
         parent::setUp();
         $this->session->run($this->initial, [
-            self::query(300, 'CREATE TABLE t (id INT) ENGINE=InnoDB'),
-            self::query(400, 'CREATE TABLE m (id INT) ENGINE=MyISAM'),
+            $first = $this->query('CREATE TABLE t (id INT) ENGINE=InnoDB'),
+            $this->query('CREATE TABLE m (id INT) ENGINE=MyISAM'),
         ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        $this->first = $first->nextPosition;
         $this->initial = $this->store->load();
     }
 
@@ -36,13 +38,13 @@ final class RollbackTest extends SubscriptionTestCase
     public function testMixedEnginesAndFilteredRollbackAreAcknowledged(bool $returnFalse): void
     {
         $events = [
-            self::query(500, 'BEGIN'), ...self::insert(600, 't', 7), ...self::insert(700, 'm', 9),
-            self::query(800, 'ROLLBACK'), self::query(900, 'BEGIN'), ...self::insert(1000, 't', 8),
-            self::query(1100, 'COMMIT'),
+            $this->query('BEGIN'), ...$this->insert('t', 7), ...$this->insert('m', 9),
+            $rollback = $this->query('ROLLBACK'), $this->query('BEGIN'), ...$this->insert('t', 8),
+            $this->query('COMMIT'),
         ];
         $applied = $statuses = [];
         $this->session->run($this->initial, $events, $this->store,
-            function (Transaction $tx) use (&$statuses, &$applied, $returnFalse) {
+            function (Transaction $tx) use ($rollback, &$statuses, &$applied, $returnFalse) {
                 $statuses[] = $tx->getStatus();
                 self::assertNotSame($tx->isCommitted(), $tx->isRolledBack());
                 if ($tx->isRolledBack()) {
@@ -63,28 +65,28 @@ final class RollbackTest extends SubscriptionTestCase
                     }
                     return;
                 }
-                self::assertSame(800, $this->store->load()->position);
+                self::assertSame($rollback->nextPosition, $this->store->load()->position);
                 $applied[] = $tx->getEvents()[0]->getAfter()['id'];
             });
         self::assertSame([TransactionStatus::ROLLED_BACK, TransactionStatus::COMMITTED], $statuses);
         self::assertSame([8], $applied);
-        self::assertSame(1100, $this->store->load()->position);
+        self::assertSame($this->position, $this->store->load()->position);
     }
 
-    private static function branch(string $database = 'test'): array
+    private function branch(string $database = 'test'): array
     {
-        return [self::query(500, 'XA START ' . self::XA), ...self::insert(600, 't', 7, $database),
-            self::query(700, 'XA END ' . self::XA)];
+        return [$this->query('XA START ' . self::XA), ...$this->insert('t', 7, $database),
+            $this->query('XA END ' . self::XA)];
     }
 
-    private static function prepare(int $end = 800): Event
+    private function prepare(): Event
     {
-        return self::event(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a', $end);
+        return $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a');
     }
 
     public function testDirectRollbackRetriesEntireBranchWithoutPrepare(): void
     {
-        $events = [...self::branch(), self::query(800, 'XA ROLLBACK ' . self::XA)];
+        $events = [...$this->branch(), $this->query('XA ROLLBACK ' . self::XA)];
         $db = new PDO('sqlite:' . $this->store->path);
         $db->exec('DROP TABLE cdc_xa_transaction');
         $failure = new RuntimeException('回调失败');
@@ -101,18 +103,18 @@ final class RollbackTest extends SubscriptionTestCase
             self::assertNull($tx->getPrepareGtid());
             self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
         });
-        self::assertSame(800, $this->store->load()->position);
+        self::assertSame($this->position, $this->store->load()->position);
     }
 
     #[TestWith([true])]
     #[TestWith([false])]
     public function testDirectRollbackRequiresMatchingEnd(bool $mismatch): void
     {
-        $events = self::branch();
+        $events = $this->branch();
         if (!$mismatch) {
-            array_pop($events);
+            $this->position -= strlen(array_pop($events)->raw);
         }
-        $events[] = self::query(800, 'XA ROLLBACK ' . ($mismatch ? "X'61',X'',2" : self::XA));
+        $events[] = $this->query('XA ROLLBACK ' . ($mismatch ? "X'61',X'',2" : self::XA));
         try {
             $this->consume($events);
             self::fail('不能确认未结束或标识不一致的分支');
@@ -123,9 +125,9 @@ final class RollbackTest extends SubscriptionTestCase
 
     public function testEmptyAndForeignRollbacksNeedNoCallback(): void
     {
-        $this->consume([self::query(440, 'BEGIN'), self::query(480, 'ROLLBACK'),
-            ...self::branch('archive'), self::prepare(), self::query(900, 'XA ROLLBACK ' . self::XA)]);
-        self::assertSame([300, 400, 800, 900], $this->writes());
+        $this->consume([$this->query('BEGIN'), $this->query('ROLLBACK'),
+            ...$this->branch('archive'), $prepare = $this->prepare(), $this->query('XA ROLLBACK ' . self::XA)]);
+        self::assertSame([$this->first, $this->initial->position, $prepare->nextPosition, $this->position], $this->writes());
         self::assertSame([], $this->store->pendingXa());
     }
 
@@ -134,13 +136,13 @@ final class RollbackTest extends SubscriptionTestCase
     public function testIndependentRollbackMustRestoreBeforeAck(CheckpointError $reason): void
     {
         if ($reason === CheckpointError::INVALID_XA) {
-            $this->consume([...self::branch(), self::prepare()]);
+            $this->consume([...$this->branch(), $this->prepare()]);
             (new PDO('sqlite:' . $this->store->path))->exec("UPDATE cdc_xa_transaction SET payload = X'00'");
         }
         $before = $this->store->load();
         try {
-            (new SubscriptionSession())->run($before, [self::query(900, 'XA ROLLBACK ' . self::XA),
-                self::query(1000, 'TRUNCATE TABLE t')], $this->store, static fn() => self::fail('不能越过损坏分支'));
+            (new SubscriptionSession())->run($before, [$this->query('XA ROLLBACK ' . self::XA),
+                $this->query('TRUNCATE TABLE t')], $this->store, static fn() => self::fail('不能越过损坏分支'));
             self::fail('不能忽略未知或损坏的准备段');
         } catch (CheckpointException $error) {
             self::assertSame($reason, $error->reason);
@@ -150,20 +152,20 @@ final class RollbackTest extends SubscriptionTestCase
 
     public function testRollbackAckFailureRetainsPendingAndConfirmedTransaction(): void
     {
-        $gtid = static fn(int $number, int $end) => self::event(EventType::GTID,
-            "\0" . str_repeat("\xab", 16) . pack('P', $number), $end);
-        $this->session->run($this->initial, [$gtid(100, 450), self::query(550, 'XA START ' . self::XA),
-            ...self::insert(650, 't', 7), ...self::insert(750, 't', 9),
-            self::query(850, 'XA END ' . self::XA), self::prepare(900), $gtid(101, 950),
-            self::query(1000, 'BEGIN'), ...self::insert(1100, 't', 8), self::query(1200, 'COMMIT')], $this->store,
+        $gtid = fn(int $number) => $this->nextEvent(EventType::GTID,
+            "\0" . str_repeat("\xab", 16) . pack('P', $number));
+        $this->session->run($this->initial, [$gtid(100), $this->query('XA START ' . self::XA),
+            ...$this->insert('t', 7), ...$this->insert('t', 9),
+            $this->query('XA END ' . self::XA), $this->prepare(), $gtid(101),
+            $this->query('BEGIN'), ...$this->insert('t', 8), $this->query('COMMIT')], $this->store,
             static function (Transaction $tx): void {
                 self::assertTrue($tx->isCommitted());
                 self::assertSame(['id' => 8], $tx->getEvents()[0]->getAfter());
             });
         $before = $this->store->load();
-        self::assertSame(1200, $before->position);
+        self::assertSame($this->position, $before->position);
         self::assertSame(2, $this->store->pendingXa()[0]['event_count']);
-        $end = [$gtid(102, 1250), self::query(1350, 'XA ROLLBACK ' . self::XA)];
+        $end = [$gtid(102), $this->query('XA ROLLBACK ' . self::XA)];
         $seen = [];
         $retry = function (?RuntimeException $failure = null) use ($end, &$seen): void {
             $this->store->close();
@@ -203,7 +205,7 @@ final class RollbackTest extends SubscriptionTestCase
         $db->exec('DROP TRIGGER fail_ack');
         $retry();
         self::assertSame(array_fill(0, 3, [['id' => 7], ['id' => 9]]), $seen);
-        self::assertSame(1350, $this->store->load()->position);
+        self::assertSame($this->position, $this->store->load()->position);
         self::assertSame([], $this->store->pendingXa());
     }
 }

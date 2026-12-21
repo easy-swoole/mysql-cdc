@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
 use Generator;
@@ -48,9 +49,10 @@ final class SchemaDecoder
      * @internal 每条事件经事务边界检查后交还订阅层。事务末尾用组装结果替换原事件。
      * @return Generator<int, Event|Transaction>
      */
-    public function stream(iterable $events): Generator
+    public function stream(iterable $events, bool $allowPartialRowImages = true): Generator
     {
-        return $this->read($events, new TransactionAssembler($this->snapshot->checkpoint->serverUuid));
+        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $allowPartialRowImages);
+        return $this->read($events, $assembler);
     }
 
     private function read(iterable $events, ?TransactionAssembler $assembler): Generator
@@ -69,10 +71,8 @@ final class SchemaDecoder
                         $maps = [];
                         break;
                     case EventType::FORMAT_DESCRIPTION:
-                        if (!preg_match('/^(\d+)\.(\d+)\.(\d+)/', $data->serverVersion, $parts)) {
-                            throw new BinlogException("无法识别源版本：{$data->serverVersion}");
-                        }
-                        $version = $parts[1] * 10000 + $parts[2] * 100 + $parts[3];
+                        $version = ServerVersion::number($data->serverVersion)
+                            ?? throw new BinlogException("无法识别源版本：{$data->serverVersion}");
                         $maps = [];
                         break;
                     case EventType::QUERY:
@@ -106,7 +106,7 @@ final class SchemaDecoder
                                 }
                             }
                         }
-                        if ($data->flags & 1) { // STMT_END_F
+                        if ($data->endsStatement()) {
                             $maps = [];
                         }
                         break;

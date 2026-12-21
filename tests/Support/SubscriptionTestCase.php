@@ -16,6 +16,10 @@ use PHPUnit\Framework\TestCase;
 
 abstract class SubscriptionTestCase extends TestCase
 {
+    protected const DATABASE = 'test';
+    protected const FILE = 'log.1';
+
+    protected int $position = 157;
     protected CheckpointStore $store;
     protected Checkpoint $initial;
     protected SubscriptionSession $session;
@@ -24,7 +28,7 @@ abstract class SubscriptionTestCase extends TestCase
     {
         $this->session = new SubscriptionSession();
         $this->store = new CheckpointStore(tempnam(sys_get_temp_dir(), 'cdc-session-'));
-        $this->initial = new Checkpoint('source', 'test', 'log.1', 157, [],
+        $this->initial = new Checkpoint('source', static::DATABASE, static::FILE, $this->position, [],
             ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
         $this->store->initialize($this->initial);
         $db = new PDO('sqlite:' . $this->store->path);
@@ -56,17 +60,24 @@ abstract class SubscriptionTestCase extends TestCase
         return (new EventDecoder(Checksum::NONE))->decode($raw);
     }
 
-    protected static function query(int $end, string $sql = 'DROP TABLE other.t'): Event
+    /** 物理事件按原始报文长度连续排列，心跳和人为断档单独构造。 */
+    protected function nextEvent(EventType $type, string $body): Event
     {
-        return self::event(EventType::QUERY, pack('VVCvv', 1, 0, 4, 0, 0) . "test\0" . $sql, $end);
+        $this->position += Event::HEADER_LENGTH + strlen($body);
+        return self::event($type, $body, $this->position);
     }
 
-    protected static function insert(int $end, string $table, int $id, string $database = 'test'): array
+    protected function query(string $sql = 'DROP TABLE other.t'): Event
+    {
+        return $this->nextEvent(EventType::QUERY, pack('VVCvv', 1, 0, 4, 0, 0) . "test\0" . $sql);
+    }
+
+    protected function insert(string $table, int $id, string $database = 'test'): array
     {
         $map = pack('Vvv', 1, 0, 1) . chr(strlen($database)) . $database . "\0"
             . chr(strlen($table)) . $table . "\0\x01\x03\x00\x01";
         $row = pack('VvvvCCCV', 1, 0, 1, 2, 1, 1, 0, $id);
-        return [self::event(EventType::TABLE_MAP, $map, $end - 50), self::event(EventType::WRITE_ROWS, $row, $end)];
+        return [$this->nextEvent(EventType::TABLE_MAP, $map), $this->nextEvent(EventType::WRITE_ROWS, $row)];
     }
 
     protected function consume(iterable $events): void

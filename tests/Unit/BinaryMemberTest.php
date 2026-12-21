@@ -31,27 +31,27 @@ final class BinaryMemberTest extends SubscriptionTestCase
 
     private function createAndRestart(): void
     {
-        $sql = "CREATE TABLE t (e ENUM(X'61',X'E9') CHARACTER SET binary, s SET(X'00',X'FF') CHARACTER SET binary)";
-        $this->session->run($this->initial, [self::query(400, $sql)], $this->store, static function (Transaction $tx): void {
+        $sql = "CREATE TABLE t (e ENUM(X'61',X'E9') CHARACTER SET binary, s SET(X'00',X'FF') CHARACTER SET binary, PRIMARY KEY(s,e)) COLLATE utf8mb4_bin";
+        $this->session->run($this->initial, [$this->query($sql)], $this->store, static function (Transaction $tx): void {
             self::assertMembers($tx->getEvents()[0]->getSchema());
         });
         $this->store->close();
         $this->initial = $this->store->load();
         $this->session = new SubscriptionSession();
-        self::assertSame(400, $this->initial->position);
+        self::assertSame($this->position, $this->initial->position);
         self::assertSame(self::TYPES, array_column($this->initial->tables['t'], 'COLUMN_TYPE'));
     }
 
     /** 两列均为 MYSQL_TYPE_STRING，元数据分别指向单字节 ENUM 和 SET。 */
-    private static function rows(?string $secondMember): array
+    private function rows(?string $secondMember): array
     {
-        $map = pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x02\xfe\xfe\x04\xf7\x01\xf8\x01\x03";
+        $map = pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x02\xfe\xfe\x04\xf7\x01\xf8\x01\x00";
         if ($secondMember !== null) {
             $members = "\x02\x01a" . chr(strlen($secondMember)) . $secondMember;
             $map .= "\x06" . chr(strlen($members)) . $members . "\x05\x05\x02\x01\x00\x01\xff";
         }
         $row = pack('VvvvC', 1, 0, 1, 2, 2) . "\x03\x00\x02\x03";
-        return [self::event(EventType::TABLE_MAP, $map, 600), self::event(EventType::WRITE_ROWS, $row, 700)];
+        return [$this->nextEvent(EventType::TABLE_MAP, $map), $this->nextEvent(EventType::WRITE_ROWS, $row)];
     }
 
     #[TestWith([false])]
@@ -59,31 +59,38 @@ final class BinaryMemberTest extends SubscriptionTestCase
     public function testMembersSurviveCheckpointAndXaRecovery(bool $full): void
     {
         $this->createAndRestart();
-        $this->consume([self::query(500, 'XA START ' . self::XA), ...self::rows($full ? "\xe9" : null),
-            self::query(800, 'XA END ' . self::XA),
-            self::event(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a', 900)]);
+        $this->consume([$this->query('XA START ' . self::XA), ...$this->rows($full ? "\xe9" : null),
+            $this->query('XA END ' . self::XA),
+            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')]);
         $this->store->close();
         self::assertCount(1, $this->store->pendingXa());
-        self::assertSame([400, 900], $this->writes());
+        self::assertSame([$this->initial->position, $this->position], $this->writes());
+        $prepared = $this->position;
+        $expected = [$this->initial->tables['t'], $this->initial->schemaMetadata['tables']['t']];
         $seen = [];
-        (new SubscriptionSession())->run($this->store->load(), [self::query(1000, 'XA COMMIT ' . self::XA)],
-            $this->store, static function (Transaction $tx) use (&$seen): void {
+        (new SubscriptionSession())->run($this->store->load(), [$this->query('XA COMMIT ' . self::XA)],
+            $this->store, function (Transaction $tx) use (&$seen, $expected): void {
                 self::assertTrue($tx->isCommitted());
                 self::assertCount(1, $tx->getEvents());
                 $event = $tx->getEvents()[0];
                 self::assertMembers($event->getSchema());
+                self::assertSame(['s', 'e'], $event->getPrimaryKey());
+                self::assertSame('INNODB', $event->getSchema()->engine);
+                self::assertSame('utf8mb4_bin', $event->getSchema()->collation);
+                self::assertSame($expected, SnapshotCodec::encodeTable($event->getSchema()));
+                self::assertCount(1, $this->store->pendingXa());
                 $seen[] = array_map('bin2hex', $event->getAfter());
             });
         self::assertSame([['e' => 'e9', 's' => '002cff']], $seen);
         self::assertSame([], $this->store->pendingXa());
-        self::assertSame([400, 900, 1000], $this->writes());
+        self::assertSame([$this->initial->position, $prepared, $this->position], $this->writes());
     }
 
     public function testFullRejectsTranscodedBytesWithoutConfirming(): void
     {
         $this->createAndRestart();
         try {
-            $this->consume([self::query(500, 'BEGIN'), ...self::rows("\xc3\xa9"), self::query(800, 'COMMIT')]);
+            $this->consume([$this->query('BEGIN'), ...$this->rows("\xc3\xa9"), $this->query('COMMIT')]);
             self::fail('二进制成员被转码后必须停止');
         } catch (BinlogException $error) {
             self::assertStringContainsString('ENUM/SET 成员与 TABLE_MAP 不一致', $error->getMessage());

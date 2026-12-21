@@ -7,7 +7,6 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
-use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -26,12 +25,12 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     public function testDdlFailureAndRetry(string $sql, array $remaining): void
     {
         $this->session->run($this->initial, [
-            self::query(400, 'CREATE TABLE orders (id INT PRIMARY KEY) PARTITION BY RANGE(id)
+            $this->query('CREATE TABLE orders (id INT PRIMARY KEY) PARTITION BY RANGE(id)
                 (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN MAXVALUE)'),
-            self::query(500, 'CREATE TABLE staging (id INT PRIMARY KEY)'),
+            $this->query('CREATE TABLE staging (id INT PRIMARY KEY)'),
         ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $before = $this->store->load();
-        $events = [self::query(700, $sql)];
+        $events = [$this->query($sql)];
         $failure = new RuntimeException('下游尚未完成');
         try {
             (new SubscriptionSession())->run($before, $events, $this->store,
@@ -66,7 +65,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
                 }
             });
         $saved = $this->store->load();
-        self::assertSame(700, $saved->position);
+        self::assertSame($this->position, $saved->position);
         self::assertSame($remaining, array_keys($saved->tables));
         self::assertSame(!$remaining, $saved->schemaMetadata['dropped'] ?? false);
     }
@@ -77,7 +76,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     public function testCrossDatabaseExchangeCannotAdvance(string $table, string $other): void
     {
         try {
-            $this->consume([self::query(400, "ALTER TABLE {$table} EXCHANGE PARTITION p0 WITH TABLE {$other}")]);
+            $this->consume([$this->query("ALTER TABLE {$table} EXCHANGE PARTITION p0 WITH TABLE {$other}")]);
             self::fail('不能忽略跨订阅库分区交换');
         } catch (BinlogException $error) {
             self::assertStringContainsString('跨订阅库的 EXCHANGE PARTITION', $error->getMessage());
@@ -87,17 +86,17 @@ final class DdlDeliveryTest extends SubscriptionTestCase
 
     public function testForeignExchangeOnlyConfirmsPosition(): void
     {
-        $this->consume([self::query(400, 'ALTER TABLE archive.orders EXCHANGE PARTITION p0 WITH TABLE archive.staging')]);
-        self::assertSame([400], $this->writes());
+        $this->consume([$this->query('ALTER TABLE archive.orders EXCHANGE PARTITION p0 WITH TABLE archive.staging')]);
+        self::assertSame([$this->position], $this->writes());
     }
 
     public function testExchangeRequiresBothHistoricalTables(): void
     {
-        $this->session->run($this->initial, [self::query(300, 'CREATE TABLE orders (id INT)')],
+        $this->session->run($this->initial, [$this->query('CREATE TABLE orders (id INT)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $this->initial = $this->store->load();
         try {
-            $this->consume([self::query(500, 'ALTER TABLE orders EXCHANGE PARTITION p0 WITH TABLE staging')]);
+            $this->consume([$this->query('ALTER TABLE orders EXCHANGE PARTITION p0 WITH TABLE staging')]);
             self::fail('缺少交换表时应停止');
         } catch (BinlogException $error) {
             self::assertStringContainsString('test.staging', $error->getMessage());
@@ -120,7 +119,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         $before = new Checkpoint('source', 'test', 'log.1', 157, $snapshot['tables'], $snapshot['metadata'],
             0, historyDigest: $this->initial->historyDigest);
         $this->store->initialize($before, true);
-        $events = [self::query(300, 'DROP DATABASE test')];
+        $events = [$this->query('DROP DATABASE test')];
         $failure = new RuntimeException('删库回调失败');
         try {
             $this->session->run($before, $events, $this->store, static fn() => throw $failure);
@@ -144,7 +143,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
                 }
             });
         $after = $this->store->load();
-        self::assertSame(300, $after->position);
+        self::assertSame($this->position, $after->position);
         self::assertSame([], $after->tables);
         self::assertTrue($after->schemaMetadata['dropped']);
     }
@@ -155,16 +154,16 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     #[TestWith(['RENAME TABLE t TO z', 'z'])]
     public function testSingleTableComesFromOriginalStatement(string $sql, ?string $table): void
     {
-        $this->session->run($this->initial, [self::query(300, 'CREATE TABLE t (id INT)'), self::query(500, $sql)],
-            $this->store, static function (Transaction $tx) use ($table): void {
-                if ($tx->getEndPosition() === 500) {
+        $this->session->run($this->initial, [$first = $this->query('CREATE TABLE t (id INT)'), $this->query($sql)],
+            $this->store, function (Transaction $tx) use ($table): void {
+                if ($tx->getEndPosition() === $this->position) {
                     $event = $tx->getEvents()[0];
                     self::assertCount(1, $event->getSchemaChanges());
                     self::assertSame($table, $event->getTable());
                     self::assertSame($table === null ? null : ['id'], $event->getSchema()?->getColumnNames());
                 }
             });
-        self::assertSame([300, 500], $this->writes());
+        self::assertSame([$first->nextPosition, $this->position], $this->writes());
         self::assertArrayHasKey('collation', $this->store->load()->schemaMetadata);
     }
 
@@ -174,18 +173,18 @@ final class DdlDeliveryTest extends SubscriptionTestCase
             1, historyDigest: $this->initial->historyDigest);
         $this->store->initialize($initial, true);
         $this->session->run($initial, [
-            self::query(400, 'CREATE TABLE Orders (id INT) PARTITION BY HASH(id) (PARTITION Part_A)'),
-            self::query(500, 'CREATE TABLE Staging (id INT)'),
-            self::query(700, 'ALTER TABLE Test.Orders EXCHANGE PARTITION `Part_A` WITH TABLE Test.Staging'),
-        ], $this->store, static function (Transaction $tx): void {
-            if ($tx->getEndPosition() === 700) {
+            $this->query('CREATE TABLE Orders (id INT) PARTITION BY HASH(id) (PARTITION Part_A)'),
+            $this->query('CREATE TABLE Staging (id INT)'),
+            $this->query('ALTER TABLE Test.Orders EXCHANGE PARTITION `Part_A` WITH TABLE Test.Staging'),
+        ], $this->store, function (Transaction $tx): void {
+            if ($tx->getEndPosition() === $this->position) {
                 $changes = $tx->getEvents()[0]->getSchemaChanges();
                 self::assertSame(['orders', 'staging'], array_column($changes, 'beforeTable'));
                 self::assertSame(['test', 'test'], array_column($changes, 'beforeDatabase'));
                 self::assertSame(['Part_A', null], array_column($changes, 'partition'));
             }
         });
-        self::assertSame(700, $this->store->load()->position);
+        self::assertSame($this->position, $this->store->load()->position);
     }
 
     #[TestWith(["ALTER DATABASE test ENCRYPTION = 'Y'", 'utf8mb4_0900_ai_ci'])]
@@ -195,9 +194,9 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     #[TestWith(['ALTER DATABASE test COLLATE utf8mb4_bin', 'utf8mb4_bin'])]
     public function testDatabaseOptionsPreserveExistingColumns(string $sql, string $expected): void
     {
-        $events = [self::query(300, 'CREATE TABLE t (v VARCHAR(10))'), self::query(400, $sql)];
-        $this->session->run($this->initial, $events, $this->store, static function (Transaction $tx) use ($sql): void {
-            if ($tx->getEndPosition() === 400) {
+        $events = [$first = $this->query('CREATE TABLE t (v VARCHAR(10))'), $this->query($sql)];
+        $this->session->run($this->initial, $events, $this->store, function (Transaction $tx) use ($sql): void {
+            if ($tx->getEndPosition() === $this->position) {
                 $event = $tx->getEvents()[0];
                 self::assertSame($sql, $event->getSql());
                 self::assertSame('test', $event->getDatabase());
@@ -206,7 +205,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
                 self::assertSame([], $event->getSchemaChanges());
             }
         });
-        self::assertSame([300, 400], $this->writes());
+        self::assertSame([$first->nextPosition, $this->position], $this->writes());
         $saved = $this->store->load();
         self::assertSame($expected, $saved->schemaMetadata['collation']);
         self::assertSame('utf8mb4_0900_ai_ci', $saved->tables['t'][0]['COLLATION_NAME']);
@@ -214,10 +213,50 @@ final class DdlDeliveryTest extends SubscriptionTestCase
 
     public function testEncryptionCanBeDatabaseName(): void
     {
-        $this->consume([self::query(300, 'ALTER DATABASE encryption CHARACTER SET latin1'),
-            self::query(400, 'ALTER DATABASE `encryption` COLLATE utf8mb4_bin')]);
-        self::assertSame(400, $this->store->load()->position);
+        $this->consume([$this->query('ALTER DATABASE encryption CHARACTER SET latin1'),
+            $this->query('ALTER DATABASE `encryption` COLLATE utf8mb4_bin')]);
+        self::assertSame($this->position, $this->store->load()->position);
         self::assertSame($this->initial->schemaMetadata, $this->store->load()->schemaMetadata);
+    }
+
+    public function testRenameChainAndAlterUseEachIntermediateDefinition(): void
+    {
+        $this->session->run($this->initial, [
+            $this->query('CREATE TABLE a (id INT, left_v INT)'),
+            $this->query('CREATE TABLE b (id INT, right_v INT)'),
+        ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+        (new SubscriptionSession())->run($this->store->load(), [
+            $this->query('RENAME TABLE a TO tmp, b TO a, tmp TO b'),
+        ], $this->store, static function (Transaction $tx): void {
+            self::assertCount(1, $tx->getEvents());
+            $ddl = $tx->getEvents()[0];
+            self::assertNull($ddl->getTable());
+            $changes = $ddl->getSchemaChanges();
+            self::assertSame(['a', 'b', 'tmp'], array_column($changes, 'beforeTable'));
+            self::assertSame(['tmp', 'a', 'b'], array_column($changes, 'afterTable'));
+            foreach ($changes as $change) {
+                self::assertSame($change->beforeSchema, $change->afterSchema);
+            }
+            self::assertSame($changes[0]->afterSchema, $changes[2]->beforeSchema);
+        });
+        $this->store->close();
+        $saved = $this->store->load();
+        self::assertSame(['a', 'b'], array_keys($saved->tables));
+        self::assertSame(['id', 'right_v'], array_column($saved->tables['a'], 'COLUMN_NAME'));
+        self::assertSame(['id', 'left_v'], array_column($saved->tables['b'], 'COLUMN_NAME'));
+        (new SubscriptionSession())->run($saved, [
+            $this->query('ALTER TABLE b ADD score INT, RENAME TO c'),
+        ], $this->store, static function (Transaction $tx): void {
+            $ddl = $tx->getEvents()[0];
+            self::assertSame('c', $ddl->getTable());
+            [$change] = $ddl->getSchemaChanges();
+            self::assertSame('b', $change->beforeTable);
+            self::assertSame('c', $change->afterTable);
+        });
+        $this->store->close();
+        $tables = $this->store->load()->tables;
+        self::assertSame(['a', 'c'], array_keys($tables));
+        self::assertSame(['id', 'left_v', 'score'], array_column($tables['c'], 'COLUMN_NAME'));
     }
 
     public function testSpatialReferenceSystemDoesNotHideIndexChanges(): void
@@ -225,19 +264,19 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         $srs = "CREATE SPATIAL REFERENCE SYSTEM 100000 NAME 'Custom WGS 84'
             DEFINITION 'GEOGCS[\"Custom WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],
             PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433],AXIS[\"Lat\",NORTH],AXIS[\"Lon\",EAST]]'";
-        self::assertNull(DdlParser::parseQuery($srs, 80400, ''));
         $this->session->run($this->initial, [
-            self::query(300, 'CREATE TABLE t (id INT)'),
-            self::query(500, 'CREATE TABLE geo (a INT, pt POINT NOT NULL SRID 4326, body TEXT) ENGINE=InnoDB'),
+            $this->query('CREATE TABLE t (id INT)'),
+            $this->query('CREATE TABLE geo (a INT, pt POINT NOT NULL SRID 4326, body TEXT) ENGINE=InnoDB'),
         ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $ends = [];
-        (new SubscriptionSession())->run($this->store->load(), [
-            self::query(900, $srs), self::query(1000, 'BEGIN'),
-            ...self::insert(1100, 't', 9), self::query(1200, 'COMMIT'),
-            self::query(1300, 'CREATE SPATIAL INDEX sx ON test.geo(pt)'),
-            self::query(1400, 'CREATE UNIQUE INDEX uq ON test.geo(a)'),
-            self::query(1500, 'CREATE FULLTEXT INDEX ft ON test.geo(body)'),
-        ], $this->store, static function (Transaction $tx) use (&$ends): void {
+        $events = [
+            $this->query($srs), $this->query('BEGIN'),
+            ...$this->insert('t', 9), $this->query('COMMIT'),
+            $this->query('CREATE SPATIAL INDEX sx ON test.geo(pt)'),
+            $this->query('CREATE UNIQUE INDEX uq ON test.geo(a)'),
+            $this->query('CREATE FULLTEXT INDEX ft ON test.geo(body)'),
+        ];
+        (new SubscriptionSession())->run($this->store->load(), $events, $this->store, static function (Transaction $tx) use (&$ends): void {
             if (!$ends) {
                 self::assertSame(['id' => 9], $tx->getEvents()[0]->getAfter());
             } else {
@@ -245,7 +284,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
             }
             $ends[] = $tx->getEndPosition();
         });
-        self::assertSame([1200, 1300, 1400, 1500], $ends);
+        self::assertSame(array_column(array_slice($events, -4), 'nextPosition'), $ends);
         $schema = SchemaRepository::fromCheckpoint($this->store->load());
         $indexes = $schema->getTable('test', 'geo')->getIndexes();
         self::assertSame('SPATIAL', $indexes['sx']['type']);

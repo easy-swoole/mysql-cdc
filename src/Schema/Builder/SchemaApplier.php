@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Builder;
 
-use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterDatabase;
@@ -20,6 +19,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\SkippedStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\TableName;
 use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
 use EasySwoole\MysqlCdc\Schema\Table;
+use EasySwoole\MysqlCdc\SchemaChange;
 
 /** 一次只演进一条语句，库表映射按值传入，只有成功返回才会发布。 */
 final class SchemaApplier
@@ -28,10 +28,14 @@ final class SchemaApplier
     {
     }
 
-    /** @param array<string,array<string,Table>> $tables */
+    /**
+     * @param array<string,array<string,Table>> $tables
+     * @return array{array, array, list<SchemaChange>}
+     */
     public function apply(DdlStatement $statement, array $tables, array $collations): array
     {
         $context = $this->context;
+        $changes = [];
         if ($statement instanceof CreateDatabase) {
             $name = $context->normalize($statement->database);
             if (!isset($tables[$name])) {
@@ -51,10 +55,14 @@ final class SchemaApplier
             if (!isset($tables[$name]) && !$statement->optional) {
                 throw new SchemaException("数据库不存在：{$name}");
             }
+            foreach ($tables[$name] ?? [] as $table => $schema) {
+                $changes[] = new SchemaChange($name, (string) $table, $schema, null, null, null);
+            }
             unset($tables[$name], $collations[$name]);
         } elseif ($statement instanceof CreateTable) {
             [$db, $name] = $this->name($statement->table);
-            if (isset($tables[$db][$name])) {
+            $before = $tables[$db][$name] ?? null;
+            if ($before !== null) {
                 if (!$statement->optional) {
                     throw new SchemaException("表已存在：{$db}.{$name}");
                 }
@@ -65,48 +73,54 @@ final class SchemaApplier
                 $editor = new TableEditor($default, engine: $statement->options->engine);
                 $tables[$db][$name] = $editor->build($statement->operations);
             }
+            $changes[] = new SchemaChange($before ? $db : null, $before ? $name : null, $before,
+                $db, $name, $tables[$db][$name]);
         } elseif ($statement instanceof AlterTable) {
             [$db, $name] = $this->name($statement->table);
             if ($statement->optional && !isset($tables[$db][$name])) {
-                return [$tables, $collations];
+                return [$tables, $collations, [new SchemaChange(null, null, null, $db, $name, null)]];
             }
             $source = $this->lookup($tables, [$db, $name]);
-            if (!$statement->operations) {
-                return [$tables, $collations];
+            if ($statement->operations) {
+                $editor = new TableEditor($collations[$db] ?? $context->defaultCollation, $source);
+                $tables[$db][$name] = $editor->build($statement->operations);
             }
-            $editor = new TableEditor($collations[$db] ?? $context->defaultCollation, $source);
-            $tables[$db][$name] = $editor->build($statement->operations);
-            // 同一 ALTER 只有最后一个改名目标生效，中间名称可以已被占用。
-            $target = null;
-            foreach ($statement->operations as $operation) {
-                if ($operation->type === AlterOperationType::RENAME_TABLE) {
-                    $target = $operation->subject;
-                }
+            $target = $statement->renameTarget();
+            $destination = $target === null ? [$db, $name] : $this->name($target);
+            if ($destination !== [$db, $name]) {
+                $this->move($tables, [$db, $name], $destination);
             }
-            if ($target !== null) {
-                $destination = $this->name($target);
-                if ($destination !== [$db, $name]) {
-                    $this->move($tables, [$db, $name], $destination);
-                }
+            [$newDb, $newName] = $destination;
+            $changes[] = new SchemaChange($db, $name, $source, $newDb, $newName, $tables[$newDb][$newName],
+                $statement->exchange?->partition);
+            if ($statement->exchange !== null) {
+                [$otherDb, $other] = $this->name($statement->exchange->table);
+                // 独立演进时对端可以不在仓库。订阅层在应用前校验交换双方。
+                $schema = $tables[$otherDb][$other] ?? null;
+                $changes[] = new SchemaChange($otherDb, $other, $schema, $otherDb, $other, $schema);
             }
         } elseif ($statement instanceof RenameTable) {
             foreach ($statement->pairs as [$from, $to]) {
-                $this->move($tables, $this->name($from), $this->name($to));
+                [$db, $old] = $this->name($from);
+                [$toDb, $new] = $this->name($to);
+                $table = $this->move($tables, [$db, $old], [$toDb, $new]);
+                $changes[] = new SchemaChange($db, $old, $table, $toDb, $new, $table);
             }
         } elseif ($statement instanceof DropTable) {
             foreach ($statement->tables as $table) {
                 [$db, $name] = $this->name($table);
-                if (!$statement->optional) {
-                    $this->lookup($tables, [$db, $name]);
-                }
+                $before = $statement->optional ? ($tables[$db][$name] ?? null) : $this->lookup($tables, [$db, $name]);
+                $changes[] = new SchemaChange($db, $name, $before, null, null, null);
                 unset($tables[$db][$name]);
             }
         } elseif ($statement instanceof TruncateTable) {
-            $this->lookup($tables, $this->name($statement->table));
+            [$db, $name] = $this->name($statement->table);
+            $table = $this->lookup($tables, [$db, $name]);
+            $changes[] = new SchemaChange($db, $name, $table, $db, $name, $table);
         } elseif (!$statement instanceof SkippedStatement) {
             throw new SchemaException('不支持的结构变更：' . $statement::class);
         }
-        return [$tables, $collations];
+        return [$tables, $collations, $changes];
     }
 
     private function collation(CharsetOption $options, string $default): string
@@ -129,7 +143,7 @@ final class SchemaApplier
         return $tables[$db][$name] ?? throw new SchemaException("表不存在：{$db}.{$name}");
     }
 
-    private function move(array &$tables, array $source, array $target): void
+    private function move(array &$tables, array $source, array $target): Table
     {
         [$db, $name] = $source;
         [$toDb, $toName] = $target;
@@ -138,5 +152,6 @@ final class SchemaApplier
         }
         $tables[$toDb][$toName] = $this->lookup($tables, $source);
         unset($tables[$db][$name]);
+        return $tables[$toDb][$toName];
     }
 }

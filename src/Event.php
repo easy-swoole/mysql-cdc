@@ -103,6 +103,13 @@ final class Event
         return $this->after !== null && count($this->after) === count($this->schema->columns());
     }
 
+    /** @internal 缺少整侧镜像是 INSERT 和 DELETE 的正常语义。 */
+    public function hasPartialImage(): bool
+    {
+        return ($this->before !== null && !$this->isBeforeImageComplete())
+            || ($this->after !== null && !$this->isAfterImageComplete());
+    }
+
     /** UPDATE 后镜像独有的字段也列入变更，缺失旧值时无法判断是否等值写入。 */
     public function getChangedColumns(): array
     {

@@ -11,7 +11,11 @@ final class Transaction
 {
     private readonly ?TransactionStatus $status;
 
-    /** @param list<Event> $events */
+    /**
+     * @internal
+     * @param list<Event> $events
+     * @param list<Event> $ddlEvents
+     */
     public function __construct(
         private readonly ?string $gtid,
         private readonly int|string|null $xid,
@@ -22,6 +26,7 @@ final class Transaction
         private readonly int $endPosition,
         private readonly int $timestamp,
         private readonly array $events,
+        private readonly array $ddlEvents,
         /** @internal */
         public readonly ?XaPhase $xaPhase = null,
         private readonly ?string $xaId = null,
@@ -76,7 +81,7 @@ final class Transaction
     public function withPreparedEvents(array $events, ?string $gtid): self
     {
         return new self($this->gtid, $this->xid, $this->serverId, $this->serverUuid, $this->binlogFile,
-            $this->startPosition, $this->endPosition, $this->timestamp, $events, $this->xaPhase, $this->xaId, $gtid);
+            $this->startPosition, $this->endPosition, $this->timestamp, $events, [], $this->xaPhase, $this->xaId, $gtid);
     }
 
     public function getXid(): int|string|null
@@ -123,11 +128,12 @@ final class Transaction
     /** CREATE TABLE ... SELECT 可同时包含 DDL 和行变更。 */
     public function isDdl(): bool
     {
-        foreach ($this->events as $event) {
-            if ($event->getType() === EventType::DDL) {
-                return true;
-            }
-        }
-        return false;
+        return $this->ddlEvents !== [];
+    }
+
+    /** @internal @return list<Event> */
+    public function getDdlEvents(): array
+    {
+        return $this->ddlEvents;
     }
 }

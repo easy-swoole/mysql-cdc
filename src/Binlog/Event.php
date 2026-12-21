@@ -21,4 +21,10 @@ final class Event
         public readonly ?EventData $data,
     ) {
     }
+
+    /** 仅用于文件中的物理事件，心跳和模拟轮转不占文件位置。 */
+    public function startPosition(): int
+    {
+        return $this->nextPosition - strlen($this->raw);
+    }
 }

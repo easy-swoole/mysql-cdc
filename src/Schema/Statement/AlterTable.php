@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Statement;
 
+use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
+
 /** @param list<AlterOperation> $operations */
 final class AlterTable implements DdlStatement
 {
@@ -13,5 +15,16 @@ final class AlterTable implements DdlStatement
         public readonly bool $optional = false,
         public readonly ?PartitionExchange $exchange = null,
     ) {
+    }
+
+    /** 同一 ALTER 只有最后一个改名目标生效。 */
+    public function renameTarget(): ?TableName
+    {
+        for ($i = count($this->operations) - 1; $i >= 0; --$i) {
+            if ($this->operations[$i]->type === AlterOperationType::RENAME_TABLE) {
+                return $this->operations[$i]->subject;
+            }
+        }
+        return null;
     }
 }

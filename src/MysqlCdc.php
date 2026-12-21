@@ -129,11 +129,16 @@ class MysqlCdc
         $this->subscription = $subscription;
         $connection = null;
         try {
-            $snapshot = Bootstrap::initialize($config, $store, $mode, $subscription?->history ?? new BinlogHistory());
+            $history = $subscription?->history ?? new BinlogHistory();
+            $snapshot = Bootstrap::initialize($config, $store, $mode, $history);
             $config->setDatabase('');
             $connection = new ReplicationConnection($config);
             // 订阅依靠心跳检查停止请求和空事务刷新期限，原始流沿用原心跳周期。
             $events = $connection->events($snapshot->checkpoint, $serverId, $subscription === null ? 30.0 : 1.0);
+            // 订阅在 run 内跟踪同一条流并冻结确认摘要。只读入口也须验证实时位置。
+            if ($subscription === null) {
+                $events = $history->track($snapshot->checkpoint, $events);
+            }
             yield [$snapshot, $events, $store];
         } finally {
             $this->subscription = null;

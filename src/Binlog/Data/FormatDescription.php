@@ -22,6 +22,13 @@ final class FormatDescription implements EventData
     ) {
     }
 
+    /** 源库开关文件会修改 LOG_EVENT_BINLOG_IN_USE_F。CRC 和历史摘要均按清零后的头部计算。 */
+    public static function normalizeFlags(string $raw): string
+    {
+        $raw[17] = chr(ord($raw[17]) & 0xfe);
+        return $raw;
+    }
+
     public static function decode(Reader $body): self
     {
         $version = $body->uint16();

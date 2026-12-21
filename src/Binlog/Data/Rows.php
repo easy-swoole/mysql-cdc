@@ -23,6 +23,11 @@ final class Rows implements EventData
     ) {
     }
 
+    public function endsStatement(): bool
+    {
+        return ($this->flags & 1) !== 0; // STMT_END_F
+    }
+
     public static function decode(Reader $body, bool $update): self
     {
         $id = $body->uint48();

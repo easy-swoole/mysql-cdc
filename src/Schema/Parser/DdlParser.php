@@ -24,97 +24,11 @@ final class DdlParser
 {
     public static function parse(string $sql, ?int $serverVersion = null, string $sqlMode = ''): DdlStatement
     {
-        return self::statement(Lexer::scan($sql, $serverVersion, $sqlMode));
+        return self::parseTokens(Lexer::scan($sql, $serverVersion, $sqlMode));
     }
 
-    /** 事务控制已由订阅层分类。仅对已识别且不影响表结构的语句返回 null。 */
-    public static function parseQuery(
-        string $sql, ?int $serverVersion, string $sqlMode, bool $allowMaintenance = true,
-    ): ?DdlStatement
-    {
-        $s = Lexer::scan($sql, $serverVersion, $sqlMode, allowCompound: true);
-        if ($s->isWord('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'LOAD', 'WITH', 'CALL')) {
-            throw $s->error('不支持以语句形式记录的数据变更');
-        }
-        $head = clone $s;
-        $ddl = match (true) {
-            $head->take('CREATE') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX')
-                || $head->starts('UNIQUE', 'INDEX') || $head->starts('SPATIAL', 'INDEX') || $head->starts('FULLTEXT', 'INDEX'),
-            $head->take('ALTER') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'IGNORE'),
-            $head->take('DROP') => $head->isWord('TABLE', 'DATABASE', 'SCHEMA', 'INDEX'),
-            $head->take('RENAME') => $head->isWord('TABLE', 'TABLES'),
-            default => $head->isWord('TRUNCATE'),
-        };
-        if ($ddl) {
-            return self::statement($s);
-        }
-        if (($s->peek() === null && $s->skippedVersion)
-            || ($allowMaintenance && self::maintenance(clone $s))
-            || self::unrelatedObject(clone $s)) {
-            return null;
-        }
-        throw $s->error('无法判断 QUERY 对订阅的影响：' . $s->peek());
-    }
-
-    /** 仅识别不改变业务库行和列定义的运维语句。组合 FLUSH 需要逐项判断。 */
-    private static function maintenance(TokenStream $s): bool
-    {
-        if ($s->take('FLUSH')) {
-            $tables = $s->take('TABLES');
-            if ($tables && $s->peek() === null) {
-                return true;
-            }
-            do {
-                if ($tables) {
-                    $s->tableName();
-                } elseif (!$s->takeAny('PRIVILEGES', 'HOSTS', 'STATUS', 'USER_RESOURCES')) {
-                    return false;
-                }
-            } while ($s->take(','));
-            return $s->peek() === null;
-        }
-        return match (true) {
-            $s->take('CREATE') => $s->isWord('USER', 'ROLE') || $s->starts('AGGREGATE', 'FUNCTION'),
-            $s->take('DROP') => $s->isWord('USER', 'ROLE'),
-            $s->takeAny('ALTER', 'RENAME') => $s->isWord('USER'),
-            $s->takeAny('ANALYZE', 'OPTIMIZE') => $s->isWord('TABLE'),
-            default => $s->isWord('GRANT', 'REVOKE') || $s->starts('SET', 'DEFAULT', 'ROLE'),
-        };
-    }
-
-    /** 只识别顶层对象，避免把存储程序正文或视图定义中的关键字当成表操作。 */
-    private static function unrelatedObject(TokenStream $s): bool
-    {
-        if (!$s->takeAny('CREATE', 'ALTER', 'DROP')) {
-            return false;
-        }
-        if ($s->take('OR')) {
-            $s->expect('REPLACE');
-        }
-        if ($s->take('ALGORITHM')) {
-            $s->expect('=');
-            $s->identifier();
-        }
-        if ($s->take('DEFINER')) {
-            $s->expect('=');
-            $s->value();
-            if ($s->take('@')) {
-                $s->value();
-            } elseif ($s->take('(')) {
-                $s->expect(')');
-            }
-        }
-        if ($s->take('SQL')) {
-            $s->expect('SECURITY');
-            if (!$s->takeAny('DEFINER', 'INVOKER')) {
-                return false;
-            }
-        }
-        return $s->isWord('VIEW', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT')
-            || $s->starts('SPATIAL', 'REFERENCE', 'SYSTEM');
-    }
-
-    private static function statement(TokenStream $s): DdlStatement
+    /** @internal 订阅层已按事件版本和 SQL_MODE 完成分词。 */
+    public static function parseTokens(TokenStream $s): DdlStatement
     {
         $statement = match (true) {
             $s->peek() === null && $s->skippedVersion => new SkippedStatement(),

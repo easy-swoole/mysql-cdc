@@ -1,0 +1,201 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Unit;
+
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\EventDecoder;
+use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
+use EasySwoole\MysqlCdc\Transaction;
+use PHPUnit\Framework\Attributes\TestWith;
+
+final class ContinuityTest extends SubscriptionTestCase
+{
+    protected const DATABASE = 'cdc_test';
+    protected const FILE = 'binlog.000002';
+
+    private array $events;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $decoder = new EventDecoder(Checksum::CRC32);
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $this->events = array_map(static fn(string $hex) => $decoder->decode(hex2bin($hex)), $lines);
+    }
+
+    #[TestWith(['missing'])]
+    #[TestWith(['heartbeat'])]
+    #[TestWith(['overlap'])]
+    public function testGapCannotBeAcknowledgedAndFullReplayRecovers(string $fault): void
+    {
+        $complete = array_slice($this->events, 0, 11);
+        $events = $complete;
+        if ($fault === 'overlap') {
+            array_splice($events, 7, 0, [$events[6]]);
+        } else {
+            array_splice($events, 7, 1, $fault === 'heartbeat'
+                ? [self::event(EventType::HEARTBEAT, 'binlog.000002', 649)] : []);
+        }
+        $seen = [];
+        $accept = static function (Transaction $tx) use (&$seen): void {
+            $seen[] = [$tx->getEndPosition(), $tx->getEvents()[0]->getType()->name];
+        };
+        try {
+            $this->session->run($this->initial, $events, $this->store, $accept);
+            self::fail('不能越过物理断档');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+            self::assertStringContainsString('预期 605', $error->getMessage());
+        }
+        self::assertSame([[384, 'DDL']], $seen);
+        $this->store->close();
+        $start = $this->store->load();
+        self::assertSame(384, $start->position);
+        self::assertArrayHasKey('probe', $start->tables);
+        (new SubscriptionSession())->run($start, array_slice($complete, 4), $this->store, $accept);
+        $recovered = $this->store->load();
+        self::assertSame([[384, 'DDL'], [680, 'INSERT'], [895, 'DDL']], $seen);
+        self::assertSame(895, $recovered->position);
+        self::assertSame([], $recovered->tables);
+
+        $this->store->initialize($this->initial, true);
+        $expected = $seen;
+        $seen = [];
+        (new SubscriptionSession())->run($this->initial, $complete, $this->store, $accept);
+        self::assertSame($expected, $seen);
+        self::assertSame($recovered->historyDigest, $this->store->load()->historyDigest);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testReadOnlyStreamsStopBeforeGap(bool $rows): void
+    {
+        unset($this->events[7]);
+        $events = (new BinlogHistory())->track($this->initial, $this->events);
+        $stream = $rows ? (new SchemaDecoder($this->initial))->decode($events) : $events;
+        $seen = [];
+        try {
+            foreach ($stream as $item) {
+                $seen[] = $item;
+            }
+            self::fail('只读入口也必须拒绝断档');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+        }
+        self::assertSame($rows ? [] : array_slice($this->events, 0, 7), $seen);
+        self::assertEquals($this->initial, $this->store->load());
+    }
+
+    #[TestWith(['BEGIN', 0, true])]
+    #[TestWith(['COMMIT', 0, true])]
+    #[TestWith(['ROLLBACK', 0, true])]
+    #[TestWith(['BEGIN', 1, false])]
+    #[TestWith(['SAVEPOINT sp', 0, false])]
+    #[TestWith(['FLUSH STATUS', 0, false])]
+    #[TestWith(["XA START X'61',X'',1", 0, false])]
+    public function testSnapshotWindowOnlyAllowsOrdinaryControls(string $sql, int $error, bool $safe): void
+    {
+        $format = $this->events[13];
+        $start = $this->position = $format->nextPosition;
+        $body = pack('VVCvv', 1, 0, 4, $error, 0) . "test\0" . $sql;
+        $query = $this->nextEvent(EventType::QUERY, $body);
+        $stream = (function () use ($format, $query) {
+            yield $this->events[12];
+            yield $format;
+            yield $query;
+        })();
+        if (!$safe) {
+            $this->expectException(BootstrapException::class);
+        }
+        [, , $anchor] = BinlogHistory::prefix($stream, 'binlog.000003', $start, $this->position, 1.0);
+        self::assertSame($format, $anchor);
+    }
+
+    public function testRealRotateMustFollowLastPhysicalEvent(): void
+    {
+        $this->expectException(CheckpointException::class);
+        $this->expectExceptionMessage('实际从 895 开始');
+        $this->consume(array_slice($this->events, 11, 3));
+    }
+
+    public function testMalformedTargetHeaderCannotConfirmRotation(): void
+    {
+        $events = array_slice($this->events, 0, 14);
+        $body = substr($events[13]->raw, 0, -4);
+        $body = substr_replace($body, pack('V', $events[13]->nextPosition + 1), 13, 4);
+        $body[17] = chr(ord($body[17]) & 0xfe);
+        $events[13] = (new EventDecoder(Checksum::CRC32))->decode($body . pack('V', crc32($body)));
+        try {
+            $this->session->run($this->initial, $events, $this->store,
+                static fn(Transaction $tx) => self::assertNotEmpty($tx->getEvents()));
+            self::fail('格式描述并非从位置 4 开始');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+            self::assertStringContainsString('预期 4', $error->getMessage());
+        }
+        self::assertSame('binlog.000002', $this->store->load()->file);
+        self::assertSame([384, 680, 895], $this->writes());
+    }
+
+    #[TestWith(['stop'])]
+    #[TestWith(['adjacent'])]
+    #[TestWith(['gap'])]
+    public function testSyntheticRotationNeedsContinuousStopOrVerifiedFileEnd(string $mode): void
+    {
+        $events = array_slice($this->events, 12, 2);
+        if ($mode === 'adjacent') {
+            $this->session->history->rememberFiles([
+                ['Log_name' => 'binlog.000002', 'File_size' => $this->position],
+                ['Log_name' => 'binlog.000003', 'File_size' => 157],
+            ]);
+        } else {
+            if ($mode === 'gap') {
+                $this->position++;
+            }
+            array_unshift($events, $this->nextEvent(EventType::STOP, ''));
+        }
+        try {
+            $this->consume($events);
+            self::assertNotSame('gap', $mode);
+            self::assertSame('binlog.000003', $this->store->load()->file);
+            self::assertSame([4], $this->writes());
+        } catch (CheckpointException $error) {
+            self::assertSame('gap', $mode);
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+            self::assertEquals($this->initial, $this->store->load());
+        }
+    }
+
+    public function testFormatInUseFlagDoesNotChangeCrcOrDigest(): void
+    {
+        $raw = $this->events[13]->raw;
+        $raw[17] = chr(ord($raw[17]) ^ 1);
+        $other = (new EventDecoder(Checksum::CRC32))->decode($raw);
+        $history = new BinlogHistory();
+        $prefix = array_slice($this->events, 0, 13);
+        iterator_to_array($history->track($this->initial, [...$prefix, $other]));
+        $digest = $history->digest;
+        iterator_to_array($history->track($this->initial, [...$prefix, $this->events[13]]));
+        self::assertSame($digest, $history->digest);
+    }
+
+    public function testRestartAtFourCountsFormatOnlyOnce(): void
+    {
+        $accept = static fn(Transaction $tx) => self::assertNotEmpty($tx->getEvents());
+        $this->session->run($this->initial, array_slice($this->events, 0, 14), $this->store, $accept);
+        $start = $this->store->load();
+        self::assertSame(4, $start->position);
+        $history = new BinlogHistory();
+        iterator_to_array($history->track($start, array_slice($this->events, 12, 4)));
+        self::assertSame(hash('sha256', $start->historyDigest . $this->events[14]->raw), $history->digest);
+    }
+}

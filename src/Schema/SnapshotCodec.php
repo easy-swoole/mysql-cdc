@@ -94,13 +94,18 @@ final class SnapshotCodec
     {
         $columns = $definitions = [];
         foreach ($tables as $name => $table) {
-            $columns[$name] = $table->getColumns();
-            $definitions[$name] = self::encodeMetadata($table);
+            [$columns[$name], $definitions[$name]] = self::encodeTable($table);
         }
         return [
             'tables' => $columns,
             'metadata' => ['collation' => $collation, 'tables' => $definitions],
         ];
+    }
+
+    /** @return array{array, array} 有序列定义与表元数据，顺序与 decodeTable 的参数一致。 */
+    public static function encodeTable(Table $table): array
+    {
+        return [$table->getColumns(), self::encodeMetadata($table)];
     }
 
     public static function encodeMetadata(Table $table): array

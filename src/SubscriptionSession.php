@@ -11,7 +11,7 @@ use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 
-/** @internal 一次串行订阅。解码器管理读取位置，只有已确认的空事务可以延迟落盘。 */
+/** @internal 一次串行订阅。BinlogHistory 管理读取位置，只有已确认的空事务可以延迟落盘。 */
 final class SubscriptionSession
 {
     private const EMPTY_BATCH = 1000;
@@ -47,7 +47,8 @@ final class SubscriptionSession
         $confirmed = null;
         $count = 0;
         $deadline = 0;
-        foreach ((new SchemaDecoder($snapshot))->stream($history->track($checkpoint, $events)) as $item) {
+        $stream = $history->track($checkpoint, $events);
+        foreach ((new SchemaDecoder($snapshot))->stream($stream, $this->allowPartialRowImages) as $item) {
             if ($this->stopping) {
                 break;
             }
@@ -98,14 +99,13 @@ final class SubscriptionSession
     {
         if ($tx->xaPhase?->usesPreparedBranch()) {
             $tx = $store->restoreXa($tx);
-        }
-        // 检查准备段以及从 SQLite 恢复的结束段，防止切换配置后绕过严格模式。
-        if (!$this->allowPartialRowImages) {
-            foreach ($tx->getEvents() as $event) {
-                if (($event->getBefore() !== null && !$event->isBeforeImageComplete())
-                    || ($event->getAfter() !== null && !$event->isAfterImageComplete())) {
-                    throw new BinlogException("{$tx->getBinlogFile()}:{$tx->getEndPosition()} "
-                        . "{$event->getDatabase()}.{$event->getTable()} 行镜像不完整");
+            // 准备段可能在允许部分镜像时写入，恢复时以当前配置为准。
+            if (!$this->allowPartialRowImages) {
+                foreach ($tx->getEvents() as $event) {
+                    if ($event->hasPartialImage()) {
+                        throw new BinlogException("{$tx->getBinlogFile()}:{$tx->getEndPosition()} "
+                            . "{$event->getDatabase()}.{$event->getTable()} 行镜像不完整");
+                    }
                 }
             }
         }

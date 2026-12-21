@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\Binlog\Data\FormatDescription;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
@@ -32,8 +33,7 @@ final class BinlogHistory
     {
         $raw = $event->raw;
         if ($event->type === EventType::FORMAT_DESCRIPTION) {
-            // 文件关闭会清除 LOG_EVENT_BINLOG_IN_USE_F，不改变其历史内容。
-            $raw[17] = chr(ord($raw[17]) & 0xfe);
+            $raw = FormatDescription::normalizeFlags($raw);
         }
         $context = hash_init('sha256');
         hash_update($context, $previous ?? '');
@@ -65,10 +65,10 @@ final class BinlogHistory
                 }
                 continue;
             }
-            if ($event === null || $event->type === EventType::ROTATE
-                || $event->nextPosition !== $position + strlen($event->raw)) {
+            if ($event === null || $event->type === EventType::ROTATE) {
                 throw self::mismatch($file, $start);
             }
+            self::checkPosition($event, $file, $position);
             if ($format === null) {
                 if ($event->type !== EventType::FORMAT_DESCRIPTION) {
                     throw self::mismatch($file, $start);
@@ -100,11 +100,21 @@ final class BinlogHistory
             EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID,
             EventType::TABLE_MAP, EventType::ROWS_QUERY, EventType::WRITE_ROWS,
             EventType::UPDATE_ROWS, EventType::DELETE_ROWS, EventType::XID => true,
-            EventType::QUERY => in_array($event->data->sql, ['BEGIN', 'COMMIT', 'ROLLBACK'], true),
+            EventType::QUERY => $event->data->errorCode === 0
+                && QueryClassifier::transactionControl($event->data->sql) !== null,
             default => false,
         };
         if (!$safe) {
             throw new BootstrapException('采集期间存在 DDL、XA 或无法确认的事件，请重新初始化');
+        }
+    }
+
+    private static function checkPosition(Event $event, string $file, int $position): void
+    {
+        $start = $event->startPosition();
+        if ($position !== $start) {
+            throw new CheckpointException(CheckpointError::HISTORY_MISMATCH,
+                "日志位置不连续，{$file} 预期 {$position}，{$event->type->name} 实际从 {$start} 开始");
         }
     }
 
@@ -122,10 +132,17 @@ final class BinlogHistory
         $read = $checkpoint->position;
         $stopped = false;
         $target = null;
+        $initial = true;
         foreach ($events as $event) {
             if ($event->type === EventType::ROTATE) {
                 $next = $event->data->file;
                 $real = $event->nextPosition !== 0 && !($event->flags & 0x20);
+                if ($real) {
+                    self::checkPosition($event, $this->file, $read);
+                    if ($target !== null || $stopped) {
+                        throw self::mismatch($this->file, $read);
+                    }
+                }
                 if ($target !== null && $next !== $target->file) {
                     throw self::mismatch($next, 4);
                 }
@@ -135,27 +152,36 @@ final class BinlogHistory
                         throw self::mismatch($next, 4);
                     }
                     $target = $event->data;
-                } elseif ($real) {
+                } elseif ($real || !$initial) {
                     throw self::mismatch($next, 4);
                 }
             } elseif ($event->type === EventType::FORMAT_DESCRIPTION) {
                 if ($target !== null) {
-                    if ($event->nextPosition !== $target->position + strlen($event->raw)) {
-                        throw self::mismatch($target->file, $target->position);
-                    }
+                    self::checkPosition($event, $target->file, $target->position);
                     $this->file = $target->file;
                     $this->fileStart = $target->position;
                     $this->digest = self::extend(null, $event);
                     $target = null;
                     $stopped = false;
                     $read = $event->nextPosition;
+                } elseif ($initial) {
+                    // 前缀校验已读过起始格式描述。位置 4 的断点锚定在该事件上。
+                    if ($read === 4) {
+                        self::checkPosition($event, $this->file, 4);
+                        $read = $event->nextPosition;
+                    } elseif ($event->nextPosition > $read) {
+                        throw self::mismatch($this->file, $read);
+                    }
                 } else {
-                    $read = max($read, $event->nextPosition);
+                    throw self::mismatch($this->file, $read);
                 }
+                $initial = false;
             } elseif (!$event->type->isHeartbeat()) {
                 if ($target !== null || $stopped) {
                     throw self::mismatch($target?->file ?? $this->file, $event->nextPosition);
                 }
+                self::checkPosition($event, $this->file, $read);
+                $initial = false;
                 $read = $event->nextPosition;
                 $stopped = $event->type === EventType::STOP;
                 $this->digest = self::extend($this->digest, $event);

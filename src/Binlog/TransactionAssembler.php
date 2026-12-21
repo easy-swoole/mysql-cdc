@@ -19,24 +19,31 @@ final class TransactionAssembler
     private ?string $xaId = null;
     private bool $xaEnded = false;
     private ?string $sql = null;
-    private bool $hasDdl = false;
+    /** @var list<ChangeEvent> 与 changes 共享同一批 DDL 对象。 */
+    private array $ddlEvents = [];
     /** @var list<ChangeEvent> */
     private array $changes = [];
 
-    public function __construct(private readonly string $serverUuid)
-    {
+    public function __construct(
+        private readonly string $serverUuid,
+        private readonly bool $allowPartialRowImages,
+    ) {
     }
 
     public function add(NamedRow $row): void
     {
-        $this->changes[] = ChangeEvent::row($row, $this->sql);
+        $event = ChangeEvent::row($row, $this->sql);
+        if (!$this->allowPartialRowImages && $event->hasPartialImage()) {
+            throw new BinlogException("{$event->getDatabase()}.{$event->getTable()} 行镜像不完整");
+        }
+        $this->changes[] = $event;
     }
 
-    public function query(Event $event, string $file, ChangeEvent|QueryKind $query): ?Transaction
+    public function query(Event $event, string $file, ChangeEvent|QueryKind|XaCommand $query): ?Transaction
     {
         $this->start ??= self::position($event);
-        if ($query === QueryKind::XA) {
-            return $this->xa($event, $file, strtoupper(trim($event->data->sql, " \t\r\n;")));
+        if ($query instanceof XaCommand) {
+            return $this->xa($event, $file, $query);
         }
         if ($query === QueryKind::SAVEPOINT) {
             if (!$this->begun || $this->xaEnded) {
@@ -59,7 +66,7 @@ final class TransactionAssembler
             if (!$this->begun) {
                 throw new BinlogException("{$query->name} 缺少 BEGIN");
             }
-            if ($query === QueryKind::ROLLBACK && $this->hasDdl) {
+            if ($query === QueryKind::ROLLBACK && $this->ddlEvents) {
                 throw new BinlogException('含 DDL 的事务回滚，无法继续使用临时结构');
             }
             return $this->complete($event, $file, null, status: $query === QueryKind::ROLLBACK
@@ -67,7 +74,7 @@ final class TransactionAssembler
         }
         if ($query instanceof ChangeEvent) {
             $this->changes[] = $query;
-            $this->hasDdl = true;
+            $this->ddlEvents[] = $query;
         }
         // 外库和已知无影响的语句不增加业务事件，仍须遵守外围事务边界。
         return $this->begun ? null : $this->complete($event, $file, $event->data->ddlXid);
@@ -108,7 +115,7 @@ final class TransactionAssembler
             case EventType::WRITE_ROWS:
             case EventType::UPDATE_ROWS:
             case EventType::DELETE_ROWS:
-                if ($data->flags & 1) {
+                if ($data->endsStatement()) {
                     $this->sql = null;
                 }
                 break;
@@ -121,16 +128,10 @@ final class TransactionAssembler
         return null;
     }
 
-    private function xa(Event $event, string $file, string $sql): ?Transaction
+    private function xa(Event $event, string $file, XaCommand $command): ?Transaction
     {
-        // MySQL 写 binlog 时会把客户端给出的 XID 转为规范的十六进制形式。
-        $pattern = "/^XA\s+(START|END|COMMIT|ROLLBACK)\s+X'((?:[0-9A-F]{2}){0,64})',"
-            . "\s*X'((?:[0-9A-F]{2}){0,64})',\s*([0-9]{1,10})$/D";
-        if (!preg_match($pattern, $sql, $parts) || (int) $parts[4] > 0xffffffff) {
-            throw new BinlogException('无法识别 XA 语句或分支标识');
-        }
-        $id = sprintf("X'%s',X'%s',%d", strtolower($parts[2]), strtolower($parts[3]), $parts[4]);
-        if ($parts[1] === 'END') {
+        $id = $command->xaId;
+        if ($command->action === 'END') {
             if ($id !== $this->xaId || $this->xaEnded) {
                 throw new BinlogException('XA END 与当前分支不匹配');
             }
@@ -138,22 +139,22 @@ final class TransactionAssembler
             return null;
         }
         if ($this->begun) {
-            if ($parts[1] === 'ROLLBACK' && $this->xaEnded && $id === $this->xaId) {
+            if ($command->action === 'ROLLBACK' && $this->xaEnded && $id === $this->xaId) {
                 return $this->complete($event, $file, null, XaPhase::DIRECT_ROLLBACK);
             }
             throw new BinlogException('当前事务尚未结束，无法开始另一段 XA');
         }
         $this->xaId = $id;
-        if ($parts[1] === 'START') {
+        if ($command->action === 'START') {
             $this->begun = true;
             return null;
         }
-        return $this->complete($event, $file, null, $parts[1] === 'COMMIT' ? XaPhase::COMMIT : XaPhase::ROLLBACK);
+        return $this->complete($event, $file, null, $command->action === 'COMMIT' ? XaPhase::COMMIT : XaPhase::ROLLBACK);
     }
 
     private static function position(Event $event): int
     {
-        $start = $event->nextPosition - strlen($event->raw);
+        $start = $event->startPosition();
         if ($start < 4) {
             throw new BinlogException('无效的事务起始位置');
         }
@@ -168,12 +169,13 @@ final class TransactionAssembler
             throw new BinlogException('无效的事务结束位置');
         }
         $transaction = new Transaction($this->gtid, $xid, $end->serverId, $this->serverUuid,
-            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes, $phase, $this->xaId, status: $status);
+            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes,
+            $this->ddlEvents, $phase, $this->xaId, status: $status);
         $this->xaId = null;
         $this->xaEnded = false;
         $this->start = $this->gtid = $this->sql = null;
-        $this->begun = $this->hasDdl = false;
-        $this->changes = [];
+        $this->begun = false;
+        $this->changes = $this->ddlEvents = [];
         return $transaction;
     }
 
