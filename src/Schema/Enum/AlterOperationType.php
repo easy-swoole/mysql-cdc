@@ -8,6 +8,7 @@ enum AlterOperationType
 {
     case ADD_COLUMN;
     case CHANGE_COLUMN;
+    case MODIFY_COLUMN;
     case DROP_COLUMN;
     case RENAME_COLUMN;
     case SET_INVISIBLE;

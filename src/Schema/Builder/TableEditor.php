@@ -101,6 +101,7 @@ final class TableEditor
                     $this->put($subject);
                 }
                 return;
+            case Op::MODIFY_COLUMN:
             case Op::CHANGE_COLUMN:
                 $slot = $this->original($operation->originalName, $operation->optional);
                 if ($slot) {

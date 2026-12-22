@@ -48,6 +48,7 @@ final class FloatPrecisionTest extends TestCase
             $restored = XaStore::restore($db, $end)->getEvents();
             self::assertCount(count($changes), $restored);
             foreach ($changes as $i => $event) {
+                self::assertSame(['v'], $restored[$i]->getChangedColumns());
                 foreach (['getBefore', 'getAfter'] as $method) {
                     $actual = $restored[$i]->$method();
                     self::assertSame($event->$method(), $actual);

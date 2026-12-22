@@ -7,7 +7,6 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
-use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
@@ -169,31 +168,8 @@ final class XaTest extends MySqlTestCase
             $initial = $this->cdc->initialize();
             $this->prepare($this->a, 1);
             $this->sql->query("INSERT INTO {$this->table} VALUES (2,NULL)");
-            $worker = <<<'PHP'
-require 'vendor/autoload.php';
-Swoole\Coroutine\run(function () use ($argv) {
-    $config = new EasySwoole\MysqlCdc\Config(json_decode($argv[1], true));
-    $config->setPassword((string) getenv('CDC_TEST_PASSWORD'));
-    $cdc = new EasySwoole\MysqlCdc\MysqlCdc($config);
-    $cdc->subscribe(function ($tx) {
-        echo json_encode([$tx->getEvents()[0]->getAfter()['id'], $tx->getEndPosition(), $tx->getGtid()]), "\n";
-    }, EasySwoole\MysqlCdc\StartupMode::RESUME);
-});
-PHP;
-            $config = [
-                'host' => '127.0.0.1', 'user' => 'root', 'database' => 'cdc_test', 'serverId' => 19013,
-                'port' => $this->config->getPort(), 'sqlitePath' => $this->config->getSqlitePath(),
-            ];
-            if (getenv('CDC_TEST_CA_FILE')) {
-                $config['tlsMode'] = 'verify_ca';
-                $config['tlsCaFile'] = getenv('CDC_TEST_CA_FILE');
-            }
-            $child = proc_open([PHP_BINARY, '-r', $worker, json_encode($config, JSON_THROW_ON_ERROR)],
-                [1 => ['pipe', 'w']], $pipes, dirname(__DIR__, 2));
-            self::assertIsResource($child);
-            try {
-                stream_set_timeout($pipes[1], 8);
-                [$id, $end, $gtid] = json_decode((string) fgets($pipes[1]), true, 512, JSON_THROW_ON_ERROR);
+            $this->killSubscriber(function ($output) use (&$end): void {
+                [$id, $end, $gtid] = json_decode((string) fgets($output), true, 512, JSON_THROW_ON_ERROR);
                 self::assertSame(2, $id);
                 if ($this->prefix !== null) {
                     self::assertSame($this->prefix . '2', $gtid);
@@ -203,11 +179,7 @@ PHP;
                     \Swoole\Coroutine::sleep(0.01);
                 }
                 self::assertSame($end, $this->cdc->getCheckpoint()->position);
-            } finally {
-                proc_terminate($child, 9);
-                fclose($pipes[1]);
-                proc_close($child);
-            }
+            });
             self::assertSame([$this->a], $this->savedIds());
             self::assertSame($end, $this->cdc->getCheckpoint()->position);
             $this->sql->query('FLUSH BINARY LOGS');
@@ -433,7 +405,6 @@ PHP;
 
     public function testResetDiscardsLocalPrepareAndStartsAtNewPosition(): void
     {
-        $this->config->setCheckPendingXa(true);
         $this->runXa(function (): void {
             $this->cdc->initialize();
             $this->prepare($this->a, 1);
@@ -452,34 +423,67 @@ PHP;
         });
     }
 
-    public function testPendingXaCheckProtectsFreshStartAndResetOnly(): void
+    public function testSeekPreservesOnlyPendingBranchesAndHandlesMissingXa(): void
     {
-        $this->config->setCheckPendingXa(true);
         $this->runXa(function (): void {
-            $this->prepare($this->a, 1);
-            try {
-                $this->cdc->initialize();
-                self::fail('起点之前的准备段无法恢复');
-            } catch (BootstrapException $error) {
-                self::assertStringContainsString('待决 XA', $error->getMessage());
-                self::assertNull($this->cdc->getCheckpoint());
+            if ($this->sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需要 GTID');
             }
-            $this->resolve($this->a, false);
+            $this->prepare($this->a, 1);
             $this->cdc->initialize();
+            $this->resolve($this->a, true);
             $this->prepare($this->b, 2);
             $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
-            self::assertSame(3, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
-            $saved = $this->cdc->getCheckpoint();
-            try {
-                $this->cdc->reset();
-                self::fail('存在待决 XA 时不能重置');
-            } catch (BootstrapException $error) {
-                self::assertStringContainsString('待决 XA', $error->getMessage());
-                self::assertEquals($saved, $this->cdc->initialize(StartupMode::RESUME));
-                self::assertSame([$this->b], $this->savedIds());
-            }
+            $this->resolve($this->b, false);
+            $this->prepare($this->b, 4);
             $this->resolve($this->b, true);
-            self::assertSame(2, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+            $gtids = [];
+            foreach ($this->cdc->events(StartupMode::RESUME) as $event) {
+                if ($event->data instanceof \EasySwoole\MysqlCdc\Binlog\Data\Gtid) {
+                    $gtids[] = $event->data->identifier();
+                    if (count($gtids) === 6) {
+                        break;
+                    }
+                }
+            }
+            $old = $this->cdc->getCheckpoint();
+            try {
+                $this->cdc->seekToGtid($gtids[2]);
+                self::fail('缺失不应自动跳过');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::XA_NOT_FOUND, $error->reason);
+            }
+            self::assertEquals($old, $this->cdc->getCheckpoint());
+            $this->cdc->seekToGtid($gtids[2], fn(Transaction $end) => $end->getXaId() === $this->a);
+            self::assertSame([$this->b], $this->savedIds());
+            $this->cdc->seekToGtid(strtoupper($gtids[5]));
+            self::assertSame([$this->b], $this->savedIds());
+            $tx = $this->nextTransaction();
+            self::assertSame($gtids[4], $tx->getPrepareGtid());
+            self::assertSame(4, $tx->getEvents()[0]->getAfter()['id']);
+            self::assertSame([], $this->savedIds());
+            $this->cdc->reset(afterGtid: $gtids[2]);
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
+    public function testFreshStartAndResetAllowPendingXaAndAskAtDecision(): void
+    {
+        $this->runXa(function (): void {
+            $this->prepare($this->a, 1);
+            $this->cdc->initialize();
+            $this->cdc->reset();
+            $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
+            $this->resolve($this->a, true);
+            $seen = [];
+            $this->cdc->subscribe(static function (Transaction $tx) use (&$seen): void {
+                $seen[] = $tx->getEvents()[0]->getAfter()['id'];
+            }, StartupMode::RESUME, function (Transaction $end) use (&$seen): bool {
+                $seen[] = $end->getXaId();
+                $this->cdc->stop();
+                return true;
+            });
+            self::assertSame([3, $this->a], $seen);
         });
     }
 

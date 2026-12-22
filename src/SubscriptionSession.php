@@ -9,19 +9,22 @@ use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 
-/** @internal 一次串行订阅。BinlogHistory 管理读取位置，只有已确认的空事务可以延迟落盘。 */
+/** @internal 一次串行订阅。顺序交付完成后，交由 CheckpointTracker 决定何时提交。 */
 final class SubscriptionSession
 {
-    private const EMPTY_BATCH = 1000;
-    private const FLUSH_NS = 1_000_000_000;
     private bool $stopping = false;
 
     public readonly BinlogHistory $history;
 
-    public function __construct(private readonly bool $allowPartialRowImages = false)
-    {
+    public function __construct(
+        private readonly bool $allowPartialRowImages = false,
+        private readonly bool $checkCascades = false,
+        private readonly int $batchSize = 1,
+        private readonly int $intervalMs = 1000,
+    ) {
         $this->history = new BinlogHistory();
     }
 
@@ -30,75 +33,62 @@ final class SubscriptionSession
         $this->stopping = true;
     }
 
-    /** @param iterable<Event> $events */
+    /**
+     * @param iterable<Event> $events
+     * @return int|null 最后完整事务的时间，供跳转发布使用
+     */
     public function run(
-        Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, callable $callback,
-    ): void {
-        if ($this->stopping) {
-            return;
-        }
+        Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa = null,
+    ): ?int {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
+        if ($this->stopping) {
+            return $checkpoint->eventTimestamp;
+        }
+        $tracker = new CheckpointTracker($checkpoint, $store, $this->batchSize, $this->intervalMs);
         $history = $this->history;
-        $file = $checkpoint->file;
-        $confirmedDigest = null;
-        $position = $checkpoint->position;
-        $timestamp = $checkpoint->eventTimestamp;
-        $confirmed = null;
-        $count = 0;
-        $deadline = 0;
         $stream = $history->track($checkpoint, $events);
-        foreach ((new SchemaDecoder($snapshot))->stream($stream, $this->allowPartialRowImages) as $item) {
+        $decoder = new SchemaDecoder($snapshot, $this->checkCascades);
+        foreach ($decoder->stream($stream, $this->allowPartialRowImages) as $item) {
             if ($this->stopping) {
                 break;
             }
-            if ($item instanceof Transaction) {
-                // 在事务边界冻结摘要，心跳或下一笔事务的部分事件不能进入本次确认。
-                $confirmedDigest = $history->digest;
-                if (!$item->isXa() && !$item->getEvents()) {
-                    if (++$count === 1) {
-                        $deadline = hrtime(true) + self::FLUSH_NS;
-                    }
-                    $confirmed = $item;
-                    if ($count < self::EMPTY_BATCH && hrtime(true) < $deadline) {
-                        continue;
-                    }
-                } else {
-                    $confirmed = $this->deliver($item, $store, $callback);
+            if ($history->file !== $tracker->file()) {
+                if ($history->headerEnd === null) {
+                    continue;
                 }
-            } elseif ($history->file !== $file) {
-                $timestamp = $confirmed?->getTimestamp() ?? $timestamp;
-                $store->rotate($checkpoint->serverUuid, $file, $position, $history->file, $history->fileStart, $timestamp, $history->digest);
-                $file = $history->file;
-                $position = $history->fileStart;
-                $confirmed = null;
-                $count = 0;
-                continue;
-            } elseif ($confirmed === null || hrtime(true) < $deadline) {
-                // 心跳等事件只负责检查刷新期限，自身的位置不能用于恢复。
+                $tracker->rotate($history->file, $history->headerEnd, $history->headerDigest);
+                // 没有 PREVIOUS_GTIDS 时，仍须处理紧随格式描述的第一笔事务。
+            }
+            if (!$item instanceof Transaction) {
+                $tracker->flushIfDue();
                 continue;
             }
-            $store->advance($confirmed, $file, $position, $checkpoint->lowerCaseTableNames, $confirmedDigest);
-            $file = $confirmed->getBinlogFile();
-            $position = $confirmed->getEndPosition();
-            $timestamp = $confirmed->getTimestamp();
-            $confirmed = null;
-            $count = 0;
-            unset($item);
+            $delivered = $this->deliver($item, $store, $callback, $onMissingXa);
+            $tracker->record($delivered ?? $item, $history->digest, $delivered === null);
+            unset($delivered, $item);
             if ($this->stopping) {
-                return;
+                break;
             }
         }
-        // 正常停止只刷新之前完整的空事务。异常直接向外传播，未确认的事务从断点重读。
-        if ($confirmed !== null) {
-            $store->advance($confirmed, $file, $position, $checkpoint->lowerCaseTableNames, $confirmedDigest);
-        }
+        // 仅正常结束或停止时刷新。异常必须保留原断点，不能在 finally 中补写。
+        $tracker->flush();
+        return $tracker->timestamp();
     }
 
-    private function deliver(Transaction $tx, CheckpointStore $store, callable $callback): Transaction
-    {
+    private function deliver(
+        Transaction $tx, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa,
+    ): ?Transaction {
         if ($tx->xaPhase?->usesPreparedBranch()) {
-            $tx = $store->restoreXa($tx);
+            try {
+                $tx = $store->restoreXa($tx);
+            } catch (CheckpointException $error) {
+                if ($error->reason !== CheckpointError::XA_NOT_FOUND || $onMissingXa === null || $onMissingXa($tx) !== true) {
+                    throw $error;
+                }
+                // 仅明确放弃的缺失结束段不执行 forget。有效的零行准备段仍必须删除。
+                return null;
+            }
             // 准备段可能在允许部分镜像时写入，恢复时以当前配置为准。
             if (!$this->allowPartialRowImages) {
                 foreach ($tx->getEvents() as $event) {
@@ -109,7 +99,7 @@ final class SubscriptionSession
                 }
             }
         }
-        if ($tx->xaPhase !== XaPhase::PREPARE && $tx->getEvents()) {
+        if ($callback !== null && $tx->xaPhase !== XaPhase::PREPARE && $tx->getEvents()) {
             $callback($tx);
         }
         return $tx;

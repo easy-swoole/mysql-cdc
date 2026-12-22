@@ -35,6 +35,11 @@ final class Column
         ];
     }
 
+    public function isWritable(): bool
+    {
+        return !$this->isVirtual() && !$this->isStored();
+    }
+
     public function isVirtual(): bool
     {
         return $this->attributes->generated === GeneratedType::VIRTUAL;

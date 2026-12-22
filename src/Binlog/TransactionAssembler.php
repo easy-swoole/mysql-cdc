@@ -102,8 +102,7 @@ final class TransactionAssembler
                 $this->finish();
                 $this->start = self::position($event);
                 if ($event->type !== EventType::ANONYMOUS_GTID) {
-                    $tag = $data->tag === null ? '' : $data->tag . ':';
-                    $this->gtid = "{$data->sid}:{$tag}{$data->gno}";
+                    $this->gtid = $data->identifier();
                 }
                 break;
             case EventType::ROWS_QUERY:

@@ -26,6 +26,7 @@ final class CheckpointStore
         updated_at = ?, event_timestamp = ?, history_digest = ?';
     private const WHERE_POSITION = ' WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?';
     private ?PDO $writer = null;
+    private bool $staging = false;
     private ?PDOStatement $positionUpdate = null;
     public readonly string $path;
 
@@ -66,6 +67,49 @@ final class CheckpointStore
             $db->exec('PRAGMA synchronous=FULL');
         }
         return $db;
+    }
+
+    public function isStaging(): bool
+    {
+        return $this->staging;
+    }
+
+    /** 主库只作为旧准备段的查询来源。新准备段和删除标记只写到工作文件。 */
+    public function stage(Checkpoint $checkpoint, string $source): void
+    {
+        $this->initialize($checkpoint);
+        try {
+            $this->writer->prepare('ATTACH DATABASE ? AS original')->execute([$source]);
+            $this->writer->exec('CREATE TABLE removed (xid TEXT PRIMARY KEY NOT NULL)');
+            $this->writer->exec('CREATE TEMP VIEW inherited_xa AS
+            SELECT * FROM original.cdc_xa_transaction AS x
+            WHERE NOT EXISTS (SELECT 1 FROM main.removed WHERE xid = x.xid)');
+            $this->staging = true;
+        } catch (PDOException $error) {
+            throw $this->storageError($error);
+        }
+    }
+
+    /** 只有正式文件参加写入。ATTACH 的工作库只用于 SELECT，WAL 无需跨库提交。 */
+    public function publish(Checkpoint $old, Checkpoint $next, string $path): void
+    {
+        try {
+            $db = $this->writer ??= $this->open(false);
+            $db->prepare('ATTACH DATABASE ? AS candidate')->execute([$path]);
+            $this->write(function (PDO $db) use ($old, $next): void {
+                $header = $db->query('SELECT schema_json FROM candidate.cdc_checkpoint WHERE id = 1')->fetchColumn();
+                $this->updatePosition($db, $old->serverUuid, $old->file, $old->position, $next->file, $next->position,
+                    $next->eventTimestamp, $next->historyDigest, $header, $next->updatedAt);
+                $db->exec('DELETE FROM main.cdc_schema');
+                $db->exec('INSERT INTO main.cdc_schema SELECT * FROM candidate.cdc_schema ORDER BY rowid');
+                $db->exec('DELETE FROM main.cdc_xa_transaction WHERE xid IN (SELECT xid FROM candidate.removed)');
+                $db->exec('INSERT INTO main.cdc_xa_transaction SELECT * FROM candidate.cdc_xa_transaction ORDER BY rowid');
+            });
+        } catch (PDOException $error) {
+            throw $this->storageError($error);
+        } finally {
+            $this->close();
+        }
     }
 
     public function pendingXa(): array
@@ -138,6 +182,19 @@ final class CheckpointStore
         return self::validate($checkpoint);
     }
 
+    public function forgetPendingXa(string $xid): void
+    {
+        if (!is_file($this->path)) {
+            throw new CheckpointException(CheckpointError::XA_NOT_FOUND, "缺少 XA PREPARE {$xid}");
+        }
+        $this->write(static function (PDO $db) use ($xid): void {
+            if (!self::hasTable($db, 'cdc_xa_transaction')) {
+                throw new CheckpointException(CheckpointError::XA_NOT_FOUND, "缺少 XA PREPARE {$xid}");
+            }
+            XaStore::forget($db, $xid);
+        });
+    }
+
     /** 清空订阅时不依赖原有快照可解析，也不删除数据库或锁文件。 */
     public function clear(): void
     {
@@ -203,6 +260,28 @@ final class CheckpointStore
         return $snapshot;
     }
 
+    /** 仅替换结构，保留断点事件时间、历史摘要及待决载荷。 */
+    public function refreshSchema(Checkpoint $old, Checkpoint $fresh): Checkpoint
+    {
+        $updated = new Checkpoint(
+            $old->serverUuid, $old->database, $old->file, $old->position, $fresh->tables, $fresh->schemaMetadata,
+            $old->lowerCaseTableNames, $old->createdAt, time(), $old->eventTimestamp, $old->historyDigest,
+        );
+        self::validate($updated);
+        $this->write(function (PDO $db) use ($updated): void {
+            $db->exec('DELETE FROM cdc_schema');
+            $metadata = $updated->schemaMetadata;
+            foreach ($updated->tables as $name => $columns) {
+                self::saveTable($db, (string) $name, $columns, $metadata['tables'][$name]);
+            }
+            unset($metadata['tables']);
+            $this->updatePosition($db, $updated->serverUuid, $updated->file, $updated->position,
+                $updated->file, $updated->position, $updated->eventTimestamp, $updated->historyDigest,
+                self::header($updated->lowerCaseTableNames, count($updated->tables), $metadata), $updated->updatedAt);
+        });
+        return $updated;
+    }
+
     private static function header(int $mode, int $count, array $metadata): string
     {
         return json_encode(['version' => self::SCHEMA_VERSION, 'lowerCaseTableNames' => $mode,
@@ -234,7 +313,7 @@ final class CheckpointStore
     {
         try {
             $db = $this->writer ??= $this->open(false);
-            return XaStore::restore($db, $end);
+            return XaStore::restore($db, $end, $this->staging);
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }
@@ -245,9 +324,17 @@ final class CheckpointStore
     {
         $this->write(function (PDO $db) use ($transaction, $file, $position, $caseMode, $digest): void {
             if ($transaction->xaPhase === XaPhase::PREPARE) {
+                if ($this->staging) {
+                    $exists = $db->prepare('SELECT 1 FROM inherited_xa WHERE xid = ?');
+                    $exists->execute([$transaction->getXaId()]);
+                    if ($exists->fetchColumn()) {
+                        throw new CheckpointException(CheckpointError::XA_ALREADY_EXISTS,
+                            "重复 XA PREPARE {$transaction->getXaId()}");
+                    }
+                }
                 XaStore::prepare($db, $transaction);
             } elseif ($transaction->xaPhase?->usesPreparedBranch()) {
-                XaStore::forget($db, $transaction);
+                XaStore::forget($db, $transaction->getXaId(), $this->staging);
             }
             $metadata = null;
             foreach ($transaction->getDdlEvents() as $event) {
@@ -264,8 +351,8 @@ final class CheckpointStore
         });
     }
 
-    /** 轮转位置取自 ROTATE 事件体，保留最近一次确认的事务时间。 */
-    public function rotate(
+    /** 无结构或待决分支变化时，批次、轮转和批准跳过的结束段共用此路径。 */
+    public function advancePosition(
         string $uuid, string $file, int $position, string $newFile, int $newPosition, ?int $timestamp, string $digest,
     ): void {
         $this->write(function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest): void {
@@ -273,13 +360,14 @@ final class CheckpointStore
         });
     }
 
-    /** 始终以最后一次实际落盘的位点校验写入，允许合并多个空事务。 */
+    /** 始终以最后一次实际落盘的位点校验写入，允许合并多个完整事务。 */
     private function updatePosition(
         PDO $db, string $uuid, string $file, int $position,
         string $newFile, int $newPosition, ?int $timestamp, string $digest, ?string $metadata = null,
+        ?int $updatedAt = null,
     ): void {
         self::validateDigest($digest);
-        $args = [$newFile, $newPosition, time(), $timestamp, $digest];
+        $args = [$newFile, $newPosition, $updatedAt ?? time(), $timestamp, $digest];
         if ($metadata === null) {
             $update = $this->positionUpdate ??= $db->prepare(self::UPDATE_POSITION . self::WHERE_POSITION);
         } else {

@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\Bootstrap;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -146,12 +147,26 @@ final class ContinuityTest extends SubscriptionTestCase
         self::assertSame([384, 680, 895], $this->writes());
     }
 
+    public function testResetNeedsFreshSuccessorEvidenceAfterRestart(): void
+    {
+        $events = array_slice($this->events, 12, 2);
+        $old = ['Log_name' => self::FILE, 'File_size' => $this->initial->position];
+        $next = ['Log_name' => 'binlog.000003', 'File_size' => $events[1]->nextPosition];
+        Bootstrap::verifySchema($this->initial, [$old, $next], $next['Log_name'], $next['File_size'], $events);
+        try {
+            Bootstrap::verifySchema($this->initial, [$old], $next['Log_name'], $next['File_size'], $events);
+            self::fail('旧清单不能证明崩溃轮转的连续性');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+        }
+    }
+
     #[TestWith(['stop'])]
     #[TestWith(['adjacent'])]
     #[TestWith(['gap'])]
     public function testSyntheticRotationNeedsContinuousStopOrVerifiedFileEnd(string $mode): void
     {
-        $events = array_slice($this->events, 12, 2);
+        $events = array_slice($this->events, 12, 3);
         if ($mode === 'adjacent') {
             $this->session->history->rememberFiles([
                 ['Log_name' => 'binlog.000002', 'File_size' => $this->position],
@@ -167,7 +182,7 @@ final class ContinuityTest extends SubscriptionTestCase
             $this->consume($events);
             self::assertNotSame('gap', $mode);
             self::assertSame('binlog.000003', $this->store->load()->file);
-            self::assertSame([4], $this->writes());
+            self::assertSame([157], $this->writes());
         } catch (CheckpointException $error) {
             self::assertSame('gap', $mode);
             self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
@@ -188,14 +203,55 @@ final class ContinuityTest extends SubscriptionTestCase
         self::assertSame($digest, $history->digest);
     }
 
-    public function testRestartAtFourCountsFormatOnlyOnce(): void
+    public function testMissingSetDoesNotAbsorbFirstTransaction(): void
+    {
+        $this->position = $this->events[13]->nextPosition;
+        $first = $this->query('CREATE TABLE cdc_test.first_row (id INT)');
+        $events = [$this->nextStop(), $this->events[12], $this->events[13], $first];
+        try {
+            $this->session->run($this->initial, $events, $this->store, static function (): void {
+                throw new \RuntimeException('拒绝第一笔');
+            });
+            self::fail();
+        } catch (\RuntimeException $error) {
+            self::assertSame('拒绝第一笔', $error->getMessage());
+        }
+        $saved = $this->store->load();
+        self::assertSame(126, $saved->position);
+        self::assertSame(BinlogHistory::extend(null, $this->events[13]), $saved->historyDigest);
+        self::assertSame([], $saved->tables);
+        (new SubscriptionSession())->run($saved, [$first], $this->store, static fn() => true);
+        self::assertArrayHasKey('first_row', $this->store->load()->tables);
+    }
+
+    private function nextStop(): \EasySwoole\MysqlCdc\Binlog\Event
+    {
+        return self::event(EventType::STOP, '', $this->initial->position + 19);
+    }
+
+    public function testContinuousRotationsKeepLastCompletedHeader(): void
+    {
+        $rotate = self::event(EventType::ROTATE, pack('P', 4) . 'binlog.000004', 126 + 19 + 8 + 13);
+        $this->consume([$this->nextStop(), $this->events[12], $this->events[13], $rotate,
+            $this->events[13], $this->events[15]]);
+        self::assertSame([126], $this->writes());
+        self::assertSame('binlog.000003', $this->store->load()->file);
+    }
+
+    public function testRestartAfterSetCountsHeaderOnlyOnce(): void
     {
         $accept = static fn(Transaction $tx) => self::assertNotEmpty($tx->getEvents());
-        $this->session->run($this->initial, array_slice($this->events, 0, 14), $this->store, $accept);
+        $this->session->run($this->initial, array_slice($this->events, 0, 15), $this->store, $accept);
         $start = $this->store->load();
-        self::assertSame(4, $start->position);
+        self::assertSame(157, $start->position);
+        $fde = BinlogHistory::extend(null, $this->events[13]);
+        self::assertSame(BinlogHistory::extend($fde, $this->events[14]), $start->historyDigest);
         $history = new BinlogHistory();
-        iterator_to_array($history->track($start, array_slice($this->events, 12, 4)));
-        self::assertSame(hash('sha256', $start->historyDigest . $this->events[14]->raw), $history->digest);
+        iterator_to_array($history->track($start, [$this->events[12], $this->events[13], $this->events[15]]));
+        self::assertSame($start->historyDigest, $history->digest);
+        $changed = self::event(EventType::PREVIOUS_GTIDS, str_repeat("a", 12), 157);
+        $events = (static function ($events) { yield from $events; })([$this->events[12], $this->events[13], $changed]);
+        [$digest] = BinlogHistory::prefix($events, $start->file, 157, 157, 1);
+        self::assertNotSame($start->historyDigest, $digest);
     }
 }

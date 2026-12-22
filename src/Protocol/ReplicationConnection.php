@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Protocol;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Checkpoint;
@@ -22,7 +23,7 @@ final class ReplicationConnection
 {
     private PacketStream $stream;
 
-    public function __construct(private readonly Config $config)
+    public function __construct(private readonly Config $config, public DecodeMode $mode = DecodeMode::FULL)
     {
         $this->stream = new PacketStream();
     }
@@ -35,7 +36,7 @@ final class ReplicationConnection
     /** 非阻塞的临时复制连接只用于初始化，不占用常驻消费者的 server_id。 */
     public function inspect(string $uuid, string $file, int $start, int $end): string
     {
-        $events = $this->dump($uuid, $file, $start, 0, 1.0);
+        $events = $this->dump($uuid, $file, $start, 0, 1.0, DecodeMode::SCHEMA);
         return BinlogHistory::prefix($events, $file, $start, $end, $this->config->getTimeout())[0];
     }
 
@@ -60,24 +61,28 @@ final class ReplicationConnection
         [$digest, $rotate, $format] = BinlogHistory::prefix(
             $events, $file, $position, $position, $this->config->getTimeout()
         );
-        return [$digest, self::continuation($events, $rotate, $format)];
+        return [$digest, self::continuation($events, $rotate, $format, $serverId === 0)];
     }
 
-    private static function continuation(\Generator $events, Event $rotate, Event $format): \Generator
+    private static function continuation(\Generator $events, Event $rotate, Event $format, bool $finite): \Generator
     {
         yield $rotate;
         yield $format;
         while (true) {
             $events->next();
             if (!$events->valid()) {
+                if ($finite) {
+                    return;
+                }
                 throw new RuntimeException('Binlog 流提前结束');
             }
             yield $events->current();
         }
     }
 
-    private function dump(string $uuid, string $file, int $start, int $serverId, float $maxHeartbeat): \Generator
-    {
+    private function dump(
+        string $uuid, string $file, int $start, int $serverId, float $maxHeartbeat, ?DecodeMode $mode = null,
+    ): \Generator {
         $timeout = $this->config->getTimeout();
         try {
             $this->connect();
@@ -103,7 +108,8 @@ final class ReplicationConnection
                 if (($packet[0] ?? '') !== "\0") {
                     throw new RuntimeException('Binlog 流意外结束或收到未知响应');
                 }
-                $event = $decoder->decode(substr($packet, 1), $position < $start);
+                $event = $decoder->decode(substr($packet, 1),
+                    $position < $start ? DecodeMode::HEADER : ($mode ?? $this->mode));
                 if (!$event->type->isHeartbeat()) {
                     $position = max($position, $event->nextPosition);
                 }

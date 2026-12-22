@@ -9,13 +9,24 @@ use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Parser\IndexParser;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
+use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
+use Throwable;
 
-/** @internal 从同一个采集连接读取当前库的有序列和索引。 */
+/** @internal 单连接批量读取字典，只对独立的逐表索引声明查询并发。 */
 final class SchemaSnapshotReader
 {
-    /** @param Closure(string): array $query */
-    public function __construct(private readonly Closure $query)
-    {
+    private const PARALLEL_THRESHOLD = 32;
+    private const EXTRA_CONNECTIONS = 3;
+
+    /**
+     * @param Closure(string):array $query
+     * @param null|Closure(Closure):void $withWorker 在独立会话内执行查询任务并关闭连接
+     */
+    public function __construct(
+        private readonly Closure $query,
+        private readonly ?Closure $withWorker = null,
+    ) {
     }
 
     /** @return array{array, array} 按表名组织的有序列及库表元数据。 */
@@ -62,17 +73,69 @@ final class SchemaSnapshotReader
                 $byTable[$table][$name]['prefixes'][$index['SEQ_IN_INDEX'] - 1] = (int) $index['SUB_PART'];
             }
         }
+        $this->readIndexes($byTable, $version);
         foreach ($byTable as $table => $definitions) {
-            $metadata['tables'][$table]['indexes'] = $this->orderedIndexes((string) $table, $definitions, $version);
+            $metadata['tables'][$table]['indexes'] = $definitions;
         }
         return [$tables, $metadata];
     }
 
+    /** 在原表名下替换索引，协程完成顺序不影响快照顺序。 */
+    private function readIndexes(array &$byTable, int $version): void
+    {
+        if (count($byTable) < self::PARALLEL_THRESHOLD || !$this->withWorker || Coroutine::getCid() < 0) {
+            foreach ($byTable as $table => $indexes) {
+                $byTable[$table] = self::orderedIndexes($this->query, (string) $table, $indexes, $version);
+            }
+            return;
+        }
+
+        $tables = array_keys($byTable);
+        $next = 0;
+        $failure = null;
+        $read = static function (Closure $query) use ($tables, $version, &$byTable, &$next, &$failure): void {
+            while ($failure === null && isset($tables[$next])) {
+                // 领取表名期间没有 I/O，每张表只交给一个协程。
+                $table = $tables[$next++];
+                $byTable[$table] = self::orderedIndexes($query, (string) $table, $byTable[$table], $version);
+            }
+        };
+        $done = new Channel(self::EXTRA_CONNECTIONS);
+        $started = 0;
+        try {
+            while ($started < self::EXTRA_CONNECTIONS && $failure === null && isset($tables[$next])) {
+                $cid = Coroutine::create(function () use ($read, $done, &$failure): void {
+                    try {
+                        ($this->withWorker)($read);
+                    } catch (Throwable $error) {
+                        $failure ??= $error;
+                    } finally {
+                        $done->push(true);
+                    }
+                });
+                if ($cid === false) {
+                    throw new BootstrapException('无法启动结构采集协程');
+                }
+                ++$started;
+            }
+            $read($this->query);
+        } catch (Throwable $error) {
+            $failure ??= $error;
+        } finally {
+            for ($i = 0; $i < $started; ++$i) {
+                $done->pop();
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
     /** STATISTICS 不区分默认和显式算法，也没有多个唯一键的声明顺序。 */
-    private function orderedIndexes(string $table, array $indexes, int $version): array
+    private static function orderedIndexes(Closure $query, string $table, array $indexes, int $version): array
     {
         $quoted = str_replace('`', '``', $table);
-        $ddl = ($this->query)("SHOW CREATE TABLE `{$quoted}`")[0]['Create Table'];
+        $ddl = $query("SHOW CREATE TABLE `{$quoted}`")[0]['Create Table'];
         $ordered = [];
         foreach (IndexParser::fromShowCreate($ddl, $version) as $name => $declaration) {
             $index = $indexes[$name] ?? throw new BootstrapException("数据字典缺少索引：{$table}.{$name}");

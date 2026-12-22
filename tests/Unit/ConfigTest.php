@@ -13,11 +13,12 @@ use TypeError;
 
 final class ConfigTest extends TestCase
 {
+    #[TestWith([['checkpointBatchSize' => '10']])]
+    #[TestWith([['checkpointInterval' => null]])]
     #[TestWith([['serverId' => '1']])]
     #[TestWith([['sqlitePath' => null]])]
     #[TestWith([['allowPartialRowImages' => 'true']])]
     #[TestWith([['checkCascadingForeignKeys' => 0]])]
-    #[TestWith([['checkPendingXa' => 1]])]
     #[TestWith([['compress' => 'true']])]
     public function testRejectsInvalidOptionTypes(array $options): void
     {
@@ -25,10 +26,24 @@ final class ConfigTest extends TestCase
         new Config($options);
     }
 
-    public function testPendingXaCheckIsOptIn(): void
+    public function testCheckpointPolicy(): void
     {
-        self::assertFalse((new Config())->isCheckPendingXa());
-        self::assertTrue((new Config(['checkPendingXa' => true]))->isCheckPendingXa());
+        $config = new Config();
+        self::assertSame(1, $config->getCheckpointBatchSize());
+        self::assertSame(1000, $config->getCheckpointInterval());
+        $config->setCheckpointBatchSize(7);
+        $config->setCheckpointInterval(25);
+        self::assertSame([7, 25], [$config->getCheckpointBatchSize(), $config->getCheckpointInterval()]);
+        $config->restore(['checkpointBatchSize' => 3, 'checkpointInterval' => 10]);
+        self::assertSame([3, 10], [$config->getCheckpointBatchSize(), $config->getCheckpointInterval()]);
+    }
+
+    #[TestWith(['checkpointBatchSize', 0])]
+    #[TestWith(['checkpointInterval', -1])]
+    public function testCheckpointPolicyRequiresPositiveValues(string $key, int $value): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        new Config([$key => $value]);
     }
 
     public function testProtocolCompressionIsOptIn(): void

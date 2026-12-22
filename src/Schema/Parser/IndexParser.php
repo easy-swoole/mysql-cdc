@@ -58,8 +58,9 @@ final class IndexParser
             } while ($group->take(','));
             $group->finish();
             $s->expect('REFERENCES');
-            self::references($s);
-            return new AlterOperation(AlterOperationType::ADD_FOREIGN_KEY, new IndexDefinition($name ?? $constraint, $columns));
+            $cascading = self::references($s);
+            return new AlterOperation(AlterOperationType::ADD_FOREIGN_KEY,
+                new IndexDefinition($name ?? $constraint, $columns, cascading: $cascading));
         }
         $primary = $s->take('PRIMARY');
         $unique = $primary || $s->take('UNIQUE');
@@ -89,7 +90,7 @@ final class IndexParser
         }
     }
 
-    public static function references(TokenStream $s): void
+    public static function references(TokenStream $s): bool
     {
         $s->qualifiedName();
         if ($s->peek() === '(') {
@@ -98,20 +99,26 @@ final class IndexParser
         if ($s->take('MATCH')) {
             $s->identifier();
         }
+        $cascading = false;
         while ($s->take('ON')) {
             if (!$s->take('UPDATE')) {
                 $s->expect('DELETE');
             }
             if ($s->take('SET')) {
-                if (!$s->take('NULL')) {
+                if ($s->take('NULL')) {
+                    $cascading = true;
+                } else {
                     $s->expect('DEFAULT');
                 }
             } elseif ($s->take('NO')) {
                 $s->expect('ACTION');
-            } elseif (!$s->take('CASCADE')) {
+            } elseif ($s->take('CASCADE')) {
+                $cascading = true;
+            } else {
                 $s->expect('RESTRICT');
             }
         }
+        return $cascading;
     }
 
     public static function algorithm(TokenStream $s): ?IndexType

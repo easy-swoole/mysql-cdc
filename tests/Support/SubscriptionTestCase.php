@@ -31,8 +31,14 @@ abstract class SubscriptionTestCase extends TestCase
         $this->initial = new Checkpoint('source', static::DATABASE, static::FILE, $this->position, [],
             ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
         $this->store->initialize($this->initial);
+        $this->trackPositions();
+    }
+
+    protected function trackPositions(): void
+    {
         $db = new PDO('sqlite:' . $this->store->path);
-        $db->exec('CREATE TABLE writes (pos INTEGER);
+        $db->exec('CREATE TABLE IF NOT EXISTS writes (pos INTEGER);
+            DELETE FROM writes;
             CREATE TRIGGER track AFTER UPDATE ON cdc_checkpoint
             BEGIN INSERT INTO writes VALUES (new.binlog_position); END');
     }

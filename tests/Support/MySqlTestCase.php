@@ -37,6 +37,49 @@ abstract class MySqlTestCase extends TestCase
         }
     }
 
+    /** 由父进程观察实际交付，随后向消费子进程发送 SIGKILL。 */
+    protected function killSubscriber(callable $observe, int $pauseAt = -1): void
+    {
+        $worker = <<<'PHP'
+require 'vendor/autoload.php';
+Swoole\Coroutine\run(function () use ($argv) {
+    $config = new EasySwoole\MysqlCdc\Config(json_decode($argv[1], true));
+    $config->setPassword((string) getenv('CDC_TEST_PASSWORD'));
+    $cdc = new EasySwoole\MysqlCdc\MysqlCdc($config);
+    $cdc->subscribe(function ($tx) use ($argv) {
+        $id = $tx->getEvents()[0]->getAfter()['id'];
+        echo json_encode([$id, $tx->getEndPosition(), $tx->getGtid()]), "\n";
+        if ($id === (int) $argv[2]) {
+            // 卡在指定回调内，等待父进程强杀。
+            fgets(STDIN);
+        }
+    }, EasySwoole\MysqlCdc\StartupMode::RESUME);
+});
+PHP;
+        $config = [
+            'host' => '127.0.0.1', 'user' => 'root', 'database' => 'cdc_test', 'serverId' => 19013,
+            'checkpointBatchSize' => $this->config->getCheckpointBatchSize(),
+            'checkpointInterval' => $this->config->getCheckpointInterval(),
+            'port' => $this->config->getPort(), 'sqlitePath' => $this->config->getSqlitePath(),
+        ];
+        if (getenv('CDC_TEST_CA_FILE')) {
+            $config['tlsMode'] = 'verify_ca';
+            $config['tlsCaFile'] = getenv('CDC_TEST_CA_FILE');
+        }
+        $child = proc_open([PHP_BINARY, '-r', $worker, json_encode($config, JSON_THROW_ON_ERROR), (string) $pauseAt],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w']], $pipes, dirname(__DIR__, 2));
+        self::assertIsResource($child);
+        try {
+            stream_set_timeout($pipes[1], 8);
+            $observe($pipes[1]);
+        } finally {
+            proc_terminate($child, 9);
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            proc_close($child);
+        }
+    }
+
     /** 测试进程全部退出订阅后，一并清理临时数据库的辅助文件。 */
     protected function removeCheckpoint(?string $path = null): void
     {

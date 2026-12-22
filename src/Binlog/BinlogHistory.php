@@ -17,19 +17,29 @@ final class BinlogHistory
     public string $file;
     public ?string $digest;
 
-    public int $fileStart;
+    /** 只在确认文件头结束的事件上提供这一对边界，不含后续业务字节。 */
+    public ?int $headerEnd = null;
+    public ?string $headerDigest = null;
     private array $successors = [];
+    private array $files = [];
+
+    public function files(): array
+    {
+        return $this->files;
+    }
 
     /** 崩溃恢复时可能没有 STOP。只接受启动时已关闭的文件及其紧邻的后继文件。 */
     public function rememberFiles(array $logs): void
     {
+        $this->files = $logs;
+        $this->successors = [];
         for ($i = 1; $i < count($logs); ++$i) {
             $old = $logs[$i - 1];
             $this->successors[$old['Log_name']] = [(int) $old['File_size'], $logs[$i]['Log_name']];
         }
     }
 
-    private static function extend(?string $previous, Event $event): string
+    public static function extend(?string $previous, Event $event): string
     {
         $raw = $event->raw;
         if ($event->type === EventType::FORMAT_DESCRIPTION) {
@@ -75,7 +85,7 @@ final class BinlogHistory
                 }
                 $format = $event;
             }
-            // 轮转断点为 4，其摘要锚定目标文件的格式描述。
+            // 从位置 4 开始时，摘要锚定该文件的格式描述。
             if ($position < $start || $position === 4) {
                 $digest = self::extend($digest, $event);
                 if ($start !== 4 && $event->nextPosition > $start) {
@@ -94,7 +104,7 @@ final class BinlogHistory
     }
 
     /** 采集窗口仅放行可确定不改变表结构的 ROW 事务。 */
-    private static function checkConcurrentWrite(Event $event): void
+    public static function checkConcurrentWrite(Event $event): void
     {
         $safe = match ($event->type) {
             EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID,
@@ -124,16 +134,32 @@ final class BinlogHistory
             "无法验证 {$file}:{$position} 的日志历史，已停止恢复");
     }
 
-    /** 真实轮转或 STOP 后的模拟轮转，都等到目标文件格式描述通过解码再确认。 */
+    /** 轮转后等待目标文件头完整，再交出可确认的边界。 */
     public function track(Checkpoint $checkpoint, iterable $events): Generator
     {
-        $this->file = $checkpoint->file;
-        $this->digest = $checkpoint->historyDigest;
-        $read = $checkpoint->position;
+        return $this->trackFrom($checkpoint->file, $checkpoint->position, $checkpoint->historyDigest, $events);
+    }
+
+    /** 物理历史无需依赖业务表结构，定位扫描直接从已验证的文件头开始。 */
+    public function trackFrom(string $file, int $read, ?string $digest, iterable $events): Generator
+    {
+        $this->file = $file;
+        $this->digest = $digest;
         $stopped = false;
         $target = null;
         $initial = true;
+        $awaitingSet = false;
         foreach ($events as $event) {
+            $this->headerEnd = $this->headerDigest = null;
+            $afterFormat = $awaitingSet;
+            if ($awaitingSet && !$event->type->isHeartbeat()) {
+                $awaitingSet = false;
+                if ($event->type !== EventType::PREVIOUS_GTIDS) {
+                    // 文件没有集合。冻结格式描述末尾，不能把第一笔事务一起确认。
+                    $this->headerEnd = $read;
+                    $this->headerDigest = $this->digest;
+                }
+            }
             if ($event->type === EventType::ROTATE) {
                 $next = $event->data->file;
                 $real = $event->nextPosition !== 0 && !($event->flags & 0x20);
@@ -159,7 +185,7 @@ final class BinlogHistory
                 if ($target !== null) {
                     self::checkPosition($event, $target->file, $target->position);
                     $this->file = $target->file;
-                    $this->fileStart = $target->position;
+                    $awaitingSet = true;
                     $this->digest = self::extend(null, $event);
                     $target = null;
                     $stopped = false;
@@ -185,6 +211,10 @@ final class BinlogHistory
                 $read = $event->nextPosition;
                 $stopped = $event->type === EventType::STOP;
                 $this->digest = self::extend($this->digest, $event);
+                if ($afterFormat && $event->type === EventType::PREVIOUS_GTIDS) {
+                    $this->headerEnd = $read;
+                    $this->headerDigest = $this->digest;
+                }
             }
             yield $event;
         }

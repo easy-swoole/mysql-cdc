@@ -227,7 +227,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         $run($retry);
         $confirmed = $this->position;
         try {
-            $this->store->rotate('source', self::FILE, $ddl, 'log.2', 4, null, hash('sha256', 'rotate'));
+            $this->store->advancePosition('source', self::FILE, $ddl, 'log.2', 4, null, hash('sha256', 'rotate'));
             self::fail('旧位点不能覆盖已确认的位点');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
@@ -360,8 +360,11 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
             yield $decoder->decode(hex2bin($lines[12]));
             self::assertSame([], $this->writes(), '要先验证新文件头');
             yield $decoder->decode(hex2bin($lines[13]));
+            yield $decoder->decode(hex2bin($lines[15]));
+            self::assertSame([], $this->writes(), '心跳不能结束文件头');
+            yield $decoder->decode(hex2bin($lines[14]));
         })());
-        self::assertSame([4], $this->writes());
+        self::assertSame([157], $this->writes());
         self::assertSame('binlog.000003', $this->store->load()->file);
         self::assertSame(123, $this->store->load()->eventTimestamp);
         self::assertNotNull($this->store->load()->historyDigest);

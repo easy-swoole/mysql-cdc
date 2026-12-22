@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Binlog;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
+use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
@@ -29,7 +30,7 @@ final class SubscriptionSchema
     private readonly SchemaRepository $repository;
     private readonly SchemaContext $context;
 
-    public function __construct(StartupSnapshot $snapshot)
+    public function __construct(StartupSnapshot $snapshot, private readonly bool $checkCascades = false)
     {
         $checkpoint = $snapshot->checkpoint;
         $this->repository = $snapshot->repository();
@@ -64,6 +65,13 @@ final class SubscriptionSchema
         if ($foreignEncoding) {
             throw new SchemaException('非 ASCII 的 DDL 需要 UTF-8 客户端字符集');
         }
+        if ($this->checkCascades && ($statement instanceof CreateTable || $statement instanceof AlterTable)) {
+            foreach ($statement->operations as $operation) {
+                if ($operation->type === AlterOperationType::ADD_FOREIGN_KEY && $operation->subject->cascading) {
+                    throw new SchemaException("级联外键可能缺少行事件：{$statement->table->name}");
+                }
+            }
+        }
         $db = $this->context->normalize($this->context->database);
         if ($statement instanceof AlterTable && $statement->exchange !== null) {
             // 交换不改列定义，但订阅必须能提供双方在当前位点的历史结构。
@@ -71,7 +79,18 @@ final class SubscriptionSchema
         }
         $changes = $this->repository->applyStatement($query->database, $statement);
         return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes,
-            $this->repository->databaseCollation($db), $singleTable);
+            $this->repository->databaseCollation($db), $singleTable, DdlOperations::from($statement, $this->context));
+    }
+
+    /** 指定位点重建时仅判断是否涉及订阅库，不能把历史 DDL 应用到当前结构上。 */
+    public function affectsStructure(Query $query, ?int $version): bool
+    {
+        $statement = QueryClassifier::classify($query, $version);
+        if (!$statement instanceof DdlStatement) {
+            return $statement === QueryKind::MAINTENANCE && $this->subscribed('mysql');
+        }
+        $foreignEncoding = preg_match('/[\x80-\xff]/', $query->sql) && !self::utf8($query->clientCharset);
+        return $this->scope($statement, $query->database, $foreignEncoding) !== null;
     }
 
     /** MySQL 8 的 Q_CHARSET_CODE 记录的是客户端排序规则编号。 */

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc;
 
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
+use EasySwoole\MysqlCdc\Exception\EventReversalException;
 
 /** 两阶段 XA 的 GTID 和文件位置取最终结束段。 */
 final class Transaction
@@ -123,6 +124,38 @@ final class Transaction
     public function getEvents(): array
     {
         return $this->events;
+    }
+
+    /** @return list<Event> 只转换本笔的行事件，不改变状态、原事件及确认位置。 */
+    public function toBackEvents(): array
+    {
+        $result = [];
+        for ($i = count($this->events) - 1; $i >= 0; --$i) {
+            $event = $this->events[$i];
+            $before = $event->getBefore();
+            $after = $event->getAfter();
+            $type = match ($event->getType()) {
+                EventType::INSERT => EventType::DELETE,
+                EventType::DELETE => EventType::INSERT,
+                EventType::UPDATE => EventType::UPDATE,
+                EventType::DDL => throw new EventReversalException('IRREVERSIBLE_DDL', $i, $event),
+            };
+            if ($type === EventType::INSERT) {
+                foreach ($event->getSchema()->columns() as $column) {
+                    if ($column->isWritable() && !array_key_exists($column->name, $before)) {
+                        throw new EventReversalException('INCOMPLETE_IMAGE', $i, $event, $column->name);
+                    }
+                }
+            } elseif ($type === EventType::UPDATE) {
+                $missing = array_diff_key($before, $after) + array_diff_key($after, $before);
+                if ($missing) {
+                    throw new EventReversalException('INCOMPLETE_IMAGE', $i, $event, (string) array_key_first($missing));
+                }
+            }
+            $result[] = Event::dml($type, $event->getDatabase(), $event->getTable(), $event->getSchema(),
+                $after, $before, $event->getTimestamp(), null);
+        }
+        return $result;
     }
 
     /** CREATE TABLE ... SELECT 可同时包含 DDL 和行变更。 */

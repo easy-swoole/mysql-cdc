@@ -86,7 +86,12 @@ final class DdlParserTest extends TestCase
     {
         self::assertEquals(DdlParser::parse('CREATE UNIQUE INDEX ix ON t(v)'), DdlParser::parse('ALTER TABLE t ADD UNIQUE INDEX ix(v)'));
         self::assertEquals(DdlParser::parse('DROP INDEX ix ON t'), DdlParser::parse('ALTER TABLE t DROP KEY ix'));
-        self::assertEquals(DdlParser::parse('ALTER TABLE t MODIFY a BIGINT'), DdlParser::parse('ALTER TABLE t CHANGE a a BIGINT'));
+        $modify = DdlParser::parse('ALTER TABLE t MODIFY a BIGINT')->operations[0];
+        $change = DdlParser::parse('ALTER TABLE t CHANGE a a BIGINT')->operations[0];
+        self::assertSame(AlterOperationType::MODIFY_COLUMN, $modify->type);
+        self::assertSame(AlterOperationType::CHANGE_COLUMN, $change->type);
+        self::assertSame($modify->originalName, $change->originalName);
+        self::assertEquals($modify->subject, $change->subject);
     }
 
     public function testTableOptionsKeepCharsetAndCollationAlongsideEngine(): void

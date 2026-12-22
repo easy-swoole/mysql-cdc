@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
+use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -15,6 +16,7 @@ use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PDO;
+use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
@@ -65,6 +67,188 @@ final class SubscribeTest extends MySqlTestCase
         self::assertSame($transaction->getEndPosition(), $saved->position);
         self::assertSame($transaction->getTimestamp(), $saved->eventTimestamp);
         return $transaction;
+    }
+
+    public function testMissingGtidCannotHideSourceHistoryMismatch(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc): void {
+            $start = $cdc->initialize();
+            $missing = $start->serverUuid . ':9223372036854775806';
+            foreach ([CheckpointError::INVALID_POSITION, CheckpointError::HISTORY_MISMATCH] as $reason) {
+                if ($reason === CheckpointError::HISTORY_MISMATCH) {
+                    // 模拟同名文件前缀已改变，不操作源端的日志。
+                    $db = new PDO('sqlite:' . $this->config->getSqlitePath());
+                    $db->prepare('UPDATE cdc_checkpoint SET history_digest = ?')->execute([str_repeat('0', 64)]);
+                }
+                $old = $cdc->getCheckpoint();
+                try {
+                    $cdc->seekToGtid($missing);
+                    self::fail();
+                } catch (CheckpointException $error) {
+                    self::assertSame($reason, $error->reason);
+                }
+                self::assertEquals($old, $cdc->getCheckpoint());
+            }
+        });
+    }
+
+    public function testKilledBatchResumesAfterLastCommittedGroup(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
+            $this->config->setCheckpointBatchSize(3);
+            $this->config->setCheckpointInterval(60000);
+            $initial = $cdc->initialize();
+            for ($id = 1; $id <= 5; ++$id) {
+                $sql->query("INSERT INTO {$a} VALUES ({$id}, {$id})");
+            }
+            $ends = [];
+            $this->killSubscriber(function ($output) use (&$ends, $cdc): void {
+                for ($id = 1; $id <= 5; ++$id) {
+                    [$received, $ends[$id]] = json_decode((string) fgets($output), true, 512, JSON_THROW_ON_ERROR);
+                    self::assertSame($id, $received);
+                }
+                self::assertSame($ends[3], $cdc->getCheckpoint()->position);
+            }, 5);
+            $saved = $cdc->getCheckpoint();
+            self::assertSame([$initial->file, $ends[3]], [$saved->file, $saved->position]);
+            $seen = [];
+            $cdc->subscribe(static function (Transaction $tx) use (&$seen, $cdc, $ends): void {
+                self::assertSame($ends[3], $cdc->getCheckpoint()->position);
+                $seen[] = $tx->getEvents()[0]->getAfter()['id'];
+                if (count($seen) === 2 || end($seen) === 5) {
+                    $cdc->stop();
+                }
+            }, StartupMode::RESUME);
+            self::assertSame([4, 5], $seen);
+            self::assertSame($ends[5], $cdc->getCheckpoint()->position);
+        });
+    }
+
+    public function testSeekInOlderFileWithMultipleRotations(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
+            if ($sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需要 GTID');
+            }
+            $cdc->initialize();
+            for ($i = 1; $i <= 6; ++$i) {
+                $sql->query("INSERT INTO {$a} VALUES ({$i},{$i})");
+                $sql->query('FLUSH BINARY LOGS');
+            }
+            $groups = [];
+            foreach ($cdc->events(StartupMode::RESUME) as $event) {
+                if ($event->data instanceof \EasySwoole\MysqlCdc\Binlog\Data\Gtid) {
+                    $groups[] = $event->data->identifier();
+                    if (count($groups) === 6) {
+                        break;
+                    }
+                }
+            }
+            $cdc->seekToGtid($groups[2]);
+            $third = self::nextTransaction($cdc);
+            self::assertSame($groups[2], $third->getGtid());
+            self::assertSame(3, $third->getEvents()[0]->getAfter()['id']);
+            $cdc->reset(afterGtid: $groups[3]);
+            self::assertSame($groups[4], self::nextTransaction($cdc)->getGtid());
+        });
+    }
+
+    public function testSeekAndResetAcrossDdlAndRotation(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
+            if ($sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需要 GTID');
+            }
+            $cdc->initialize();
+            $sql->query("INSERT INTO {$a} VALUES (1,10)");
+            $initial = self::nextTransaction($cdc);
+            $old = $cdc->getCheckpoint();
+            $sql->query("ALTER TABLE {$a} RENAME COLUMN n TO price");
+            $sql->query('FLUSH BINARY LOGS');
+            $sql->query("INSERT INTO {$a} VALUES (2,39)");
+            $ids = [];
+            foreach ($cdc->events(StartupMode::RESUME) as $event) {
+                if ($event->data instanceof \EasySwoole\MysqlCdc\Binlog\Data\Gtid) {
+                    $ids[] = $event->data->identifier();
+                    if (count($ids) === 2) {
+                        break;
+                    }
+                }
+            }
+            try {
+                $cdc->reset(afterGtid: $initial->getGtid());
+                self::fail('后续改名不能跳过');
+            } catch (\EasySwoole\MysqlCdc\Exception\BootstrapException $error) {
+                self::assertStringContainsString('相关 DDL', $error->getMessage());
+            }
+            self::assertEquals($old, $cdc->getCheckpoint());
+            $before = $cdc->seekToGtid(strtoupper($ids[1]));
+            self::assertEquals($before, $cdc->seekToGtid($ids[1]));
+            self::assertEquals($before, $cdc->getCheckpoint());
+            $tx = self::nextTransaction($cdc);
+            self::assertSame(['id' => 2, 'price' => 39], $tx->getEvents()[0]->getAfter());
+            self::assertSame($ids[1], $tx->getGtid());
+            $cdc->clear();
+            $cdc->reset(afterGtid: $ids[0]);
+            self::assertSame($ids[1], self::nextTransaction($cdc)->getGtid());
+            $saved = $cdc->getCheckpoint();
+            try {
+                $cdc->seekToGtid($ids[0]);
+                self::fail('禁止回退');
+            } catch (CheckpointException $error) {
+                self::assertEquals($saved, $cdc->getCheckpoint());
+            }
+        });
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testRefreshAndReplayHistoricalTextKeys(bool $composite): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $b) use ($composite): void {
+            $key = $composite ? 'UNIQUE KEY (tenant, k)' : 'PRIMARY KEY (k)';
+            $before = ['k' => 'abc', 'n' => '12.30', 'bytes' => '00FF', 'flags' => ''];
+            $after = ['k' => 'xyz', 'n' => '44.90', 'bytes' => '00FF', 'flags' => 'a,b'];
+            foreach (['utf8mb4_0900_ai_ci', 'utf8mb4_general_ci', 'utf8mb4_unicode_ci', 'utf8mb4_bin',
+                'latin1_swedish_ci', 'latin1_bin'] as $collation) {
+                $other = $composite ? 'abc' : (str_ends_with($collation, '_bin') ? 'ABC' : 'other');
+                $sentinel = ['k' => $other, 'n' => '1.00', 'bytes' => 'AA', 'flags' => 'a'];
+                $sql->query("CREATE TABLE {$b} (tenant INT NOT NULL, k VARCHAR(8) COLLATE {$collation} NOT NULL,
+                    n DECIMAL(12,2), data VARBINARY(16), flags SET('a','b'), {$key})");
+                $sql->query("INSERT INTO {$b} VALUES (2,'{$other}',1,X'AA','a')");
+                $start = $cdc->reset();
+                $sql->query("INSERT INTO {$b} VALUES (1,'abc',12.3,X'00FF','')");
+                $fresh = $cdc->syncSchema();
+                self::assertSame($start->position, $fresh->position);
+                self::assertSame($start->historyDigest, $fresh->historyDigest);
+                $insert = self::nextTransaction($cdc);
+                $sql->query("UPDATE {$b} SET k='xyz', n=44.9, flags='a,b' WHERE tenant=1 AND k='abc'");
+                $update = self::nextTransaction($cdc);
+                foreach ([true, false] as $prepared) {
+                    foreach ([$update->toBackEvents(), $insert->toBackEvents(),
+                        $insert->getEvents(), $update->getEvents()] as $step => $events) {
+                        $statement = $events[0]->toSql();
+                        if ($prepared) {
+                            $stmt = $sql->prepare($statement->sql);
+                            try {
+                                $stmt->execute($statement->parameters);
+                            } finally {
+                                $stmt->close();
+                            }
+                        } else {
+                            $sql->query($statement->toPlainText());
+                        }
+                        $rows = $sql->query("SELECT k,n,HEX(data) AS bytes, flags FROM {$b} ORDER BY tenant");
+                        self::assertSame(match ($step) {
+                            1 => [$sentinel],
+                            3 => [$after, $sentinel],
+                            default => [$before, $sentinel],
+                        }, $rows);
+                    }
+                }
+                $sql->query("DROP TABLE {$b}");
+            }
+        });
     }
 
     public function testClockSampleAndMissingColumns(): void
@@ -201,7 +385,9 @@ final class SubscribeTest extends MySqlTestCase
             }
             self::assertTrue($result, '停止应在空闲心跳到达时生效');
             self::assertNotSame($initial->file, $saved->file);
-            self::assertSame(4, $saved->position);
+            $head = $sql->query("SHOW BINLOG EVENTS IN '{$saved->file}' LIMIT 2");
+            self::assertSame('Previous_gtids', $head[1]['Event_type']);
+            self::assertSame((int) $head[1]['End_log_pos'], $saved->position);
             self::assertNull($saved->eventTimestamp);
             self::assertSame($initial->tables, $saved->tables);
             self::assertSame(1, self::nextTransaction($cdc)->getEvents()[0]->getAfter()['id']);
@@ -227,7 +413,9 @@ final class SubscribeTest extends MySqlTestCase
             $saved = $cdc->getCheckpoint();
             self::assertNotSame($initial->file, $saved->file);
             self::assertSame($failed->getBinlogFile(), $saved->file);
-            self::assertSame(4, $saved->position);
+            $head = $sql->query("SHOW BINLOG EVENTS IN '{$saved->file}' LIMIT 2");
+            self::assertSame('Previous_gtids', $head[1]['Event_type']);
+            self::assertSame((int) $head[1]['End_log_pos'], $saved->position);
             self::assertEquals($failed, self::nextTransaction($cdc));
         });
     }

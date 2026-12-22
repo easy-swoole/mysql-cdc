@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Binlog\Data;
 use EasySwoole\MysqlCdc\Binlog\EventData;
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\Mysqli\Exception\ProtocolException;
 
 final class Gtid implements EventData
 {
@@ -19,7 +20,34 @@ final class Gtid implements EventData
         /** 提交时间、事务长度等后续扩展原样保留。 */
         public readonly string $extension,
         public readonly ?string $tag = null,
+        private readonly ?int $taggedLength = null,
     ) {
+    }
+
+    public function identifier(): string
+    {
+        $tag = $this->tag === null ? '' : $this->tag . ':';
+        return "{$this->sid}:{$tag}{$this->gno}";
+    }
+
+    /** 定位只使用源端声明的完整事务长度，不按第一条 QUERY 推测结束位置。 */
+    public function transactionLength(): ?int
+    {
+        if ($this->tag !== null) {
+            return $this->taggedLength;
+        }
+        if (strlen($this->extension) < 8) {
+            return null;
+        }
+        $offset = (ord($this->extension[6]) & 0x80) ? 14 : 7;
+        if (strlen($this->extension) <= $offset) {
+            return null;
+        }
+        try {
+            return (new Reader(substr($this->extension, $offset)))->length();
+        } catch (ProtocolException $error) {
+            throw new BinlogException('GTID 事务长度编码损坏', 0, $error);
+        }
     }
 
     public static function decode(Reader $body, bool $anonymous): self
@@ -82,6 +110,7 @@ final class Gtid implements EventData
         $extension = $body->rest();
         $tail = new Reader($extension);
         $previous = 5;
+        $transactionLength = null;
         $required = [6 => true, 8 => true, 9 => true];
         while ($tail->remaining()) {
             $id = self::number($tail);
@@ -91,14 +120,17 @@ final class Gtid implements EventData
             if ($id > 11) {
                 break;
             }
-            self::number($tail);
+            $value = self::number($tail);
+            if ($id === 8) {
+                $transactionLength = $value;
+            }
             unset($required[$id]);
             $previous = $id;
         }
         if ($required) {
             throw new BinlogException('GTID 缺少必要的扩展字段');
         }
-        return new self($flags, self::sid($uuid), $gno, $last, $sequence, $extension, $tag);
+        return new self($flags, self::sid($uuid), $gno, $last, $sequence, $extension, strtolower($tag), $transactionLength);
     }
 
     private static function field(Reader $reader, int $id): void

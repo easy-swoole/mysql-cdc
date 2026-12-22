@@ -22,6 +22,7 @@ final class Event
         private readonly array $schemaChanges,
         /** @internal DDL 后的库默认排序规则，删库后为 null。 */
         public readonly ?string $databaseCollation,
+        private readonly array $ddlOperations = [],
     ) {
     }
 
@@ -36,10 +37,11 @@ final class Event
     /** @internal */
     public static function ddl(
         string $database, string $sql, int $timestamp, array $changes, ?string $collation, bool $singleTable,
+        array $operations = [],
     ): self {
         $single = $singleTable ? $changes[0] : null;
         return new self(EventType::DDL, $database, $single?->afterTable ?? $single?->beforeTable,
-            $single?->afterSchema ?? $single?->beforeSchema, null, null, $timestamp, $sql, $changes, $collation);
+            $single?->afterSchema ?? $single?->beforeSchema, null, null, $timestamp, $sql, $changes, $collation, $operations);
     }
 
     public function getType(): EventType
@@ -104,7 +106,9 @@ final class Event
         }
         $changed = [];
         foreach ($this->after as $name => $value) {
-            if (!array_key_exists($name, $this->before) || $value !== $this->before[$name]) {
+            if (!array_key_exists($name, $this->before) || $value !== $this->before[$name]
+                // PHP 严格比较认为两个浮点零相等，日志镜像仍保留符号位。
+                || ($value === 0.0 && fdiv(1.0, $value) !== fdiv(1.0, $this->before[$name]))) {
                 $changed[] = $name;
             }
         }
@@ -116,9 +120,20 @@ final class Event
         return $this->timestamp;
     }
 
+    public function toSql(): Sql
+    {
+        return Sql\SqlBuilder::build($this);
+    }
+
     public function getSql(): ?string
     {
         return $this->sql;
+    }
+
+    /** @return list<DdlOperation> */
+    public function getDdlOperations(): array
+    {
+        return $this->ddlOperations;
     }
 
     /** @return list<SchemaChange> */

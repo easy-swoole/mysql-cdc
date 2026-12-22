@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Workload;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -44,12 +45,28 @@ final class RowStreamTest extends SubscriptionTestCase
         $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $start = $this->store->load();
+        $strict = $this->measure($start, $transactions, $parts, 1);
+        if ($transactions === self::ROWS) {
+            $this->store->close();
+            $this->store->initialize($start, true);
+            $this->trackPositions();
+            $this->position = $start->position;
+            $batched = $this->measure($start, $transactions, $parts, 1000);
+            self::assertSame($strict->position, $batched->position);
+            self::assertSame($strict->historyDigest, $batched->historyDigest);
+        }
+    }
+
+    private function measure(Checkpoint $start, int $transactions, int $parts, int $batch): Checkpoint
+    {
         $calls = $id = 0;
+        $before = count($this->writes());
         if (function_exists('memory_reset_peak_usage')) {
             memory_reset_peak_usage();
         }
         $begin = hrtime(true);
-        (new SubscriptionSession())->run($start, $this->input($transactions, $parts), $this->store,
+        $session = new SubscriptionSession(batchSize: $batch, intervalMs: 60000);
+        $session->run($start, $this->input($transactions, $parts), $this->store,
             static function (Transaction $tx) use (&$calls, &$id): void {
                 ++$calls;
                 foreach ($tx->getEvents() as $event) {
@@ -59,11 +76,15 @@ final class RowStreamTest extends SubscriptionTestCase
                 }
             });
         $seconds = (hrtime(true) - $begin) / 1e9;
-        printf("tx=%d events=%d rows=%d ms=%.1f tx/s=%.1f peak_mib=%.1f\n",
-            $calls, $transactions * $parts, $id, $seconds * 1000, $calls / $seconds, memory_get_peak_usage() / 1048576);
+        $peak = memory_get_peak_usage() / 1048576;
+        $writes = count($this->writes()) - $before;
+        printf("batch=%d updates=%d tx=%d events=%d rows=%d ms=%.1f tx/s=%.1f peak_mib=%.1f\n",
+            $batch, $writes, $calls, $transactions * $parts, $id, $seconds * 1000, $calls / $seconds, $peak);
         self::assertSame(self::ROWS, $id);
         self::assertSame($transactions, $calls);
-        self::assertSame($this->position, $this->store->load()->position);
-        self::assertCount($transactions + 1, $this->writes());
+        $saved = $this->store->load();
+        self::assertSame($this->position, $saved->position);
+        self::assertSame((int) ceil($transactions / $batch), $writes);
+        return $saved;
     }
 }

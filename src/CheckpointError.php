@@ -15,6 +15,7 @@ enum CheckpointError
     case HISTORY_MISMATCH;
     case INVALID_SCHEMA;
     case XA_NOT_FOUND;
+    case XA_ALREADY_EXISTS;
     case INVALID_XA;
     case STORAGE_ERROR;
 }

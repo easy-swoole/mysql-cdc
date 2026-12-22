@@ -17,6 +17,7 @@ final class AlterTableParser
     {
         $optional = $s->ifExists();
         $operations = [];
+        $maintenance = null;
         // Maxwell 语料中的 MariaDB 锁等待选项不改变表定义。
         if ($s->take('WAIT')) {
             $s->uint(message: '非法 WAIT 秒数');
@@ -30,7 +31,7 @@ final class AlterTableParser
             if ($s->isWord('EXCHANGE')) {
                 return new AlterTable($table, $operations, $optional, PartitionParser::exchange($s));
             }
-            if (PartitionParser::maintenance($s)) {
+            if (($maintenance = PartitionParser::maintenance($s)) !== null) {
                 break;
             }
             if ($s->take('ORDER')) {
@@ -71,12 +72,12 @@ final class AlterTableParser
             $clause->finish();
         } while ($s->take(','));
         if ($s->peek() !== null) {
-            PartitionParser::maintenance($s);
+            $maintenance = PartitionParser::maintenance($s);
         }
         if ($s->take(',')) {
             throw $s->error('不支持的 DDL 片段：' . ($s->peek() ?? ','));
         }
-        return new AlterTable($table, $operations, $optional);
+        return new AlterTable($table, $operations, $optional, maintenance: $maintenance);
     }
 
     private static function drop(TokenStream $s): ?AlterOperation
@@ -162,6 +163,6 @@ final class AlterTableParser
         $optional = $s->ifExists();
         $old = $modify ? null : $s->qualifiedName();
         $definition = ColumnParser::parse($s);
-        return new AlterOperation(Op::CHANGE_COLUMN, $definition, $old ?? $definition->name, $optional);
+        return new AlterOperation($modify ? Op::MODIFY_COLUMN : Op::CHANGE_COLUMN, $definition, $old ?? $definition->name, $optional);
     }
 }

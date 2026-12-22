@@ -90,7 +90,7 @@ final class XaStore
         $payload = serialize([$tables, $statements, $rows]);
         unset($tables, $statements, $rows, $sqlIds);
         $insert = $db->prepare('INSERT INTO cdc_xa_transaction
-            (xid, prepare_gtid, binlog_file, binlog_position, payload) VALUES (?, ?, ?, ?, ?)');
+            (xid, prepare_gtid, binlog_file, binlog_position, payload) VALUES (?, ?, ?, ?, ?) ON CONFLICT(xid) DO NOTHING');
         $insert->bindValue(1, $tx->getXaId());
         $insert->bindValue(2, $tx->getGtid());
         $insert->bindValue(3, $tx->getBinlogFile());
@@ -99,6 +99,9 @@ final class XaStore
         $insert->bindValue(5, $header . $digest . $payload, PDO::PARAM_LOB);
         unset($payload);
         $insert->execute();
+        if ($insert->rowCount() !== 1) {
+            throw new CheckpointException(CheckpointError::XA_ALREADY_EXISTS, "重复 XA PREPARE {$tx->getXaId()}");
+        }
     }
 
     /** 监控只读固定长度头部，不加载行镜像。 */
@@ -107,7 +110,7 @@ final class XaStore
         $result = [];
         $size = self::HEADER_SIZE;
         $query = $db->query("SELECT xid, prepare_gtid, binlog_file, binlog_position,
-            substr(payload, 1, {$size}) AS header FROM cdc_xa_transaction ORDER BY rowid");
+            substr(payload, 1, {$size}) AS header, length(payload) AS payload_bytes FROM cdc_xa_transaction ORDER BY rowid");
         while ($row = $query->fetch(PDO::FETCH_ASSOC)) {
             $info = self::header($row['header']);
             unset($row['header']);
@@ -124,10 +127,14 @@ final class XaStore
         return unpack('Cversion/Nprepared_at/Nevent_count', $header);
     }
 
-    public static function restore(PDO $db, Transaction $end): Transaction
+    public static function restore(PDO $db, Transaction $end, bool $staging = false): Transaction
     {
-        $select = $db->prepare('SELECT prepare_gtid, payload FROM cdc_xa_transaction WHERE xid = ?');
-        $select->execute([$end->getXaId()]);
+        $sql = 'SELECT prepare_gtid, payload FROM cdc_xa_transaction WHERE xid = :xid';
+        if ($staging) {
+            $sql .= ' UNION ALL SELECT prepare_gtid, payload FROM inherited_xa WHERE xid = :xid';
+        }
+        $select = $db->prepare($sql);
+        $select->execute(['xid' => $end->getXaId()]);
         $record = $select->fetch(PDO::FETCH_ASSOC);
         if ($record === false) {
             throw new CheckpointException(CheckpointError::XA_NOT_FOUND,
@@ -188,12 +195,16 @@ final class XaStore
         return hash_final($context, true);
     }
 
-    public static function forget(PDO $db, Transaction $tx): void
+    public static function forget(PDO $db, string $xid, bool $staging = false): void
     {
         $delete = $db->prepare('DELETE FROM cdc_xa_transaction WHERE xid = ?');
-        $delete->execute([$tx->getXaId()]);
+        $delete->execute([$xid]);
+        if ($delete->rowCount() === 0 && $staging) {
+            $delete = $db->prepare('INSERT INTO removed SELECT xid FROM inherited_xa WHERE xid = ?');
+            $delete->execute([$xid]);
+        }
         if ($delete->rowCount() !== 1) {
-            throw new CheckpointException(CheckpointError::XA_NOT_FOUND, "缺少 XA PREPARE {$tx->getXaId()}");
+            throw new CheckpointException(CheckpointError::XA_NOT_FOUND, "缺少 XA PREPARE {$xid}");
         }
     }
 }

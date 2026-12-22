@@ -1,0 +1,186 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc\Tests\Unit;
+
+use EasySwoole\MysqlCdc\DdlOperationType;
+use EasySwoole\MysqlCdc\Event;
+use EasySwoole\MysqlCdc\EventType;
+use EasySwoole\MysqlCdc\Exception\EventReversalException;
+use EasySwoole\MysqlCdc\Exception\SqlGenerationException;
+use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
+use EasySwoole\MysqlCdc\Transaction;
+use PHPUnit\Framework\Attributes\TestWith;
+
+final class SqlTest extends SubscriptionTestCase
+{
+    private function row(string $columns, ?array $before, ?array $after): Event
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', "CREATE TABLE t ({$columns})");
+        $type = !$before ? EventType::INSERT : (!$after ? EventType::DELETE : EventType::UPDATE);
+        return Event::dml($type, 'test', 't', $schema->getTable('test', 't'), $before, $after, 123, 'source');
+    }
+
+    private function tx(Event ...$events): Transaction
+    {
+        return new Transaction(null, 1, 1, 'uuid', 'file', 4, 100, 123, $events, []);
+    }
+
+    #[TestWith(['FLOAT', 0.0, -0.0])]
+    #[TestWith(['DOUBLE', -0.0, 0.0])]
+    public function testSignedZeroIsWritableAndReversible(string $type, float $a, float $b): void
+    {
+        $before = ['id' => 1, 'v' => $a, 'same' => $a];
+        $update = $this->row("id INT PRIMARY KEY, v {$type}, same {$type}", $before, ['v' => $b] + $before);
+        $back = $this->tx($update)->toBackEvents()[0];
+        foreach ([[$update, $b], [$back, $a]] as [$event, $expected]) {
+            self::assertSame(['v'], $event->getChangedColumns());
+            $sql = $event->toSql();
+            self::assertSame(pack('e', $expected), pack('e', $sql->parameters[0]));
+            self::assertStringContainsString(fdiv(1.0, $expected) < 0 ? '= -0e0' : '= 0e0', $sql->toPlainText());
+        }
+    }
+
+    public function testFloatingPointRoundTripAtLowPhpPrecision(): void
+    {
+        $precision = ini_set('precision', '5');
+        $serialize = ini_set('serialize_precision', '6');
+        try {
+            foreach (['FLOAT' => unpack('g', pack('g', -123.456789))[1], 'DOUBLE' => 1.234567891234567e-105] as $type => $n) {
+                $sql = $this->row("n {$type}", null, ['n' => $n])->toSql();
+                self::assertSame([$n], $sql->parameters);
+                self::assertSame(1, preg_match('/VALUES \(([-0-9.e+]+)\)$/', $sql->toPlainText(), $match));
+                self::assertSame($n, (float) $match[1]);
+            }
+        } finally {
+            ini_set('precision', $precision);
+            ini_set('serialize_precision', $serialize);
+        }
+    }
+
+    public function testJsonSpatialAndSignedTime(): void
+    {
+        $wkb = pack('CVee', 1, 1, 1.0, 2.0);
+        $sql = $this->row('a JSON, b JSON, c JSON, p GEOMETRY, t TIME(6)', null, [
+            'a' => null, 'b' => 'null', 'c' => '"null"', 'p' => pack('V', 0) . $wkb, 't' => '-123:04:05.000006',
+        ])->toSql();
+        self::assertSame([null, '6E756C6C', '226E756C6C22', strtoupper(bin2hex($wkb)), '-123:04:05.000006'], $sql->parameters);
+        self::assertSame(2, substr_count($sql->sql, ' AS JSON)'));
+        self::assertStringContainsString('ST_GeomFromWKB(UNHEX(?), 0)', $sql->sql);
+        self::assertStringContainsString("'-123:04:05.000006'", $sql->toPlainText());
+    }
+
+    #[TestWith(['DOUBLE', NAN])]
+    #[TestWith(['FLOAT', INF])]
+    #[TestWith(['DOUBLE', -INF])]
+    #[TestWith(["ENUM('','x')", ''])]
+    #[TestWith(['GEOMETRY', "\xe6\x10\0\0\x01"])]
+    public function testUnsupportedEncoding(string $type, mixed $n): void
+    {
+        try {
+            $this->row("n {$type}", null, ['n' => $n])->toSql();
+            self::fail();
+        } catch (SqlGenerationException $error) {
+            self::assertSame('UNSUPPORTED_VALUE', $error->reason);
+        }
+    }
+
+    public function testMultiTableDdlOrder(): void
+    {
+        $operations = [];
+        $this->session->run($this->initial, [
+            $this->query('CREATE TABLE a (id INT)'), $this->query('CREATE TABLE c (id INT)'),
+            $this->query('RENAME TABLE a TO b, c TO d'), $this->query('DROP TABLE b,d'),
+        ], $this->store, static function (Transaction $tx) use (&$operations): void {
+            $operations[] = array_map(static fn($op) => [$op->type, $op->table, $op->newTable],
+                $tx->getEvents()[0]->getDdlOperations());
+        });
+        self::assertSame([[DdlOperationType::RENAME_TABLE, 'a', 'b'], [DdlOperationType::RENAME_TABLE, 'c', 'd']], $operations[2]);
+        self::assertSame([[DdlOperationType::DROP_TABLE, 'b', null], [DdlOperationType::DROP_TABLE, 'd', null]], $operations[3]);
+    }
+
+    public function testInverseOrderAndChangedCompositeKey(): void
+    {
+        $columns = 'tenant INT, id INT, amount DECIMAL(12,2), PRIMARY KEY(tenant,id)';
+        $a = ['tenant' => 7, 'id' => 100, 'amount' => '100.00'];
+        $b = ['tenant' => 7, 'id' => 200, 'amount' => '150.00'];
+        $tx = $this->tx($this->row($columns, null, $a), $this->row($columns, $a, $b), $this->row($columns, $b, null));
+        [$insert, $update, $delete] = $tx->toBackEvents();
+        self::assertSame($b, $insert->getAfter());
+        self::assertSame($a, $delete->getBefore());
+        self::assertSame([7, 100], $delete->toSql()->parameters);
+        self::assertNull($update->getSql());
+        self::assertSame('source', $tx->getEvents()[1]->getSql());
+        self::assertSame([200, '150.00', 7, 100], $tx->getEvents()[1]->toSql()->parameters);
+        self::assertSame([100, '100.00', 7, 200], $update->toSql()->parameters);
+        self::assertSame("UPDATE `test`.`t` SET `id` = 100, `amount` = CAST('100.00' AS DECIMAL(12,2)) WHERE `tenant` = 7 AND `id` = 200",
+            $update->toSql()->toPlainText());
+    }
+
+    public function testIncompleteImageAndNoKeyAreIndependent(): void
+    {
+        $a = $this->row('n INT', null, ['n' => 1]);
+        $b = $this->row('id INT PRIMARY KEY, note INT', ['id' => 7], ['id' => 7, 'note' => null]);
+        self::assertSame([null, 7], $b->toSql()->parameters);
+        try {
+            $this->tx($a, $b, $a)->toBackEvents();
+            self::fail();
+        } catch (EventReversalException $e) {
+            self::assertSame(1, $e->eventIndex);
+            self::assertSame('INCOMPLETE_IMAGE', $e->reason);
+        }
+        $inverse = $this->tx($a)->toBackEvents()[0];
+        self::assertSame(EventType::DELETE, $inverse->getType());
+        $this->expectExceptionMessage('NO_LOCATOR');
+        $inverse->toSql();
+    }
+
+    public function testBinarySlotsAndSets(): void
+    {
+        $event = $this->row("`a?``b` VARBINARY(10), n SET('a','b'), other SET('a','b'), m BIGINT UNSIGNED",
+            null, ['a?`b' => "?'\\\0", 'n' => '', 'other' => 'a,b', 'm' => '18446744073709551615']);
+        $sql = $event->toSql();
+        self::assertSame(['3F275C00', '0', '3', '18446744073709551615'], $sql->parameters);
+        self::assertStringContainsString("`a?``b`", $sql->toPlainText());
+        self::assertStringContainsString("UNHEX('3F275C00')", $sql->toPlainText());
+        $this->expectException(SqlGenerationException::class);
+        $this->row("n SET('','a')", null, ['n' => ''])->toSql();
+    }
+
+    public function testGeneratedAndAutomaticColumns(): void
+    {
+        $columns = 'id INT PRIMARY KEY, n INT, g INT AS (n+1) STORED, ts TIMESTAMP ON UPDATE CURRENT_TIMESTAMP';
+        $before = ['id' => 1, 'n' => 2, 'ts' => '2022-05-01 10:00:00', 'g' => 3];
+        $sql = $this->row($columns, $before, ['n' => 3, 'g' => 4] + $before)->toSql();
+        self::assertSame('UPDATE `test`.`t` SET `n` = ?, `ts` = `ts` WHERE `id` = ?', $sql->sql);
+        $this->expectExceptionMessage('NO_WRITABLE_CHANGE');
+        $this->row($columns, $before, ['g' => 4] + $before)->toSql();
+    }
+
+    #[TestWith(['CHANGE COLUMN a b INT', 'CHANGE_COLUMN'])]
+    #[TestWith(['MODIFY a INT', 'MODIFY_COLUMN'])]
+    #[TestWith(['TRUNCATE PARTITION ALL', 'TRUNCATE_PARTITION'])]
+    #[TestWith(['DROP PARTITION p0,p1', 'DROP_PARTITION'])]
+    #[TestWith(['COALESCE PARTITION 2', 'COALESCE_PARTITION'])]
+    #[TestWith(['DISCARD TABLESPACE', 'DISCARD_TABLESPACE'])]
+    #[TestWith(['IMPORT TABLESPACE', 'IMPORT_TABLESPACE'])]
+    #[TestWith(['REORGANIZE PARTITION p1 INTO (PARTITION p2 VALUES LESS THAN (10))', 'REORGANIZE_PARTITION'])]
+    public function testDdlOperations(string $clause, string $type): void
+    {
+        $events = [$this->query('CREATE TABLE t(a INT)'), $this->query('ALTER TABLE t ' . $clause)];
+        $this->session->run($this->initial, $events, $this->store, static function ($tx) use (&$last): void {
+            $last = $tx;
+        });
+        $event = $last->getEvents()[0];
+        self::assertSame($event->getSql(), $event->toSql()->toPlainText());
+        $op = $event->getDdlOperations()[0];
+        self::assertSame(DdlOperationType::from($type), $op->type);
+        self::assertSame(str_contains($clause, ' ALL'), $op->allPartitions);
+        self::assertSame($type === 'COALESCE_PARTITION' ? 2 : null, $op->partitionCount);
+        $this->expectExceptionMessage('IRREVERSIBLE_DDL');
+        $last->toBackEvents();
+    }
+}

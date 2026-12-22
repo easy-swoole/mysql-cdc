@@ -15,6 +15,7 @@ final class IndexDefinition
         public readonly array $prefixes = [],
         public readonly IndexType $kind = IndexType::BTREE,
         public readonly bool $explicitAlgorithm = false,
+        public readonly bool $cascading = false,
     ) {
     }
 }

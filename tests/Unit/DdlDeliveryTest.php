@@ -51,7 +51,15 @@ final class DdlDeliveryTest extends SubscriptionTestCase
                 $ddl = $tx->getEvents()[0];
                 self::assertSame(EventType::DDL, $ddl->getType());
                 self::assertSame($sql, $ddl->getSql());
+                self::assertCount(1, $ddl->getDdlOperations());
+                $action = $ddl->getDdlOperations()[0];
+                self::assertSame('test', $action->database);
                 if (str_contains($sql, 'EXCHANGE')) {
+                    self::assertSame('EXCHANGE_PARTITION', $action->type->name);
+                    self::assertSame('orders', $action->table);
+                    self::assertSame(['p0'], $action->partitions);
+                    self::assertSame('test', $action->exchangeDatabase);
+                    self::assertSame('staging', $action->exchangeTable);
                     self::assertNull($ddl->getTable());
                     $changes = $ddl->getSchemaChanges();
                     self::assertSame(['orders', 'staging'], array_column($changes, 'beforeTable'));

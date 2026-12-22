@@ -7,6 +7,8 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\SchemaSnapshotReader;
+use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PHPUnit\Framework\Attributes\Group;
@@ -58,7 +60,17 @@ final class BootstrapTest extends MySqlTestCase
             $sql->query("CREATE TABLE {$name} (a INT, KEY ix (a) USING HASH) ENGINE={$engine}");
         }
 
+        // 达到并发阈值，保留原有不同引擎、索引算法和声明顺序的断言。
+        for ($i = 0; $i < 32; ++$i) {
+            $sql->query("CREATE TABLE parallel_{$i} (a INT NOT NULL, b INT NOT NULL,
+                UNIQUE KEY z USING BTREE (b,a), UNIQUE KEY a (a))");
+        }
+        $sql->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
+        $version = ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']);
+        [$columns, $metadata] = (new SchemaSnapshotReader($sql->query(...)))->read($version);
         $initial = (new MysqlCdc($this->config))->initialize();
+        self::assertSame($columns, $initial->tables);
+        self::assertSame($metadata, $initial->schemaMetadata);
         self::assertSame($mode, $initial->lowerCaseTableNames);
         $changes = ['ALTER TABLE `Mem``Table` ADD extra INT', 'ALTER TABLE n ENGINE=MEMORY', 'ALTER TABLE u ADD extra INT'];
         foreach ($changes as $ddl) {

@@ -18,7 +18,7 @@ final class SchemaDecoder
 {
     private readonly StartupSnapshot $snapshot;
 
-    public function __construct(Checkpoint|StartupSnapshot $checkpoint)
+    public function __construct(Checkpoint|StartupSnapshot $checkpoint, private readonly bool $checkCascades = false)
     {
         $this->snapshot = StartupSnapshot::from($checkpoint);
     }
@@ -58,7 +58,7 @@ final class SchemaDecoder
     private function read(
         iterable $events, ?TransactionAssembler $assembler, bool $allowPartialRowImages = true,
     ): Generator {
-        $schema = new SubscriptionSchema($this->snapshot);
+        $schema = new SubscriptionSchema($this->snapshot, $this->checkCascades);
         $file = $this->snapshot->checkpoint->file;
         $version = null;
         $maps = [];

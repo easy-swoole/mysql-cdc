@@ -145,7 +145,9 @@ final class RecoveryTest extends MySqlTestCase
                 }
                 $saved = $cdc->getCheckpoint();
                 self::assertNotSame($old->file, $saved->file);
-                self::assertSame(4, $saved->position);
+                $head = $sql->query("SHOW BINLOG EVENTS IN '{$saved->file}' LIMIT 2");
+                self::assertSame('Previous_gtids', $head[1]['Event_type']);
+                self::assertSame((int) $head[1]['End_log_pos'], $saved->position);
                 self::assertMatchesRegularExpression('/^binlog\.\d+$/D', $saved->file);
                 $sql->query("PURGE BINARY LOGS TO '{$saved->file}'");
                 self::assertNotContains($old->file, array_column($sql->query('SHOW BINARY LOGS'), 'Log_name'));

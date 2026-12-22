@@ -142,12 +142,93 @@ final class RollbackTest extends SubscriptionTestCase
         $before = $this->store->load();
         try {
             (new SubscriptionSession())->run($before, [$this->query('XA ROLLBACK ' . self::XA),
-                $this->query('TRUNCATE TABLE t')], $this->store, static fn() => self::fail('不能越过损坏分支'));
+                $this->query('TRUNCATE TABLE t')], $this->store, static fn() => self::fail('不能越过损坏分支'),
+                $reason === CheckpointError::INVALID_XA ? static fn() => self::fail('损坏不能触发缺失决策') : null);
             self::fail('不能忽略未知或损坏的准备段');
         } catch (CheckpointException $error) {
             self::assertSame($reason, $error->reason);
         }
         self::assertEquals($before, $this->store->load());
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    #[TestWith([null])]
+    #[TestWith([1])]
+    #[TestWith(['false'])]
+    public function testMissingDecisionAndStop(mixed $answer): void
+    {
+        $events = [$this->query(), $this->query(), $end = $this->query('XA COMMIT ' . self::XA),
+            $this->query('TRUNCATE TABLE t')];
+        $calls = 0;
+        try {
+            $this->session->run($this->initial, $events, $this->store, static fn() => self::fail(),
+                function (Transaction $tx) use ($answer, &$calls) {
+                    ++$calls;
+                    self::assertSame(self::XA, $tx->getXaId());
+                    self::assertSame([], $tx->getEvents());
+                    self::assertTrue($tx->isCommitted());
+                    $this->session->stop();
+                    return $answer;
+                });
+            self::assertTrue($answer);
+        } catch (CheckpointException $error) {
+            self::assertNotSame(true, $answer);
+            self::assertSame(CheckpointError::XA_NOT_FOUND, $error->reason);
+        }
+        self::assertSame(1, $calls);
+        self::assertSame($answer === true ? $end->nextPosition : $this->initial->position, $this->store->load()->position);
+    }
+
+    public function testDecisionExceptionDoesNotFlushEarlierEmptyTransactions(): void
+    {
+        $failure = new \RuntimeException('未完成决策');
+        try {
+            $this->session->run($this->initial, [
+                $this->query(), $this->query(), $this->query('XA ROLLBACK ' . self::XA),
+            ], $this->store, static fn() => self::fail(), static fn() => throw $failure);
+            self::fail('决策异常应向上传递');
+        } catch (\RuntimeException $error) {
+            self::assertSame($failure, $error);
+        }
+        self::assertEquals($this->initial, $this->store->load());
+    }
+
+    public function testDuplicatePrepareAndExplicitRemoval(): void
+    {
+        $this->consume([...$this->branch(), $this->prepare()]);
+        $checkpoint = $this->store->load();
+        $pending = $this->store->pendingXa();
+        $db = new PDO('sqlite:' . $this->store->path);
+        self::assertSame($db->query('SELECT length(payload) FROM cdc_xa_transaction')->fetchColumn(),
+            $pending[0]['payload_bytes']);
+        try {
+            (new SubscriptionSession())->run($checkpoint, [...$this->branch(), $this->prepare()], $this->store, null);
+            self::fail();
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::XA_ALREADY_EXISTS, $error->reason);
+        }
+        self::assertSame($pending, $this->store->pendingXa());
+        $this->store->forgetPendingXa(self::XA);
+        self::assertSame([], $this->store->pendingXa());
+        self::assertEquals($checkpoint, $this->store->load());
+        $this->expectException(CheckpointException::class);
+        $this->store->forgetPendingXa(self::XA);
+    }
+
+    #[TestWith(['CASCADE'])]
+    #[TestWith(['SET NULL'])]
+    public function testCascadeRejectedBeforeAlter(string $action): void
+    {
+        $statement = "ALTER TABLE t ADD COLUMN n INT, ADD FOREIGN KEY(id) REFERENCES m(id) ON UPDATE {$action}";
+        try {
+            (new SubscriptionSession(checkCascades: true))->run($this->initial, [$this->query($statement)],
+                $this->store, static fn() => self::fail());
+            self::fail();
+        } catch (BinlogException $error) {
+            self::assertStringContainsString('级联外键', $error->getMessage());
+        }
+        self::assertEquals($this->initial, $this->store->load());
     }
 
     public function testRollbackAckFailureRetainsPendingAndConfirmedTransaction(): void
