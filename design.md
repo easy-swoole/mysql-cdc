@@ -2,7 +2,7 @@
 
 **开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php)
 
-> 本文描述以 `ad35060` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
+> 本文描述以 `534500f` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
 
 一次订阅对应一个源实例、一个数据库和一个本地 SQLite 文件。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
@@ -229,13 +229,27 @@ flowchart TD
 
 [Field](src/Binlog/Field/Field.php) 按物理类型读取值，历史定义补充符号、列名和成员。文本列保留源端字节。元数据采集使用 utf8mb4，不会自动转码行内的所有文本。数值精度、时区、二进制填充与 NULL 的具体断言见 [RFC 字段示例](RFC.md#values)。
 
+**浮点精度。** JSON 二进制 DOUBLE 解包后以与区域设置无关、可往返的十进制表示输出。整数形式补 `.0`，负零保留符号，非有限值报错。字符串转义仍交给 json_encode。普通行中的 FLOAT、DOUBLE 保持 PHP float。两条路径都不修改进程的 `precision`、`serialize_precision` 或区域设置。验收见 [S47 至 S50](RFC.md#field-regression)。
+
+```mermaid
+flowchart LR
+    A[行字段] --> B{物理类型}
+    B -->|JSON DOUBLE| C[生成可往返的 JSON 数字]
+    B -->|FLOAT 或 DOUBLE| D[解包为 PHP float]
+    D --> E[普通事务回调]
+    D --> F[XA 按历史列名打包成 8 字节]
+    F --> G[SQLite 保存准备段]
+    G --> H[终态按准备时的结构还原 float]
+    H --> I[XA 终态回调]
+```
+
 FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码的字符集，先用 `iconv` 转为 UTF-8，再按成员顺序与历史定义比较。即使原始字节相同也不能跳过有语义差异的转码。无法转换或成员不符时抛 `BinlogException`，不覆盖历史定义或推进位点。无历史结构的底层行解码仍按可用元数据返回成员或编号。
 
 **字符集映射。** [Layout](src/Binlog/Field/Layout.php) 校验 FULL 成员，[ColumnResolver](src/Schema/Builder/ColumnResolver.php) 解析 DDL 中的十六进制成员。两条路径需要转码时共用 [Charset::decodeMember()](src/Schema/Builder/Charset.php)，无 BOM 的多字节编码显式指定字节序。历史列定义来自结构快照，FULL 只提供校验依据。
 
 | MySQL 列字符集 | 解释 FULL 成员字节的方式 |
 |---|---|
-| `utf8`、`utf8mb3`、`utf8mb4`、`ascii` | 直接与历史成员比较，兼容旧快照的 utf8 名称 |
+| `utf8`、`utf8mb3`、`utf8mb4`、`ascii` | 直接与历史成员比较，按 MySQL 字符集别名规则将 `utf8` 归一化为 `utf8mb3` |
 | `binary` | 十六进制成员直接还原为原始字节，按字节和顺序比较，不转码 |
 | `utf16`、`utf16le`、`utf32`、`ucs2` | 依次使用 `UTF-16BE`、`UTF-16LE`、`UTF-32BE`、`UCS-2BE` |
 | `latin1`、`ujis`、`koi8r`、`koi8u` | 依次使用 `Windows-1252`、`EUC-JP`、`KOI8-R`、`KOI8-U` |
@@ -398,7 +412,7 @@ $cdc->subscribe(function (Transaction $tx) use ($sync) {
 
 SQLite 的普通位点 UPDATE 只在当前写连接内复用。带结构头的更新单独准备，两者都检查原 UUID、文件和位点，写事务失败或关闭连接时释放缓存语句。XA 恢复先校验摘要和行数，按下标将行记录替换为事件，保留顺序。载荷仍需完整反序列化，内存取决于最大分支。
 
-表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点格式为 v5，XA 载荷格式为 v1。只读取当前格式，版本不兼容时停止，不补列或迁移历史记录。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
+表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点格式为 v5，XA 载荷格式为 v2。准备和恢复各按表提取一次浮点列名。仅将镜像中存在且非 NULL 的浮点值用 `pack('e')` 保存，恢复时按相同列名读取 8 字节小端 DOUBLE。由此消除 PHP 序列化浮点文本造成的舍入，同时保持 BLOB、普通字符串、NULL 和缺列原样。开发阶段只实现当前格式的读写。版本字段用于防止误读，遇到不匹配的记录就停止，不切换到旧解码逻辑，也不自动迁移或重置。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
 
 | 中断时刻 | 下次恢复会发生什么 |
 |---|---|
@@ -413,6 +427,8 @@ SQLite 的普通位点 UPDATE 只在当前写连接内复用。带结构头的�
 **重置与清空。** `reset()` 跳过旧快照解码，先在源端采集并验证新起点。随后在一个 SQLite 事务内移除三张 CDC 表、按当前格式建表并写入新快照。任何一步失败都保留原状态。`clear()` 只执行本地移除，保留数据库文件和锁文件。两者均不检查本地待决数。源端 `XA RECOVER` 仅用于判断新起点能否安全采集。详见 [RFC 管理操作](RFC.md#startup)。
 
 ## 6. 资源边界
+
+宽表的列映射和事务行数组都随列数增大，二进制字段在回调前完整解码。[V09](RFC.md#capacity) 通过跨位图边界的多行和独立大字段事务观察进程内存，同时核对最后一列和实际确认位点。
 
 - 正常运行的内存主要由订阅库结构、当前语句映射和当前事务决定。单笔大事务必须完整组装。XA 序列化、恢复期间还会产生载荷副本。
 - 待决分支持久化后不必全部驻留内存。SQLite 文件和 WAL 需要预留空间。等待时间不代表回滚，禁止依据年龄丢弃分支。

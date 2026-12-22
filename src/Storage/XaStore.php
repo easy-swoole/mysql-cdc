@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
+use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
 
@@ -16,7 +17,7 @@ use PDO;
 final class XaStore
 {
     // BLOB 依次存放版本、源端准备时间、行数、SHA-256 和序列化数据。
-    private const VERSION = 1;
+    private const VERSION = 2;
     private const HEADER_SIZE = 9;
     private const DIGEST_SIZE = 32;
 
@@ -31,13 +32,48 @@ final class XaStore
         )');
     }
 
+    /** @return list<string> */
+    private static function floatingColumns(Table $schema): array
+    {
+        $names = [];
+        foreach ($schema->columns() as $column) {
+            if ($column->columnType->base->isFloatingPoint()) {
+                $names[] = $column->name;
+            }
+        }
+        return $names;
+    }
+
+    /** 仅处理有值的浮点列，避免 serialize_precision 舍入。缺列与 NULL 原样保留。 */
+    private static function convertFloats(?array $image, array $columns, bool $encode): ?array
+    {
+        if ($image === null) {
+            return null;
+        }
+        foreach ($columns as $name) {
+            if (!isset($image[$name])) {
+                continue;
+            }
+            if ($encode) {
+                $image[$name] = pack('e', $image[$name]);
+            } else {
+                if (!is_string($image[$name]) || strlen($image[$name]) !== 8) {
+                    throw new \UnexpectedValueException('浮点列编码长度异常');
+                }
+                $image[$name] = unpack('e', $image[$name])[1];
+            }
+        }
+        return $image;
+    }
+
     public static function prepare(PDO $db, Transaction $tx): void
     {
-        $tables = $rows = $sqlIds = $statements = [];
+        $tables = $floats = $rows = $sqlIds = $statements = [];
         foreach ($tx->getEvents() as $event) {
             $table = $event->getTable();
             $schema = $event->getSchema();
             $tables[$table] ??= SnapshotCodec::encodeTable($schema);
+            $columns = $floats[$table] ??= self::floatingColumns($schema);
             // 批量写入时整条原始 SQL 只保存一次，避免按行复制大语句。
             $sql = $event->getSql();
             if ($sql !== null && !isset($sqlIds[$sql])) {
@@ -45,8 +81,9 @@ final class XaStore
                 $statements[] = $sql;
             }
             $sqlId = $sql === null ? null : $sqlIds[$sql];
-            $rows[] = [$event->getType()->value, $event->getDatabase(), $table, $event->getBefore(),
-                $event->getAfter(), $event->getTimestamp(), $sqlId];
+            $rows[] = [$event->getType()->value, $event->getDatabase(), $table,
+                self::convertFloats($event->getBefore(), $columns, true),
+                self::convertFloats($event->getAfter(), $columns, true), $event->getTimestamp(), $sqlId];
         }
         // 只序列化标量和数组，保留二进制字段、NULL 及整数类型。外库分支也存空记录。
         $header = pack('CNN', self::VERSION, $tx->getTimestamp(), count($rows));
@@ -116,7 +153,7 @@ final class XaStore
             }
             [$tables, $sql, $rows] = $data;
             unset($data);
-            $schemas = [];
+            $schemas = $floats = [];
             // 逐项替换已解码的行，避免同时保留两份完整列表。
             for ($i = 0, $count = count($rows); $i < $count; ++$i) {
                 $row = $rows[$i];
@@ -132,8 +169,10 @@ final class XaStore
                     throw new \UnexpectedValueException('行镜像、表结构或 SQL 引用无效');
                 }
                 $schemas[$name] ??= SnapshotCodec::decodeTable(...$tables[$name]);
+                $columns = $floats[$name] ??= self::floatingColumns($schemas[$name]);
                 $rows[$i] = Event::dml($kind, $database, $name, $schemas[$name],
-                    $before, $after, $timestamp, $sqlId === null ? null : $sql[$sqlId]);
+                    self::convertFloats($before, $columns, false),
+                    self::convertFloats($after, $columns, false), $timestamp, $sqlId === null ? null : $sql[$sqlId]);
             }
         } catch (\Throwable $error) {
             throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段解码失败', $error);

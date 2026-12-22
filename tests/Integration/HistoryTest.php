@@ -16,6 +16,7 @@ use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PDO;
+use PHPUnit\Framework\Attributes\TestWith;
 use Swoole\Coroutine;
 
 final class HistoryTest extends MySqlTestCase
@@ -113,6 +114,129 @@ final class HistoryTest extends MySqlTestCase
             $sql->query("INSERT INTO {$t} VALUES (900002)");
             self::assertSame(['id' => 900002], self::next($cdc)->getEvents()[0]->getAfter());
         }, 'id INT PRIMARY KEY');
+    }
+
+    /** Maxwell test_1j，增加默认列再删除，原有记录的镜像应使用事件当时的列序。 */
+    public function testMaxwellColumnChanges(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $cdc->initialize();
+            $sql->query("INSERT INTO {$t} (textcol) VALUES ('test_col_1'),('test_col_2')");
+            $sql->query("ALTER TABLE {$t} ADD datecol DATETIME AFTER id");
+            $sql->query("INSERT INTO {$t} (textcol,datecol) VALUES ('test_col_2','1979-10-01 00:00:00')");
+            $sql->query("UPDATE {$t} SET textcol='test_col_5' WHERE id=1");
+            $sql->query("UPDATE {$t} SET datecol='1979-10-01 00:00:00' WHERE id=1");
+            $sql->query("ALTER TABLE {$t} ADD dummycol MEDIUMINT DEFAULT 10 AFTER id");
+            $sql->query("UPDATE {$t} SET dummycol=5 WHERE id=1");
+            $sql->query("ALTER TABLE {$t} DROP dummycol");
+            $sql->query("UPDATE {$t} SET datecol='1970-01-01 00:00:00' WHERE id=1");
+            $sql->query("DELETE FROM {$t} ORDER BY id");
+            $rows = [];
+            foreach ($cdc->rows() as $row) {
+                $rows[] = [$row->before, $row->after];
+                if (count($rows) === 10) {
+                    break;
+                }
+            }
+            $first = ['id' => 1, 'datecol' => null, 'textcol' => 'test_col_1'];
+            $second = ['id' => 2, 'datecol' => null, 'textcol' => 'test_col_2'];
+            $third = ['id' => 3, 'datecol' => '1979-10-01 00:00:00', 'textcol' => 'test_col_2'];
+            $text = array_replace($first, ['textcol' => 'test_col_5']);
+            $date = array_replace($text, ['datecol' => $third['datecol']]);
+            $last = array_replace($date, ['datecol' => '1970-01-01 00:00:00']);
+            self::assertSame([
+                [null, ['id' => 1, 'textcol' => 'test_col_1']], [null, ['id' => 2, 'textcol' => 'test_col_2']],
+                [null, $third], [$first, $text], [$text, $date],
+                [['id' => 1, 'dummycol' => 10] + $date, ['id' => 1, 'dummycol' => 5] + $date],
+                [$date, $last], [$last, null], [$second, null], [$third, null],
+            ], $rows);
+        }, 'id BIGINT AUTO_INCREMENT PRIMARY KEY, textcol MEDIUMTEXT CHARACTER SET utf8');
+    }
+
+    #[TestWith(['COMMIT'])]
+    #[TestWith(['ROLLBACK'])]
+    public function testMixedFieldsAcrossReorderAndXaRestart(string $decision): void
+    {
+        $columns = "id INT PRIMARY KEY, d DOUBLE, f FLOAT, j JSON, u BIGINT UNSIGNED, b VARBINARY(8),
+            n DECIMAL(20,5), s SET('a','b'), v INT NULL";
+        $original = ini_set('serialize_precision', '6');
+        try {
+            $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t) use ($decision): void {
+                $cdc->initialize();
+                $sql->query("INSERT INTO {$t} VALUES (1,1.2345678901234567e0,1.2,
+                    '{\"x\":1.2345678901234567,\"y\":\"long value\"}',18446744073709551615,X'000100FF',
+                    -123456789.01230,'b,a',NULL)");
+                $before = ['id' => 1, 'd' => 1.2345678901234567, 'f' => unpack('g', pack('g', 1.2))[1],
+                    'j' => '{"x":1.2345678901234567,"y":"long value"}', 'u' => '18446744073709551615',
+                    'b' => "\0\1\0\xff", 'n' => '-123456789.01230', 's' => 'a,b', 'v' => null];
+                self::assertSame($before, $cdc->rows()->current()->after);
+                self::assertSame($before, self::next($cdc)->getEvents()[0]->getAfter());
+
+                $sql->query("ALTER TABLE {$t} CHANGE d amount DOUBLE AFTER n");
+                self::assertTrue(self::next($cdc)->isDdl());
+                $reordered = $before;
+                unset($reordered['d'], $reordered['s'], $reordered['v']);
+                $reordered += ['amount' => $before['d'], 's' => 'a,b', 'v' => null];
+                $sql->query("UPDATE {$t} SET j=JSON_SET(j,'$.y','x') WHERE id=1");
+                $updated = $reordered;
+                $updated['j'] = '{"x":1.2345678901234567,"y":"x"}';
+                $change = self::next(new MysqlCdc($this->config))->getEvents()[0];
+                self::assertSame($reordered, $change->getBefore());
+                self::assertSame($updated, $change->getAfter());
+                self::assertSame(['j'], $change->getChangedColumns());
+
+                $sql->query("XA START '{$t}'");
+                $sql->query("UPDATE {$t} SET amount=-1.2345678901234567e0,f=NULL,v=9 WHERE id=1");
+                $sql->query("XA END '{$t}'");
+                $sql->query("XA PREPARE '{$t}'");
+                try {
+                    $sql->query("INSERT INTO {$t} (id) VALUES (2)");
+                    self::assertSame(2, self::next($cdc)->getEvents()[0]->getAfter()['id']);
+                    self::assertCount(1, $cdc->getPendingXaTransactions());
+                } finally {
+                    $sql->query("XA {$decision} '{$t}'");
+                }
+                $restart = new MysqlCdc($this->config);
+                $tx = self::next($restart);
+                self::assertTrue($tx->isXa());
+                self::assertSame($decision === 'COMMIT', $tx->isCommitted());
+                self::assertCount(1, $tx->getEvents());
+                $event = $tx->getEvents()[0];
+                self::assertSame($updated, $event->getBefore());
+                $updated['amount'] = -$before['d'];
+                $updated['f'] = null;
+                $updated['v'] = 9;
+                self::assertSame($updated, $event->getAfter());
+                self::assertSame([], $restart->getPendingXaTransactions());
+                self::assertSame($tx->getEndPosition(), $restart->getCheckpoint()->position);
+            }, $columns);
+        } finally {
+            ini_set('serialize_precision', $original);
+        }
+    }
+
+    /** Maxwell test_minimal，缺列、显式 NULL 和第二个位图字节。 */
+    public function testMaxwellMinimalImages(): void
+    {
+        $this->config->setAllowPartialRowImages(true);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $cdc->initialize();
+            $sql->query('SET SESSION binlog_row_image=MINIMAL');
+            $sql->query("INSERT INTO {$t} (id,a,b,i1,i2) VALUES (1,'avalue',NULL,555,777),(2,'avalue2','bvalue2',NULL,NULL)");
+            $sql->query("UPDATE {$t} SET a='avalue3' WHERE id=2");
+            $sql->query("UPDATE {$t} SET i3=444,i10=9 WHERE i1=555");
+            $sql->query("UPDATE {$t} SET i10=NULL WHERE id=1");
+            $rows = self::next($cdc)->getEvents();
+            self::assertCount(2, $rows);
+            self::assertSame(777, $rows[0]->getAfter()['i2']);
+            self::assertSame('bvalue2', $rows[1]->getAfter()['b']);
+            foreach ([[2, ['a' => 'avalue3']], [1, ['i3' => 444, 'i10' => 9]], [1, ['i10' => null]]] as [$id, $values]) {
+                $event = self::next($cdc)->getEvents()[0];
+                self::assertSame(['id' => $id], $event->getBefore());
+                self::assertSame($values, $event->getAfter());
+            }
+        }, 'id INT PRIMARY KEY, a TEXT, b TEXT, i1 INT, i2 INT, i3 INT, i4 INT, i5 INT,
+            i6 INT, i7 INT, i8 INT, i9 INT, i10 INT');
     }
 
     public function testBitLiteralMembersSurviveCreateAlterAndRestart(): void

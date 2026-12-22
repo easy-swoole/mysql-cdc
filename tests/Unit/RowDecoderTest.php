@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\Checksum;
-use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\RowDecoder;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Tests\Support\RowEvents;
 use Generator;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -18,6 +18,8 @@ use PHPUnit\Framework\TestCase;
 
 final class RowDecoderTest extends TestCase
 {
+    use RowEvents;
+
     private const DDL = "CREATE TABLE fields(
         a INT PRIMARY KEY, y YEAR, b INT UNSIGNED, c TINYINT, d DECIMAL(20,5), e FLOAT, f DOUBLE, g BIT(9),
         h BINARY(5), i CHAR(100), j VARBINARY(50), k ENUM('yes','no'), l SET('x','y','z'), m TEXT, n JSON,
@@ -59,24 +61,6 @@ final class RowDecoderTest extends TestCase
             }
         }
         self::assertSame([[null, $before], [$before, $after], [$after, null]], $images);
-    }
-
-    private static function event(EventType $type, string $body): Event
-    {
-        $raw = pack('VCVVVv', 123, $type->value, 12, 19 + strlen($body), 456, 1) . $body;
-        return (new EventDecoder(Checksum::NONE))->decode($raw);
-    }
-
-    private static function map(string $types, string $metadata = '', string $optional = ''): Event
-    {
-        return self::event(EventType::TABLE_MAP, pack('Vvv', 1, 0, 1) . "\x01d\0\x01t\0"
-            . chr(strlen($types)) . $types . chr(strlen($metadata)) . $metadata
-            . str_repeat("\xff", intdiv(strlen($types) + 7, 8)) . $optional);
-    }
-
-    private static function rows(string $bytes, int $columns = 1, int $id = 1, EventType $type = EventType::WRITE_ROWS): Event
-    {
-        return self::event($type, pack('VvvvC', $id, 0, 1, 2, $columns) . $bytes);
     }
 
     #[TestWith(["\x01\x03"])]

@@ -171,9 +171,9 @@ final class XaTest extends TestCase
         self::assertNull($store->load());
     }
 
-    #[TestWith([2, 0, 'a:0:{}'])]
-    #[TestWith([1, 0, 'garbage'])]
-    #[TestWith([1, 1, 'a:3:{i:0;a:0:{}i:1;a:0:{}i:2;a:0:{}}'])]
+    #[TestWith([1, 0, 'a:3:{i:0;a:0:{}i:1;a:0:{}i:2;a:0:{}}'])]
+    #[TestWith([2, 0, 'garbage'])]
+    #[TestWith([2, 1, 'a:3:{i:0;a:0:{}i:1;a:0:{}i:2;a:0:{}}'])]
     public function testValidDigestCannotHideInvalidPayload(int $version, int $count, string $body): void
     {
         $events = self::stream();

@@ -296,6 +296,26 @@ final class SubscribeTest extends MySqlTestCase
         });
     }
 
+    /** Maxwell test_create_like、test_create_select，保留源字段名和浮点类型。 */
+    public function testMaxwellFloatFromLikeAndSelect(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $b): void {
+            $sql->query("ALTER TABLE {$a} CHANGE n flt FLOAT");
+            $sql->query("INSERT INTO {$a} VALUES (1,0.5)");
+            $cdc->initialize();
+            $sql->query("CREATE TABLE {$b} LIKE {$a}");
+            $sql->query("INSERT INTO {$b} VALUES (1,1.5)");
+            $sql->query("DROP TABLE {$b}");
+            $sql->query("CREATE TABLE {$b} SELECT * FROM {$a}");
+            self::assertTrue(self::nextTransaction($cdc)->isDdl());
+            self::assertSame(['id' => 1, 'flt' => 1.5], self::nextTransaction($cdc)->getEvents()[0]->getAfter());
+            self::assertTrue(self::nextTransaction($cdc)->isDdl());
+            $tx = self::nextTransaction($cdc);
+            self::assertTrue($tx->isDdl());
+            self::assertSame(['id' => 1, 'flt' => 0.5], $tx->getEvents()[1]->getAfter());
+        });
+    }
+
     public function testCreateSelectIncludesRowsBeforeAck(): void
     {
         $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $b): void {

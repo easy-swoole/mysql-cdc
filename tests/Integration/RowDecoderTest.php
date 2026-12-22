@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\RowDecoder;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Tests\Support\FieldCases;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\Mysqli\Protocol\Connection;
 use Generator;
@@ -31,6 +32,8 @@ final class RowDecoderTest extends MySqlTestCase
 
     public static function cases(): Generator
     {
+        yield from FieldCases::upstream();
+        yield from FieldCases::boundaries();
         yield '整数符号跨字节及极值' => [
             'a TINYINT, b TINYINT UNSIGNED, c SMALLINT, d SMALLINT UNSIGNED,
              e MEDIUMINT, f MEDIUMINT UNSIGNED, g INT, h INT UNSIGNED, i BIGINT, j BIGINT UNSIGNED',
@@ -106,14 +109,16 @@ final class RowDecoderTest extends MySqlTestCase
 
     /** 每组包含一行实际值和一行全 NULL，随后 UPDATE 和 DELETE 检查镜像边界。 */
     #[DataProvider('cases')]
-    public function testFieldImages(string $columns, string $values, array $expected): void
-    {
-        $this->runInCoroutine(function () use ($columns, $values, $expected): void {
+    public function testFieldImages(
+        string $columns, string $values, array $expected, bool $allowInvalidDates = false,
+    ): void {
+        $this->runInCoroutine(function () use ($columns, $values, $expected, $allowInvalidDates): void {
             $sql = new Connection($this->config);
             $table = 'fields_' . bin2hex(random_bytes(5));
             $sql->connect();
             try {
-                $sql->query("SET SESSION time_zone = '+00:00', sql_mode = 'STRICT_TRANS_TABLES'");
+                $mode = $allowInvalidDates ? 'STRICT_TRANS_TABLES,ALLOW_INVALID_DATES' : 'STRICT_TRANS_TABLES';
+                $sql->query("SET SESSION time_zone = '+00:00', sql_mode = '{$mode}'");
                 $sql->query("CREATE TABLE {$table} (id INT PRIMARY KEY, {$columns}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
                 $cdc = new MysqlCdc($this->config);
                 $schema = SchemaRepository::fromCheckpoint($cdc->initialize())->getTable('cdc_test', $table);

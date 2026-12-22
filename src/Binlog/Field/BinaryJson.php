@@ -36,11 +36,21 @@ final class BinaryJson
             8 => (string) $input->uint32(),
             9 => (string) unpack('P', $input->take(8))[1],
             10 => (string) $input->uint64(),
-            11 => json_encode(unpack('e', $input->take(8))[1], self::ENCODE | JSON_PRESERVE_ZERO_FRACTION),
+            11 => self::floatingPoint(unpack('e', $input->take(8))[1]),
             12 => json_encode($input->take(self::length($input)), self::ENCODE),
             15 => self::opaque($input),
             default => throw new BinlogException("未知二进制 JSON 类型：{$type}"),
         };
+    }
+
+    private static function floatingPoint(float $value): string
+    {
+        if (!is_finite($value)) {
+            throw new BinlogException('JSON 浮点数必须是有限值');
+        }
+        // %h 固定使用小数点，精度 -1 生成可往返的表示，不读取进程的 serialize_precision。
+        $number = sprintf('%.*h', -1, $value);
+        return strpbrk($number, '.e') === false ? $number . '.0' : $number;
     }
 
     private static function length(Reader $input): int

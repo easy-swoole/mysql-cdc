@@ -24,6 +24,7 @@
 
 ### 责任边界
 
+- 开发阶段只维护当前实现和当前存储格式。接口、内部逻辑及持久化格式允许直接调整，无需保留旧调用路径、兼容读取或数据迁移。恢复仍须按断点对应的历史表结构解码。
 - 调用方按公开 API 和参数类型使用组件，为每个订阅配置独立的持久化路径和复制客户端 ID。一次只运行一个消费入口。调用顺序错误、直接组合内部类、手工修改 SQLite 的结果不在兼容保证内。配置入口拒绝类型错误，不猜测配置值。
 - 业务回调必须同步完成。调用方负责下游的事务、去重、重试和异步任务生命周期。CDC 忽略返回值，不执行返回的生成器，也不等待其他协程。回调抛出异常时本笔不确认。
 - CDC 负责排他消费、校验源端历史与事件边界、按历史结构解码，并原子确认位点、结构与待决 XA。以下损坏样本用于验证故障发生后能否安全停止，组件不修补损坏的数据。
@@ -217,7 +218,7 @@ flowchart LR
     B --> D["采集或重置 · S01、S11、S14、S16"]
     B --> E["文件、摘要或心跳 · S02、S07、S14、S28、S30、S40、S41"]
     A -->|字段和值| F{"核对行"}
-    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44、S45、S46"]
+    F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44、S45、S46、S47 至 S50"]
     F --> H["缺列或 NULL · S05、S13、S31"]
     A -->|回滚交付| R["状态、过滤和重试 · S21 至 S25、S34、S36"]
     A -->|QUERY| Q["对象归属与语句分类 · S26、S27、S32、S33、S35、S38"]
@@ -249,7 +250,7 @@ flowchart LR
 
 ### 验证进度
 
-以 `ad35060` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
+以 `534500f` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
 
 | 场景 | 现有证据 | 下一次验证 |
 |---|---|---|
@@ -271,6 +272,8 @@ flowchart LR
 | S42 至 S44 | 离线验证通过，覆盖连续改名、10 万行事务、混合事务重试、XA 重启及切换镜像策略 | 实机对照源端列序、建表写入的日志边界和 XA 准备段 |
 | S45 | 两版本实机验证 latin1、utf8mb4 和 binary，覆盖 ALTER、断点恢复与重新采集 | 增加编码时须证明能唯一还原成员字节 |
 | S46 | 两版本、两种元数据模式通过，含位字面量、DDL 回放、重启和重新采集 | 其他字符集的位字面量仍需逐一核对源端字节 |
+| S47、S50 | 低精度配置下离线及四组实机验证通过，含改列、重启、XA 提交及回滚 | 其他 PHP 小版本继续核对浮点格式 |
+| S48、S49 | 字段边界、上游场景和两份真实事件集合通过，详见[记录](#field-results) | 增加真实字段样本时保留输入、源端字节及 PHP 预期值 |
 
 ### 已建立的恢复与字段用例
 
@@ -319,7 +322,7 @@ flowchart LR
 
 <a id="review-cases"></a>
 
-### 新增验收 · S25 至 S46
+### 新增验收 · S25 至 S50
 
 这些编号未计入首轮实测。S25 见 [RollbackTest](tests/Unit/RollbackTest.php)，S26、S27、S32、S33 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)，S28 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [HistoryTest](tests/Integration/HistoryTest.php)，S29 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php)，S30 见 [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)，S31 见 [RowDecoderTest](tests/Unit/RowDecoderTest.php) 和 [SubscribeTest](tests/Integration/SubscribeTest.php)，S34、S35 见 [QueryRoutingTest](tests/Unit/QueryRoutingTest.php)，S37 见 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。S33、S35、S36、S38 的源端回归见 [SourceQueryTest](tests/Integration/SourceQueryTest.php)。S37、S45、S46 的字典、转换和重启见 [HistoryTest](tests/Integration/HistoryTest.php)。S39 见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php)、[StartupTest](tests/Integration/StartupTest.php) 和 [XaTest](tests/Integration/XaTest.php)。S40、S41 见 [ContinuityTest](tests/Unit/ContinuityTest.php)，S42 至 S44 见 [DdlDeliveryTest](tests/Unit/DdlDeliveryTest.php)、[SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) 和 [BinaryMemberTest](tests/Unit/BinaryMemberTest.php)。示例里的事件名省略了与判断无关的头部和控制事件。
 
@@ -616,11 +619,77 @@ INSERT INTO bits VALUES (1,1,3);
 - 从建表前的 P0 读到 DDL，确认后重启，再读取 INSERT。MINIMAL 和 FULL 的具名行都应与源表相同。重新采集与 DDL 演进的成员、顺序相同。另测超过 64 位的成员、字符集转换及 ALTER 修改成员。
 - 成员使用 MySQL 的 `text_string` 语法。字符集引导符、N 前缀、相邻字符串拼接不能直接套用 DEFAULT 的规则。已识别的目标 DDL 解析失败仍停止，保留原断点。
 
+<a id="field-regression"></a>
+
+#### S47　浮点值在解码、暂存和恢复后保持一致
+
+在独立测试进程或测试结束后还原配置，分别设 `serialize_precision=-1、14、6`。组件运行期间不得改变 PHP 配置。以同一个二进制 DOUBLE `1.2345678901234567` 为例，旧实现配置为 14 时 JSON 和 XA 恢复值均缩短为 `1.2345678901235`。
+
+- JSON DOUBLE 必须生成合法数字，读回后与解码出的双精度数逐位一致。`1.0`、`-0.0` 保留浮点形式，JSON 整数和定点数沿用原有表示。非有限值停止解码。
+- 普通事务与两阶段 XA 对相同 FLOAT、DOUBLE 镜像给出相同的 PHP float。按 IEEE 754 字节比较正负零、极小值和高精度小数。仅要求保留源端实际存入的精度。前后镜像分别校验，SQL NULL 及缺列保持原样。
+- XA 载荷使用当前格式 v2。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
+
+#### S48　字段宽度与位图边界
+
+| 输入 | 断言 |
+|---|---|
+| DECIMAL(p,s)，p 从 1 至 65，s 从 0 至 min(p,30)，共 1,580 组 | 正、负、零均按声明保留小数位。整数和小数部分分别按九位分组，后续字段不串位 |
+| BIT(1..64)，有符号和无符号整数 | 最高位、全 1 和零按位宽解码，超过 PHP_INT_MAX 返回十进制字符串 |
+| VARCHAR、VARBINARY 的最大字节数为 254、255、256、257，TEXT、BLOB 实际值跨 255 和 65,535 | 以字节确定前缀宽度，包含 NUL 的值逐字节相等，空串与 NULL 分开 |
+| ENUM 255、256 个成员，SET 8、9、16、17、24、25、32、33、64 个成员 | 检查零值、首尾成员和跨字节组合，SET 按声明顺序输出 |
+| 7、8、9、15、16、17、64、65、257 列 | 完整与稀疏 UPDATE 各自按出现的列计 NULL 位，下一行重新开始。缺列不生成键 |
+| TIME、DATETIME、TIMESTAMP 的 0 至 6 位小数 | 负数借位、微秒、尾零、时间上下界和零日期不进位、不丢位 |
+
+#### S49　上游字段用例
+
+按已有 DDL 样本的提交固定 [Maxwell](https://github.com/zendesk/maxwell/tree/ee01abdf6463f1eeb887df60e72166bf6d6ede2c/src/test/resources/sql/json) 与 [Canal](https://github.com/alibaba/canal/blob/89ce385dd94a8d48bf5916ed914b8be67da2e172/dbsync/src/test/java/com/taobao/tddl/dbsync/binlog/JsonConversion_Json_ValueTest.java)。保留来源名和输入意图，以本 RFC 的 PHP 类型、字节和时间语义验收。Java 对象接口、输出插件和业务过滤不参与字段断言。
+
+- 混合字符集以源端 HEX 对照，二进制定长补零，复合空间对象保留 SRID 和完整 WKB。空 SET 返回空字符串，SQL NULL 返回 null。
+- JSON 检查转义键、大容器中的 3,000 个小数组、嵌套值和偏移边界。执行 JSON_SET 后按完整行镜像验证更新前后的文本。局部 JSON 事件仍不支持。
+- 对 MySQL 8 实际拒绝的输入，区分离线构造值与源端可生成的事件。不能以改写后的样本代替原输入宣称实测通过。
+
+**样本对应关系。** [字段数据集](tests/Support/FieldCases.php) 按上游测试名组织。可在多个列上并列验证的独立输入合并在同一行，保留变更顺序的场景按事务单独执行。Java 浮点到 SQL 的字符串格式不参与断言，整数溢出按 PHP 类型约定判断。Maxwell 的空 JSON 输入在本组件按损坏报文处理，只有有效的 JSON null 才解为文本 `null`。
+
+| 来源 | 核对项与入口 |
+|---|---|
+| [Maxwell ColumnDefTest](https://github.com/zendesk/maxwell/blob/ee01abdf6463f1eeb887df60e72166bf6d6ede2c/src/test/java/com/zendesk/maxwell/schema/columndef/ColumnDefTest.java) | 有符号和无符号、不同编码、浮点、日期、微秒、BIT、二进制 JSON 对象。见 [FieldBoundaryTest](tests/Unit/FieldBoundaryTest.php)、[BinaryJsonTest](tests/Unit/BinaryJsonTest.php) 与 [UpstreamFieldTest](tests/Unit/UpstreamFieldTest.php) |
+| Maxwell `test_bit`、`test_bignum`、`test_enum`、`test_set`、`test_blob` | BIT(8/16/24/64)、整数上限、枚举成员、空集合及二进制填充 |
+| Maxwell `test_charsets`、`test_ucs2`、`test_latin1`、`test_column_case`、`test_case_insensitive` | 多字符集原始字节和列名大小写。库表大小写配置另测 |
+| Maxwell `test_time`、`test_invalid_time`、`test_zero_created_at`、`test_json`、`test_gis` | 早期年份、部分零日期、JSON 列保持不变的 UPDATE、空间集合。空间字段额外检查 SRID 4326 |
+| Maxwell `test_minimal`、`test_1j`、`test_create_like`、`test_create_select` | [HistoryTest](tests/Integration/HistoryTest.php) 验证稀疏更新及新增、删除列，[SubscribeTest](tests/Integration/SubscribeTest.php) 验证 LIKE 和查询建表后的 FLOAT 行值 |
+| Canal `JsonConversion_Json_ValueTest`、[BaseLogFetcherTest](https://github.com/alibaba/canal/blob/89ce385dd94a8d48bf5916ed914b8be67da2e172/dbsync/src/test/java/com/taobao/tddl/dbsync/binlog/BaseLogFetcherTest.java) | 正则表达式键、嵌套小数组、越界长度、跨多行读取 UPDATE 两侧。上游超长参数按容器声明超过实际字节构造。外层四字节偏移由离线样本强制指定，实机容器布局由 MySQL 选择 |
+
+[8.0 MINIMAL](tests/fixtures/binlog/upstream-80-minimal.json) 和 [8.4 FULL](tests/fixtures/binlog/upstream-84-full.json) 分别保存 20 组真实报文。每组按顺序保存三对 TABLE_MAP 和 ROWS，含 CRC32，值为完整事件的十六进制。每次插入一行实际值、一行主键外全 NULL，再改主键并删除。实机从字典加载结构，离线使用同一列定义重建结构，断言两条路径的结果。文件仅含隔离测试表的合成数据。
+
+#### S50　字段生命周期
+
+同一混合行依次通过直接解码、普通订阅、字段改名及重排后的恢复、XA PREPARE 后重新打开 SQLite 再 COMMIT 或 ROLLBACK。核对键名、顺序、PHP 类型、值、事务状态与确认位置。准备段不提前交付，终态确认后待决数为 0。源端按 MySQL 8.0、8.4 各运行 MINIMAL 和 FULL 元数据，保留可离线复用的真实事件样本。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
 
-### 本轮验证
+<a id="field-results"></a>
+
+### 本轮字段验证
+
+基线 `534500f` 加当前工作区。PHP 8.5.11、PHPUnit 10.5.67，单元测试 **2,719 项、14,354 次断言通过**。本轮新增 S47 至 S50 共 4 项，4 项通过。计分限于上述样本。配置 `serialize_precision=6`、`precision=5` 另跑 219 项离线测试、2,375 次断言通过。独立 Docker 恢复套件 2 项、54 次断言通过，包含待决 XA 跨文件恢复和进程强杀重启。
+
+| MySQL | GTID | 元数据 | 集成用例 / 断言 | 低精度配置字段复测 | S12 万行回放 | V09 宽表与大字段 |
+|---|---|---|---:|---:|---:|---:|
+| 8.0.46 | OFF | MINIMAL | 1,665 / 48,704 | 91 / 664 | 163.7 ms | 284.5 ms |
+| 8.0.46 | OFF | FULL | 1,665 / 48,704 | 91 / 664 | 151.5 ms | 274.6 ms |
+| 8.4.13 | ON | MINIMAL | 1,665 / 48,705 | 91 / 664 | 159.8 ms | 286.9 ms |
+| 8.4.13 | ON | FULL | 1,665 / 48,705 | 91 / 664 | 153.8 ms | 287.4 ms |
+
+每组使用 ROW、CRC32、完整行镜像，部分镜像用例另设写入会话。低精度复测使用同样的两个 PHP 参数，与完整套件重叠。每组 S12 通过 10,108 次断言。[V09](tests/Workload/FieldVolumeTest.php) 通过 1,014 次断言，均交付 11 笔、1,001 行，PHP 进程峰值约 22 MiB。耗时包含订阅连接、历史检查、断言和 SQLite 确认，取自本机 Docker 单次执行，仅作回归参考。
+
+- S47 的 `1.2345678901234567` 在三种配置下均精确往返。[FloatPrecisionTest](tests/Unit/FloatPrecisionTest.php) 另核对负零、非正规数、接近上限的值和部分镜像。旧版待决载荷报 `INVALID_XA`。
+- S48 对 1,580 种 DECIMAL 定义分别写入正、负和零，合计 4,740 个值，按批次建表。BIT(1..64)、257 列宽表和时间上下界均在两版本实际写入。九组完整和稀疏 UPDATE 位图组合单独做离线验证。
+- S49 离线回放 40 组共 240 个真实事件。两版 MySQL 中 gbk、big5、ujis 样本的 HEX 依次为 `8165`、`B9CFA7CEBD58`、`B2CF`。3,000 个小数组的 JSON 通过实机读写和人工指定外层大数组格式的离线测试。
+- S50 在订阅起点后改名并移动 DOUBLE 列、执行 JSON_SET，再按标记事务停在已准备分支之后。重开后 COMMIT 和 ROLLBACK 均交付原始前后值，待决数为 0，确认位置等于终态结束位点。
+
+### 534500f 验证
 
 基线 `ad35060` 加本轮工作区变更。PHP 8.5.11、PHPUnit 10.5.67，单元套件 **2,578 项、12,267 次断言通过**。两个隔离的 Docker 实例均为 ROW、完整行镜像和 CRC32。每次切换元数据后重新连接，同一套集成测试按配置分别计数。
 
@@ -719,6 +788,7 @@ V07 按代码路径推导，严格检查从每行一次变为每个 ROWS 事件�
 | V06 Group Replication 兼容性 | 在隔离 MGR 集群采集 100 张表，分别在普通写入、视图切换时记录 P0 至 P1 的完整事件类型及位置 | 当前策略遇到窗口白名单外事件时拒绝发布，旧快照和待决 XA 不变。采集到真实样本后再评估哪些事件可安全接受 | 成员角色、源 UUID、是否实际出现 TRANSACTION_CONTEXT、VIEW_CHANGE、IGNORABLE、首次拒绝位置 |
 | V07 行解码 | 同一笔 10 万行，按 100、1,000、10,000 个 WRITE_ROWS 事件拆分，主键为 1 至 100000 | 各交付一次，校验所有行的顺序与值。严格模式按事件检查列集合，UPDATE 分别检查两侧，NULL 位图仍逐行处理 | 事件数、耗时、峰值内存，分开记录校验次数的推导与实测 |
 | V08 高频确认 | 10 万笔单行事务，复用一个本地写连接。另测 DDL 交替、确认失败及重开 | 每次成功仅推进一笔，旧位点冲突仍报错。无结构更新的 UPDATE 按写连接复用，重开后重新准备 | 成功确认次数、预处理次数、耗时和吞吐，区分本地确认和端到端 |
+| V09 宽表与大字段 | 257 列，10 笔各 100 行，交替写入 NULL 和整数。另写一笔末列含 1 MiB 二进制值的事务 | 顺序交付 11 笔、1,001 行，逐列检查名称、值、NULL 和末列字节，最终位点等于最后一个事务结束位置 | 从 RESUME 到确认的耗时、PHP 峰值，记录元数据模式 |
 
 ### V01 的计量口径
 
@@ -737,7 +807,7 @@ V07 按代码路径推导，严格检查从每行一次变为每个 ROWS 事件�
 
 ### 集中验证入口
 
-先审查状态转换和失败路径。方案稳定或需要规模验证时再运行以下命令。常规套件不包含独立 Docker 和回放目录。V01 至 V08 需要各自的测试准备。以下命令仅覆盖现有用例，新增的目标行为需补齐对应断言并单独记录结果。
+先审查状态转换和失败路径。方案稳定或需要规模验证时再运行以下命令。常规套件不包含独立 Docker 和回放目录。V01 至 V09 需要各自的测试准备。以下命令仅覆盖现有用例，新增的目标行为需补齐对应断言并单独记录结果。
 
 ```sh
 # 离线解析、事务边界和 SQLite
@@ -747,12 +817,19 @@ vendor/bin/phpunit --testsuite unit --filter 'Canal/|Maxwell/'
 # V07、V08。本地构造 10 万行，使用临时 SQLite
 php -d memory_limit=384M vendor/bin/phpunit tests/Workload/RowStreamTest.php
 
+# S47 至 S49。强制低精度配置复查字段和 XA
+php -d serialize_precision=6 -d precision=5 vendor/bin/phpunit --testsuite unit \
+  --filter 'FieldBoundaryTest|UpstreamFieldTest|FloatPrecisionTest|RowDecoderTest|BinaryJsonTest|XaTest|BinaryMemberTest'
+
 # 独立创建、重置、重启和销毁测试容器，不使用外部 CDC_TEST_PORT
 vendor/bin/phpunit tests/Docker/RecoveryTest.php
 
 # 预设 CDC_TEST_PORT、CDC_TEST_PASSWORD，需要验证 CA 时另设 CDC_TEST_CA_FILE
 vendor/bin/phpunit --testsuite integration
+php -d serialize_precision=6 -d precision=5 vendor/bin/phpunit --testsuite integration \
+  --filter 'RowDecoderTest|MixedFieldsAcross|testMaxwell'
 vendor/bin/phpunit tests/Workload/ReplayTest.php
+vendor/bin/phpunit tests/Workload/FieldVolumeTest.php
 
 # 单独复现 S01、S03、S05、S11 或 S13
 vendor/bin/phpunit tests/Integration/HistoryTest.php
