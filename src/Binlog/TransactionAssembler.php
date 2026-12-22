@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\EventType as ChangeType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionLimits;
 use EasySwoole\MysqlCdc\TransactionStatus;
 
 /** @internal 每条复制流独占。只保留当前事务，不在语句结束或心跳时交付。 */
@@ -26,12 +27,35 @@ final class TransactionAssembler
     /** @var list<ChangeEvent> */
     private array $changes = [];
 
-    public function __construct(private readonly string $serverUuid)
+    public function __construct(private readonly string $serverUuid, private readonly ?TransactionLimits $limits = null)
     {
     }
 
-    public function add(Event $event, TableMap $map, Table $table, ?array $before, ?array $after): void
+    /** 在应用 DDL 或展开行之前按连续物理位置检查。心跳不占日志空间。 */
+    public function checkSize(Event $event, string $file): void
     {
+        if ($this->limits === null || $event->type->isHeartbeat()) {
+            return;
+        }
+        if ($this->start !== null) {
+            $this->limits->checkBytes($file, $this->start, $this->gtid, $event->nextPosition);
+            return;
+        }
+        switch ($event->type) {
+            case EventType::GTID:
+            case EventType::GTID_TAGGED:
+                $this->limits->checkBytes($file, self::position($event), $event->data->identifier(), $event->nextPosition);
+                break;
+            case EventType::ANONYMOUS_GTID:
+            case EventType::QUERY:
+                $this->limits->checkBytes($file, self::position($event), null, $event->nextPosition);
+                break;
+        }
+    }
+
+    public function add(Event $event, TableMap $map, Table $table, ?array $before, ?array $after, string $file): void
+    {
+        $this->limits?->checkEvents($file, $this->start, $this->gtid, count($this->changes) + 1);
         $type = match ($event->type) {
             EventType::WRITE_ROWS => ChangeType::INSERT,
             EventType::UPDATE_ROWS => ChangeType::UPDATE,
@@ -75,6 +99,7 @@ final class TransactionAssembler
                 ? TransactionStatus::ROLLED_BACK : TransactionStatus::COMMITTED);
         }
         if ($query instanceof ChangeEvent) {
+            $this->limits?->checkEvents($file, $this->start, $this->gtid, count($this->changes) + 1);
             $this->changes[] = $query;
             $this->ddlEvents[] = $query;
         }

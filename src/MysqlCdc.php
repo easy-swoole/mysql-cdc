@@ -18,6 +18,7 @@ use Throwable;
 class MysqlCdc
 {
     private bool $running = false;
+    private ?SubscriptionMonitor $monitor = null;
     private ?SubscriptionSession $subscription = null;
 
     public function __construct(protected Config $config)
@@ -27,6 +28,12 @@ class MysqlCdc
     public function getConfig(): Config
     {
         return $this->config;
+    }
+
+    /** 只返回本实例的运行态，不连接 MySQL 或读取 SQLite。 */
+    public function getState(): SubscriptionState
+    {
+        return $this->monitor?->snapshot($this->subscription?->isStopping() ?? false) ?? new SubscriptionState();
     }
 
     /** 只读本地已提交的断点，不连接源端，也不创建订阅。 */
@@ -139,20 +146,22 @@ class MysqlCdc
         $store = new CheckpointStore($config->getSqlitePath());
         $lock = $this->acquire($store);
         try {
-            $retry = $onDisconnect === null ? null : new SubscriptionRetry($mode);
+            $this->monitor = new SubscriptionMonitor();
+            $retry = new SubscriptionRetry($mode, $this->monitor);
             do {
                 $session = $this->subscription = new SubscriptionSession(
                     $config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
-                    $config->getCheckpointBatchSize(), $config->getCheckpointInterval(),
+                    $config->getCheckpointBatchSize(), $config->getCheckpointInterval(), $this->monitor,
+                    TransactionLimits::fromConfig($config),
                 );
                 try {
-                    foreach (self::stream($config, $serverId, $store, $retry?->mode() ?? $mode, $session, $retry)
+                    foreach (self::stream($config, $serverId, $store, $retry->mode(), $session, $retry)
                         as [$snapshot, $events]) {
                         $session->run($snapshot, $events, $store, $callback, $onMissingXa);
                     }
                     return;
                 } catch (Throwable $error) {
-                    if ($retry === null) {
+                    if ($onDisconnect === null) {
                         throw $error;
                     }
                     unset($snapshot, $events);
@@ -164,6 +173,7 @@ class MysqlCdc
             } while (true);
         } finally {
             $this->subscription = null;
+            $this->monitor = null;
             $this->release($lock);
         }
     }
@@ -205,9 +215,9 @@ class MysqlCdc
         $history = $subscription?->history ?? new BinlogHistory();
         $replica = clone $config;
         $replica->setDatabase('');
-        $connection = new ReplicationConnection($replica);
+        $connection = new ReplicationConnection($replica, retry: $retry);
         try {
-            $heartbeat = $subscription === null ? 30.0 : 1.0;
+            $heartbeat = $subscription === null ? 30.0 : $config->subscriptionHeartbeat();
             $events = null;
             $openStream = static function (string $uuid, string $file, int $position) use (
                 $connection, $serverId, $heartbeat, &$events,

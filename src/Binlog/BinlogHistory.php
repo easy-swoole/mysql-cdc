@@ -75,8 +75,13 @@ final class BinlogHistory
                 }
                 continue;
             }
-            if ($event === null || $event->type === EventType::ROTATE) {
-                throw self::mismatch($file, $start);
+            if ($event === null) {
+                // 有限扫描提前结束不证明网络断开，不能把缺失历史当成重连信号。
+                throw new CheckpointException(CheckpointError::HISTORY_MISMATCH,
+                    "校验 {$file}:{$end} 前复制流提前结束，最后物理位置 {$position}");
+            }
+            if ($event->type === EventType::ROTATE) {
+                throw self::mismatch($file, $end);
             }
             self::checkPosition($event, $file, $position);
             if ($format === null) {

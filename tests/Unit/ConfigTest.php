@@ -15,6 +15,8 @@ final class ConfigTest extends TestCase
 {
     #[TestWith([['checkpointBatchSize' => '10']])]
     #[TestWith([['checkpointInterval' => null]])]
+    #[TestWith([['maxTransactionEvents' => '1']])]
+    #[TestWith([['maxTransactionBytes' => null]])]
     #[TestWith([['serverId' => '1']])]
     #[TestWith([['sqlitePath' => null]])]
     #[TestWith([['allowPartialRowImages' => 'true']])]
@@ -24,6 +26,39 @@ final class ConfigTest extends TestCase
     {
         $this->expectException(TypeError::class);
         new Config($options);
+    }
+
+    #[TestWith(['maxTransactionEvents'])]
+    #[TestWith(['maxTransactionBytes'])]
+    public function testTransactionLimits(string $key): void
+    {
+        $config = new Config();
+        $get = 'get' . ucfirst($key);
+        $set = 'set' . ucfirst($key);
+        self::assertSame(0, $config->$get());
+        $config->$set(100);
+        self::assertSame(100, $config->$get());
+        $config->restore([$key => 0]);
+        self::assertSame(0, $config->$get());
+        try {
+            $config->$set(-1);
+            self::fail();
+        } catch (InvalidArgumentException $error) {
+            self::assertStringContainsString($key, $error->getMessage());
+        }
+        $this->expectException(InvalidArgumentException::class);
+        new Config([$key => -1]);
+    }
+
+    public function testBatchHeartbeat(): void
+    {
+        $config = new Config(['checkpointInterval' => 20]);
+        self::assertSame(1.0, $config->subscriptionHeartbeat());
+        $config->setCheckpointBatchSize(3);
+        foreach ([20 => 0.1, 200 => 0.2, 5000 => 1.0] as $ms => $expected) {
+            $config->setCheckpointInterval($ms);
+            self::assertSame($expected, $config->subscriptionHeartbeat());
+        }
     }
 
     public function testCheckpointPolicy(): void

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Storage;
 
+use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
@@ -13,6 +14,7 @@ use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionLimits;
 use PDO;
 use PDOException;
 use PDOStatement;
@@ -20,10 +22,10 @@ use PDOStatement;
 /** @internal 一个 SQLite 文件对应一个订阅。写操作由调用方持有订阅锁。 */
 final class CheckpointStore
 {
-    private const SCHEMA_VERSION = 5;
+    private const SCHEMA_VERSION = 6;
     private const JSON = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
     private const UPDATE_POSITION = 'UPDATE cdc_checkpoint SET binlog_file = ?, binlog_position = ?,
-        updated_at = ?, event_timestamp = ?, history_digest = ?';
+        updated_at = ?, event_timestamp = ?, history_digest = ?, last_gtid = ?';
     private const WHERE_POSITION = ' WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?';
     private ?PDO $writer = null;
     private bool $staging = false;
@@ -99,7 +101,7 @@ final class CheckpointStore
             $this->write(function (PDO $db) use ($old, $next): void {
                 $header = $db->query('SELECT schema_json FROM candidate.cdc_checkpoint WHERE id = 1')->fetchColumn();
                 $this->updatePosition($db, $old->serverUuid, $old->file, $old->position, $next->file, $next->position,
-                    $next->eventTimestamp, $next->historyDigest, $header, $next->updatedAt);
+                    $next->eventTimestamp, $next->historyDigest, $next->lastGtid, $header, $next->updatedAt);
                 $db->exec('DELETE FROM main.cdc_schema');
                 $db->exec('INSERT INTO main.cdc_schema SELECT * FROM candidate.cdc_schema ORDER BY rowid');
                 $db->exec('DELETE FROM main.cdc_xa_transaction WHERE xid IN (SELECT xid FROM candidate.removed)');
@@ -170,7 +172,7 @@ final class CheckpointStore
             $checkpoint = new Checkpoint(
                 $row['server_uuid'], $row['db_name'], $row['binlog_file'], $row['binlog_position'],
                 $tables, $metadata, $schema['lowerCaseTableNames'],
-                $row['created_at'], $row['updated_at'], $row['event_timestamp'], $row['history_digest'] ?? null,
+                $row['created_at'], $row['updated_at'], $row['event_timestamp'], $row['history_digest'] ?? null, $row['last_gtid'],
             );
         } catch (PDOException $error) {
             throw $this->storageError($error);
@@ -237,21 +239,22 @@ final class CheckpointStore
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 event_timestamp INTEGER,
-                history_digest TEXT
+                history_digest TEXT,
+                last_gtid TEXT
             )');
             $db->exec('CREATE TABLE cdc_schema (
                 table_name TEXT PRIMARY KEY NOT NULL,
                 definition TEXT NOT NULL
             )');
             $statement = $db->prepare("INSERT INTO cdc_checkpoint
-                (id, server_uuid, db_name, binlog_file, binlog_position, schema_json, created_at, updated_at, event_timestamp, history_digest)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                (id, server_uuid, db_name, binlog_file, binlog_position, schema_json, created_at, updated_at, event_timestamp, history_digest, last_gtid)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             $metadata = $checkpoint->schemaMetadata;
             unset($metadata['tables']);
             $statement->execute([
                 $checkpoint->serverUuid, $checkpoint->database, $checkpoint->file, $checkpoint->position,
                 self::header($checkpoint->lowerCaseTableNames, count($checkpoint->tables), $metadata),
-                $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp, $checkpoint->historyDigest,
+                $checkpoint->createdAt, $checkpoint->updatedAt, $checkpoint->eventTimestamp, $checkpoint->historyDigest, $checkpoint->lastGtid,
             ]);
             foreach ($checkpoint->tables as $name => $columns) {
                 self::saveTable($db, (string) $name, $columns, $checkpoint->schemaMetadata['tables'][$name]);
@@ -265,7 +268,7 @@ final class CheckpointStore
     {
         $updated = new Checkpoint(
             $old->serverUuid, $old->database, $old->file, $old->position, $fresh->tables, $fresh->schemaMetadata,
-            $old->lowerCaseTableNames, $old->createdAt, time(), $old->eventTimestamp, $old->historyDigest,
+            $old->lowerCaseTableNames, $old->createdAt, time(), $old->eventTimestamp, $old->historyDigest, $old->lastGtid,
         );
         self::validate($updated);
         $this->write(function (PDO $db) use ($updated): void {
@@ -276,7 +279,7 @@ final class CheckpointStore
             }
             unset($metadata['tables']);
             $this->updatePosition($db, $updated->serverUuid, $updated->file, $updated->position,
-                $updated->file, $updated->position, $updated->eventTimestamp, $updated->historyDigest,
+                $updated->file, $updated->position, $updated->eventTimestamp, $updated->historyDigest, $updated->lastGtid,
                 self::header($updated->lowerCaseTableNames, count($updated->tables), $metadata), $updated->updatedAt);
         });
         return $updated;
@@ -309,11 +312,11 @@ final class CheckpointStore
     }
 
     /** 在回调之前取出准备段，回调期间不持有 SQLite 写事务。 */
-    public function restoreXa(Transaction $end): Transaction
+    public function restoreXa(Transaction $end, ?TransactionLimits $limits = null): Transaction
     {
         try {
             $db = $this->writer ??= $this->open(false);
-            return XaStore::restore($db, $end, $this->staging);
+            return XaStore::restore($db, $end, $this->staging, $limits);
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }
@@ -347,27 +350,30 @@ final class CheckpointStore
                 $metadata = self::header($caseMode, $count, $metadata);
             }
             $this->updatePosition($db, $transaction->getServerUuid(), $file, $position,
-                $transaction->getBinlogFile(), $transaction->getEndPosition(), $transaction->getTimestamp(), $digest, $metadata);
+                $transaction->getBinlogFile(), $transaction->getEndPosition(), $transaction->getTimestamp(), $digest,
+                $transaction->getGtid(), $metadata);
         });
     }
 
     /** 无结构或待决分支变化时，批次、轮转和批准跳过的结束段共用此路径。 */
     public function advancePosition(
         string $uuid, string $file, int $position, string $newFile, int $newPosition, ?int $timestamp, string $digest,
+        ?string $lastGtid = null,
     ): void {
-        $this->write(function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest): void {
-            $this->updatePosition($db, $uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest);
+        $this->write(function (PDO $db) use ($uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest, $lastGtid): void {
+            $this->updatePosition($db, $uuid, $file, $position, $newFile, $newPosition, $timestamp, $digest, $lastGtid);
         });
     }
 
     /** 始终以最后一次实际落盘的位点校验写入，允许合并多个完整事务。 */
     private function updatePosition(
         PDO $db, string $uuid, string $file, int $position,
-        string $newFile, int $newPosition, ?int $timestamp, string $digest, ?string $metadata = null,
+        string $newFile, int $newPosition, ?int $timestamp, string $digest, ?string $lastGtid,
+        ?string $metadata = null,
         ?int $updatedAt = null,
     ): void {
         self::validateDigest($digest);
-        $args = [$newFile, $newPosition, $updatedAt ?? time(), $timestamp, $digest];
+        $args = [$newFile, $newPosition, $updatedAt ?? time(), $timestamp, $digest, $lastGtid];
         if ($metadata === null) {
             $update = $this->positionUpdate ??= $db->prepare(self::UPDATE_POSITION . self::WHERE_POSITION);
         } else {
@@ -412,6 +418,13 @@ final class CheckpointStore
     private static function validate(Checkpoint $checkpoint): StartupSnapshot
     {
         self::validateDigest($checkpoint->historyDigest);
+        if ($checkpoint->lastGtid !== null) {
+            try {
+                GtidIdentifier::parse($checkpoint->lastGtid);
+            } catch (\InvalidArgumentException $error) {
+                throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点 GTID 无效', $error);
+            }
+        }
         $definitions = $checkpoint->schemaMetadata['tables'] ?? null;
         if (!is_array($definitions) || count($definitions) !== count($checkpoint->tables)) {
             throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点的列清单和表定义不一致');

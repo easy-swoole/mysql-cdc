@@ -13,6 +13,7 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
@@ -173,16 +174,29 @@ final class RecoveryTest extends MySqlTestCase
         $cdc->subscribe(function (Transaction $tx) use ($sql, $cdc, &$seen, &$ends): void {
             $key = $tx->getEvents()[0]->getAfter()['id'];
             $seen[] = $key;
+            $state = $cdc->getState();
+            self::assertSame(SubscriptionStatus::PROCESSING, $state->getStatus());
+            self::assertSame(count($seen) > 5 ? 1 : 0, $state->getReconnectCount());
+            self::assertSame(0, $state->getReconnectAttempts());
+            self::assertNotNull($state->getLastEventTime());
             $ends[$key] = $tx->getEndPosition();
             if (count($seen) === 5) {
                 self::killDump($sql);
             }
             if ($key === 6) {
                 $cdc->stop();
+                self::assertSame(SubscriptionStatus::STOPPING, $cdc->getState()->getStatus());
             }
         }, onDisconnect: function (DisconnectEvent $event) use ($cdc, $sql, &$ends, &$faults): bool {
             $faults[] = [$event->getAttempts(), $event->getPhase()];
             self::assertCount(1, $faults, $event->getException()->getMessage());
+            $state = $cdc->getState();
+            self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
+            self::assertSame(0, $state->getPendingTransactionCount());
+            self::assertSame(1, $state->getReconnectAttempts());
+            self::assertSame(0, $state->getReconnectCount());
+            self::assertEquals($state->getProcessedPosition(), $state->getDurablePosition());
+            self::assertSame($ends[3], $state->getDurablePosition()->position);
             self::assertSame($ends[3], $cdc->getCheckpoint()->position);
             foreach ([$cdc, new MysqlCdc($this->config)] as $other) {
                 try {
@@ -197,6 +211,7 @@ final class RecoveryTest extends MySqlTestCase
             return true;
         });
         self::assertSame([[1, DisconnectPhase::SUBSCRIBE]], $faults);
+        self::assertSame(SubscriptionStatus::IDLE, $cdc->getState()->getStatus());
         self::assertSame([1, 2, 3, 4, 5, 4, 5, 6], $seen);
         self::assertSame($ends[6], $cdc->initialize(StartupMode::RESUME)->position);
     }

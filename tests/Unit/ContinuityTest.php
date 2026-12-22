@@ -229,6 +229,22 @@ final class ContinuityTest extends SubscriptionTestCase
         return self::event(EventType::STOP, '', $this->initial->position + 19);
     }
 
+    public function testPrematureEofIsNotEvidenceOfDisconnect(): void
+    {
+        $stream = (function () {
+            yield $this->events[12];
+            yield $this->events[13];
+        })();
+        try {
+            BinlogHistory::prefix($stream, 'binlog.000003', 126, 157, 1);
+            self::fail();
+        } catch (CheckpointException $e) {
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $e->reason);
+            self::assertStringContainsString('157', $e->getMessage());
+            self::assertStringContainsString('126', $e->getMessage());
+        }
+    }
+
     public function testContinuousRotationsKeepLastCompletedHeader(): void
     {
         $rotate = self::event(EventType::ROTATE, pack('P', 4) . 'binlog.000004', 126 + 19 + 8 + 13);

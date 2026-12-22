@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
+use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\StartupMode;
@@ -66,6 +67,7 @@ final class SubscribeTest extends MySqlTestCase
         self::assertSame($transaction->getBinlogFile(), $saved->file);
         self::assertSame($transaction->getEndPosition(), $saved->position);
         self::assertSame($transaction->getTimestamp(), $saved->eventTimestamp);
+        self::assertSame($transaction->getGtid(), $saved->lastGtid);
         return $transaction;
     }
 
@@ -124,6 +126,54 @@ final class SubscribeTest extends MySqlTestCase
         });
     }
 
+    public function testLimitRejectsSeekAndSubscribeButAllowsReadOnlyStreams(): void
+    {
+        $this->config->setMaxTransactionEvents(2);
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
+            if ($sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需要 GTID');
+            }
+            self::assertNull($cdc->initialize()->lastGtid);
+            $start = $cdc->reset();
+            self::assertNull($start->lastGtid);
+            $sql->query("INSERT INTO {$a} VALUES (1,1),(2,2),(3,3)");
+            $sql->query("INSERT INTO {$a} VALUES (4,4)");
+            $groups = [];
+            foreach ($cdc->events(StartupMode::RESUME) as $event) {
+                if ($event->data instanceof \EasySwoole\MysqlCdc\Binlog\Data\Gtid) {
+                    $groups[] = $event->data->identifier();
+                    if (count($groups) === 2) {
+                        break;
+                    }
+                }
+            }
+            $count = 0;
+            foreach ($cdc->rows(StartupMode::RESUME) as $row) {
+                if (++$count === 4) {
+                    break;
+                }
+            }
+            self::assertSame(4, $count);
+            foreach ([
+                static fn() => $cdc->seekToGtid($groups[1]),
+                static fn() => $cdc->subscribe(static fn() => self::fail('禁止部分交付'),
+                    onDisconnect: static fn() => self::fail('超限不能重连')),
+            ] as $run) {
+                try {
+                    $run();
+                    self::fail('应拒绝超限事务');
+                } catch (TransactionLimitException $error) {
+                    self::assertSame($groups[0], $error->gtid);
+                    self::assertSame(3, $error->actual);
+                    self::assertEquals($start, $cdc->getCheckpoint());
+                }
+            }
+            $this->config->setMaxTransactionEvents(3);
+            self::assertSame($groups[0], $cdc->seekToGtid($groups[1])->lastGtid);
+            self::assertSame($groups[1], self::nextTransaction($cdc)->getGtid());
+        });
+    }
+
     public function testSeekInOlderFileWithMultipleRotations(): void
     {
         $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
@@ -144,11 +194,11 @@ final class SubscribeTest extends MySqlTestCase
                     }
                 }
             }
-            $cdc->seekToGtid($groups[2]);
+            self::assertSame($groups[1], $cdc->seekToGtid($groups[2])->lastGtid);
             $third = self::nextTransaction($cdc);
             self::assertSame($groups[2], $third->getGtid());
             self::assertSame(3, $third->getEvents()[0]->getAfter()['id']);
-            $cdc->reset(afterGtid: $groups[3]);
+            self::assertSame($groups[3], $cdc->reset(afterGtid: $groups[3])->lastGtid);
             self::assertSame($groups[4], self::nextTransaction($cdc)->getGtid());
         });
     }

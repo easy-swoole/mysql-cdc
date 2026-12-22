@@ -24,6 +24,8 @@ final class SubscriptionSession
         private readonly bool $checkCascades = false,
         private readonly int $batchSize = 1,
         private readonly int $intervalMs = 1000,
+        private readonly ?SubscriptionMonitor $monitor = null,
+        private readonly ?TransactionLimits $limits = null,
     ) {
         $this->history = new BinlogHistory();
     }
@@ -40,26 +42,31 @@ final class SubscriptionSession
 
     /**
      * @param iterable<Event> $events
-     * @return int|null 最后完整事务的时间，供跳转发布使用
+     * @return CheckpointTracker 最后完整事务的进度，供跳转发布使用
      */
     public function run(
         Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa = null,
-    ): ?int {
+    ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
-        if ($this->stopping) {
-            return $checkpoint->eventTimestamp;
-        }
         $tracker = new CheckpointTracker($checkpoint, $store, $this->batchSize, $this->intervalMs);
+        if ($this->stopping) {
+            return $tracker;
+        }
+        if ($this->monitor !== null) {
+            $this->monitor->tracker = $tracker;
+        }
         $history = $this->history;
         $stream = $history->track($checkpoint, $events);
         $decoder = new SchemaDecoder($snapshot, $this->checkCascades);
-        foreach ($decoder->stream($stream, $this->allowPartialRowImages) as $item) {
+        foreach ($decoder->stream($stream, $this->allowPartialRowImages, $this->limits) as $item) {
             if ($this->stopping) {
                 break;
             }
             if ($history->file !== $tracker->file()) {
                 if ($history->headerEnd === null) {
+                    // 尚未确认新文件头，只能刷新已冻结的旧文件边界。
+                    $tracker->flushIfDue();
                     continue;
                 }
                 $tracker->rotate($history->file, $history->headerEnd, $history->headerDigest);
@@ -69,8 +76,15 @@ final class SubscriptionSession
                 $tracker->flushIfDue();
                 continue;
             }
+            if ($this->monitor !== null) {
+                $this->monitor->status = SubscriptionStatus::PROCESSING;
+            }
             $delivered = $this->deliver($item, $store, $callback, $onMissingXa);
             $tracker->record($delivered ?? $item, $history->digest, $delivered === null);
+            if ($this->monitor !== null) {
+                $this->monitor->transactionTime = time();
+                $this->monitor->status = SubscriptionStatus::SUBSCRIBING;
+            }
             unset($delivered, $item);
             if ($this->stopping) {
                 break;
@@ -78,7 +92,7 @@ final class SubscriptionSession
         }
         // 仅正常结束或停止时刷新。异常必须保留原断点，不能在 finally 中补写。
         $tracker->flush();
-        return $tracker->timestamp();
+        return $tracker;
     }
 
     private function deliver(
@@ -86,7 +100,7 @@ final class SubscriptionSession
     ): ?Transaction {
         if ($tx->xaPhase?->usesPreparedBranch()) {
             try {
-                $tx = $store->restoreXa($tx);
+                $tx = $store->restoreXa($tx, $this->limits);
             } catch (CheckpointException $error) {
                 if ($error->reason !== CheckpointError::XA_NOT_FOUND || $onMissingXa === null || $onMissingXa($tx) !== true) {
                     throw $error;

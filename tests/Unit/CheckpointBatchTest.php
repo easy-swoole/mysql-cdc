@@ -11,7 +11,9 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
@@ -33,6 +35,30 @@ final class CheckpointBatchTest extends SubscriptionTestCase
     private function row(int $id, string $end = 'COMMIT'): array
     {
         return [$this->query('BEGIN'), ...$this->insert('t', $id), $this->query($end)];
+    }
+
+    public function testStateShowsOnlyFinishedGroupsAndDoesNotFlush(): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $session = new SubscriptionSession(batchSize: 2, monitor: $monitor);
+        $rows = $this->row(1);
+        $first = $this->position;
+        array_push($rows, ...$this->row(2));
+        $second = $this->position;
+        $states = [];
+        $session->run($this->start, [...$rows, ...$this->row(3)], $this->store,
+            static function () use (&$states, $monitor): void {
+                $states[] = $monitor->snapshot();
+            });
+        self::assertNull($states[0]->getLastTransactionTime());
+        self::assertNotNull($states[1]->getLastTransactionTime());
+        foreach ([$this->start->position, $first, $second] as $i => $pos) {
+            self::assertSame(SubscriptionStatus::PROCESSING, $states[$i]->getStatus());
+            self::assertSame($pos, $states[$i]->getProcessedPosition()->position);
+            self::assertSame($i === 2 ? $second : $this->start->position, $states[$i]->getDurablePosition()->position);
+            self::assertSame($i % 2, $states[$i]->getPendingTransactionCount());
+        }
+        self::assertSame([$this->start->position, $second, $this->position], $this->writes());
     }
 
     public function testDefaultCommitsAfterEverySuccessfulCallback(): void
@@ -281,6 +307,98 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         self::assertSame([], $this->store->pendingXa());
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testWaitingHeaderStillFlushesOldFile(bool $empty): void
+    {
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $decoder = new EventDecoder(Checksum::CRC32);
+        $format = $decoder->decode(hex2bin($lines[13]));
+        $set = $decoder->decode(hex2bin($lines[14]));
+        $stream = (function () use ($empty, $format, $set) {
+            $events = $empty ? [$this->query()] : $this->row(1);
+            $digest = $this->start->historyDigest;
+            foreach ($events as $event) {
+                $digest = BinlogHistory::extend($digest, $event);
+                yield $event;
+            }
+            $end = $this->position;
+            yield $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2');
+            yield $format;
+            usleep($empty ? 1020000 : 30000);
+            yield self::event(EventType::HEARTBEAT, 'log.2', 999);
+            $old = $this->store->load();
+            self::assertSame([self::FILE, $end, $digest], [$old->file, $old->position, $old->historyDigest]);
+            yield $set;
+            self::assertSame([$this->start->position, $end, 157], $this->writes());
+        })();
+        (new SubscriptionSession(batchSize: 10, intervalMs: 20))->run($this->start, $stream, $this->store, null);
+        self::assertSame('log.2', $this->store->load()->file);
+    }
+
+    private function gtid(int $number): \EasySwoole\MysqlCdc\Binlog\Event
+    {
+        return $this->nextEvent(EventType::GTID, "\0" . str_repeat("\xaa", 16) . pack('P', $number));
+    }
+
+    public function testTaggedBatchAndAnonymousGroup(): void
+    {
+        $lines = file(__DIR__ . '/../fixtures/binlog/xa84-tagged.hex', FILE_IGNORE_NEW_LINES);
+        $stream = (function () use ($lines) {
+            foreach ([6, 12] as $i) {
+                $gtid = $this->nextEvent(EventType::GTID_TAGGED, substr(hex2bin($lines[$i]), 19));
+                yield $gtid;
+                yield from $this->row($i);
+                self::assertSame($i === 6 ? null : $gtid->data->identifier(), $this->store->load()->lastGtid);
+            }
+            self::assertStringEndsWith(':order_1:2', $this->store->load()->lastGtid);
+            yield $this->nextEvent(EventType::ANONYMOUS_GTID, str_repeat("\0", 25));
+            yield from $this->row(3);
+        })();
+        (new SubscriptionSession(batchSize: 2))->run($this->start, $stream, $this->store, null);
+        self::assertNull($this->store->load()->lastGtid);
+    }
+
+    public function testPhysicalGroupGtidSurvivesXaRestoreAndSchemaRefresh(): void
+    {
+        $groups = [
+            100 => $this->prepare(...),
+            101 => fn() => $this->row(101),
+            102 => fn() => [$this->query('XA COMMIT ' . self::XA)],
+            103 => fn() => [$this->query('XA ROLLBACK ' . self::XA)],
+            104 => fn() => [$this->query('BEGIN'), $this->query('COMMIT')],
+            105 => fn() => [$this->query('ALTER TABLE t ADD INDEX k(id)')],
+            106 => fn() => $this->row(106, 'ROLLBACK'),
+        ];
+        foreach ($groups as $number => $make) {
+            $gtid = $this->gtid($number);
+            $this->session->run($this->store->load(), [$gtid, ...$make()], $this->store, null,
+                static fn() => $number === 103);
+            $saved = $this->store->load();
+            self::assertSame($gtid->data->identifier(), $saved->lastGtid);
+            if ($number === 101) {
+                $this->store->refreshSchema($saved, $this->start);
+                self::assertSame($saved->lastGtid, $this->store->load()->lastGtid);
+            }
+        }
+        self::assertSame([], $this->store->pendingXa());
+    }
+
+    public function testFailedSqliteWritePreservesGtidAndPosition(): void
+    {
+        $this->session->run($this->start, [$this->gtid(1), ...$this->row(1)], $this->store, null);
+        $before = $this->store->load();
+        $db = new PDO('sqlite:' . $this->store->path);
+        $db->exec("CREATE TRIGGER reject AFTER UPDATE ON cdc_checkpoint BEGIN SELECT RAISE(ABORT,'fail'); END");
+        try {
+            $this->session->run($before, [$this->gtid(2), ...$this->row(2)], $this->store, null);
+            self::fail();
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
+            self::assertEquals($before, $this->store->load());
+        }
+    }
+
     public function testRotationMergesProgressAndResetsBatch(): void
     {
         $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
@@ -288,12 +406,14 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $format = $decoder->decode(hex2bin($lines[13]));
         $set = $decoder->decode(hex2bin($lines[14]));
         $stream = (function () use ($format, $set) {
+            yield $gtid = $this->gtid(200);
             yield from $this->row(1);
             yield $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2');
             yield $format;
             self::assertSame([$this->start->position], $this->writes());
             yield $set;
             $saved = $this->store->load();
+            self::assertSame($gtid->data->identifier(), $saved->lastGtid);
             self::assertSame(['log.2', 157, 123], [$saved->file, $saved->position, $saved->eventTimestamp]);
             self::assertSame(BinlogHistory::extend(BinlogHistory::extend(null, $format), $set), $saved->historyDigest);
             $this->position = $saved->position;

@@ -16,6 +16,7 @@ final class CheckpointTracker
     private int $durable;
     private int $processed;
     private ?int $timestamp;
+    private ?string $lastGtid;
     private ?string $pendingDigest = null;
     private int $emptyCount = 0;
     private int $businessCount = 0;
@@ -34,11 +35,32 @@ final class CheckpointTracker
         $this->file = $start->file;
         $this->durable = $this->processed = $start->position;
         $this->timestamp = $start->eventTimestamp;
+        $this->lastGtid = $start->lastGtid;
     }
 
     public function file(): string
     {
         return $this->file;
+    }
+
+    public function durablePosition(): BinlogPosition
+    {
+        return new BinlogPosition($this->file, $this->durable);
+    }
+
+    public function processedPosition(): BinlogPosition
+    {
+        return new BinlogPosition($this->file, $this->processed);
+    }
+
+    public function pendingCount(): int
+    {
+        return $this->businessCount + $this->emptyCount;
+    }
+
+    public function lastGtid(): ?string
+    {
+        return $this->lastGtid;
     }
 
     public function timestamp(): ?int
@@ -50,6 +72,7 @@ final class CheckpointTracker
     public function record(Transaction $tx, string $digest, bool $missingXa = false): void
     {
         $this->timestamp = $tx->getTimestamp();
+        $this->lastGtid = $tx->getGtid();
         $this->processed = $tx->getEndPosition();
         if ($missingXa) {
             $this->savePosition($this->file, $this->processed, $digest);
@@ -60,7 +83,7 @@ final class CheckpointTracker
             $this->committed($this->file, $this->processed);
             return;
         }
-        // 跳转只发布验证过的目标边界，普通事务仅需保留末笔时间。
+        // 跳转只发布验证过的目标边界，普通事务仅需保留末笔时间及标识。
         if ($this->store->isStaging()) {
             return;
         }
@@ -104,7 +127,8 @@ final class CheckpointTracker
 
     private function savePosition(string $file, int $position, string $digest): void
     {
-        $this->store->advancePosition($this->uuid, $this->file, $this->durable, $file, $position, $this->timestamp, $digest);
+        $this->store->advancePosition($this->uuid, $this->file, $this->durable, $file, $position,
+            $this->timestamp, $digest, $this->lastGtid);
         $this->committed($file, $position);
     }
 

@@ -16,7 +16,9 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\SubscriptionRetry;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
@@ -33,11 +35,13 @@ use function Swoole\Coroutine\run;
 final class SubscriptionRetryTest extends SubscriptionTestCase
 {
     private SubscriptionRetry $retry;
+    private SubscriptionMonitor $monitor;
 
     protected function setUp(): void
     {
         parent::setUp();
-        $this->retry = new SubscriptionRetry(StartupMode::AUTO);
+        $this->monitor = new SubscriptionMonitor();
+        $this->retry = new SubscriptionRetry(StartupMode::AUTO, $this->monitor);
     }
 
     /** 在输入流内抛出，业务回调和解析器的异常不经过这里。 */
@@ -65,11 +69,15 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $prefix = [$decoder->decode(hex2bin($lines[12])), $decoder->decode(hex2bin($lines[13]))];
         $progress = $heartbeat ? self::event(EventType::HEARTBEAT, 'log.1', 800) : $this->query();
         $seen = [];
-        $again = static function (DisconnectEvent $event) use (&$seen): bool {
+        $again = function (DisconnectEvent $event) use (&$seen): bool {
+            $state = $this->monitor->snapshot();
+            self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
+            self::assertSame(count($seen), $state->getReconnectCount());
+            self::assertSame($event->getAttempts(), $state->getReconnectAttempts());
             $seen[] = [$event->getAttempts(), $event->getPhase()];
             return true;
         };
-        $connect = new BootstrapException('启动失败', 0, new MySqlException('MySQL connect failed: refused', 61));
+        $connect = $this->connectFailure(new MySqlException('MySQL connect failed: refused', 61));
         $this->retry->retry($this->interrupt($connect), $this->session, $again);
         $this->retry->retry($this->interrupt(new TimeoutException('MySQL query timed out')), $this->session, $again);
         $this->retry->retry($this->interrupt(new ReplicationEndedException(), $prefix), $this->session, $again);
@@ -92,7 +100,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
                 return $answer;
             });
             self::fail();
-        } catch (TimeoutException $error) {
+        } catch (MySqlException $error) {
             self::assertSame($fault, $error);
             self::assertSame($fault, $seen);
         }
@@ -126,6 +134,67 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }
     }
 
+    private function connectFailure(Throwable $cause, bool $worker = false): BootstrapException
+    {
+        try {
+            SubscriptionRetry::connect($this->retry, static fn() => throw $cause, $worker);
+            self::fail();
+        } catch (MySqlException $error) {
+            return new BootstrapException('启动失败', 0, $error);
+        }
+    }
+
+    public function testDisconnectClassificationUsesOperationNotMessage(): void
+    {
+        $main = $this->connectFailure(new MySqlException('shutdown', 1053));
+        $worker = $this->connectFailure(new MySqlException('shutdown', 1053), true);
+        $seen = [];
+        $again = function (DisconnectEvent $event) use (&$seen): bool {
+            $state = $this->monitor->snapshot();
+            self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
+            self::assertSame(count($seen), $state->getReconnectCount());
+            self::assertSame($event->getAttempts(), $state->getReconnectAttempts());
+            $seen[] = $event->getPhase();
+            return true;
+        };
+        foreach ([$worker, $main, $this->connectFailure(new MySqlException('full', 1040)),
+            $this->connectFailure(new TimeoutException('deadline')), new MySqlException('shutdown', 1053),
+            new MySqlException('killed', 3169)] as $fault) {
+            $this->retry->retry($this->interrupt($fault), $this->session, $again);
+        }
+        self::assertSame([...array_fill(0, 4, DisconnectPhase::CONNECT), DisconnectPhase::INITIALIZE,
+            DisconnectPhase::INITIALIZE], $seen);
+        foreach ([1040, 1317] as $code) {
+            $this->assertUnrecognized($this->interrupt(new MySqlException('MySQL query failed: interrupted', $code)));
+        }
+        $this->assertUnrecognized($this->connectFailure(new MySqlException('credentials', 1045)));
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $format = (new EventDecoder(Checksum::CRC32))->decode(hex2bin($lines[13]));
+        foreach ([1317, 3169] as $code) {
+            $error = $this->interrupt(new RuntimeException('replication', $code), [$format]);
+            $this->retry->retry($error, $this->session, $again);
+            self::assertSame(DisconnectPhase::SUBSCRIBE, end($seen));
+        }
+        $this->assertUnrecognized($this->interrupt(new RuntimeException('replication', 1040), [$format]));
+    }
+
+    #[TestWith([1040])]
+    #[TestWith([1053])]
+    public function testReplicationHandshakeUsesConnectPhase(int $code): void
+    {
+        $cause = new RuntimeException('handshake', $code);
+        try {
+            SubscriptionRetry::connect($this->retry, static fn() => throw $cause);
+            self::fail();
+        } catch (RuntimeException $error) {
+            self::assertSame($cause, $error);
+            $this->retry->retry($this->interrupt($error), $this->session, static function (DisconnectEvent $event): bool {
+                self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
+                return true;
+            });
+        }
+    }
+
     public function testNonTransportErrorsNeverAsk(): void
     {
         foreach ([
@@ -150,17 +219,19 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }
     }
 
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function testUserNetworkErrorsAreNotSourceFailures(bool $missing): void
+    #[TestWith([false, 0])]
+    #[TestWith([true, 0])]
+    #[TestWith([false, 1317])]
+    #[TestWith([true, 1053])]
+    public function testUserNetworkErrorsAreNotSourceFailures(bool $missing, int $code): void
     {
-        $fault = new TimeoutException('MySQL replication timed out');
+        $fault = $code ? new MySqlException('shutdown', $code) : new TimeoutException('MySQL replication timed out');
         $throw = static fn() => throw $fault;
         $input = [$this->query($missing ? "XA ROLLBACK X'61',X'',1" : 'CREATE TABLE t (id INT)')];
         try {
             $this->session->run($this->initial, $this->retry->watch($input), $this->store, $throw, $throw);
             self::fail();
-        } catch (TimeoutException $error) {
+        } catch (MySqlException $error) {
             self::assertSame($fault, $error);
             $this->assertUnrecognized($error);
         }
@@ -245,17 +316,40 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         });
     }
 
+    public function testConnectionAndHeartbeatState(): void
+    {
+        SubscriptionRetry::connect($this->retry, function (): void {
+            self::assertSame(SubscriptionStatus::CONNECTING, $this->monitor->snapshot()->getStatus());
+        });
+        self::assertSame(SubscriptionStatus::INITIALIZING, $this->monitor->snapshot()->getStatus());
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $format = (new EventDecoder(Checksum::CRC32))->decode(hex2bin($lines[13]));
+        iterator_to_array($this->retry->watch([$format, self::event(EventType::HEARTBEAT, 'log.1', 157)]));
+        $state = $this->monitor->snapshot();
+        self::assertSame(SubscriptionStatus::SUBSCRIBING, $state->getStatus());
+        self::assertNotNull($state->getLastHeartbeatTime());
+        self::assertNull($state->getLastEventTime());
+        self::assertNull($state->getLastTransactionTime());
+        self::assertSame(0, $state->getPendingTransactionCount());
+    }
+
     public function testExternalStopDuringBackoff(): void
     {
         $this->offline(static function (MysqlCdc $cdc): void {
+            $idle = $cdc->getState();
+            self::assertSame(SubscriptionStatus::IDLE, $idle->getStatus());
+            self::assertNull($idle->getDurablePosition());
             $calls = 0;
             $cdc->subscribe(static fn() => self::fail(), onDisconnect: static function () use ($cdc, &$calls): bool {
+                self::assertSame(SubscriptionStatus::RECONNECTING, $cdc->getState()->getStatus());
                 self::assertSame(1, ++$calls);
                 Timer::after(2, $cdc->stop(...));
                 Coroutine::sleep(0.02);
+                self::assertSame(SubscriptionStatus::STOPPING, $cdc->getState()->getStatus());
                 return true;
             });
             self::assertSame(1, $calls);
+            self::assertEquals($idle, $cdc->getState());
         });
     }
 

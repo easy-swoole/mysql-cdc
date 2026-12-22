@@ -92,8 +92,8 @@ final class SeekTest extends SubscriptionTestCase
                 }
             })();
             $session = new SubscriptionSession();
-            $timestamp = $session->run($base, $rows, $stage, null);
-            self::assertSame(123, $timestamp);
+            $progress = $session->run($base, $rows, $stage, null);
+            self::assertSame(123, $progress->timestamp());
             self::assertSame(0, $db->query('SELECT COUNT(*) FROM updates')->fetchColumn());
             $this->position = $base->position;
             $ddl = $this->query('CREATE TABLE u (v INT)');
@@ -103,7 +103,7 @@ final class SeekTest extends SubscriptionTestCase
             $events = [$ddl, ...$prepare, $end, $this->query('BEGIN'), ...$this->insert('t', 2)];
             $last = $this->query('COMMIT');
             $events[] = (new EventDecoder(Checksum::NONE))->decode(pack('V', 456) . substr($last->raw, 4));
-            self::assertSame(456, (new SubscriptionSession())->run($base, $events, $stage, null));
+            self::assertSame(456, (new SubscriptionSession())->run($base, $events, $stage, null)->timestamp());
             self::assertSame([$ddl->nextPosition, $prepared, $end->nextPosition],
                 $db->query('SELECT pos FROM updates ORDER BY rowid')->fetchAll(PDO::FETCH_COLUMN));
             self::assertArrayHasKey('u', $stage->load()->tables);

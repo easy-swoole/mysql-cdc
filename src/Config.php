@@ -20,6 +20,10 @@ class Config extends MysqliConfig
     /** 首笔待确认普通业务事务的刷新间隔，单位毫秒。 */
     protected int $checkpointInterval = 1000;
 
+    /** 单组业务事件数和物理日志字节上限，0 表示不限制。 */
+    protected int $maxTransactionEvents = 0;
+    protected int $maxTransactionBytes = 0;
+
     /** 允许订阅交付缺少部分列的行镜像。 */
     protected bool $allowPartialRowImages = false;
 
@@ -36,6 +40,12 @@ class Config extends MysqliConfig
         $this->checkpointBatchSize = self::positive('checkpointBatchSize', $size);
     }
 
+    /** @internal 空闲时由复制心跳检查批次期限，逐笔模式保留原周期。 */
+    public function subscriptionHeartbeat(): float
+    {
+        return $this->checkpointBatchSize === 1 ? 1.0 : min(1.0, max(0.1, $this->checkpointInterval / 1000));
+    }
+
     public function getCheckpointInterval(): int
     {
         return $this->checkpointInterval;
@@ -50,6 +60,34 @@ class Config extends MysqliConfig
     {
         if ($value < 1) {
             throw new \InvalidArgumentException("{$name} 必须为正整数");
+        }
+        return $value;
+    }
+
+    public function getMaxTransactionEvents(): int
+    {
+        return $this->maxTransactionEvents;
+    }
+
+    public function setMaxTransactionEvents(int $events): void
+    {
+        $this->maxTransactionEvents = self::limit('maxTransactionEvents', $events);
+    }
+
+    public function getMaxTransactionBytes(): int
+    {
+        return $this->maxTransactionBytes;
+    }
+
+    public function setMaxTransactionBytes(int $bytes): void
+    {
+        $this->maxTransactionBytes = self::limit('maxTransactionBytes', $bytes);
+    }
+
+    private static function limit(string $name, int $value): int
+    {
+        if ($value < 0) {
+            throw new \InvalidArgumentException("{$name} 必须为非负整数");
         }
         return $value;
     }
@@ -85,6 +123,11 @@ class Config extends MysqliConfig
         foreach (['checkpointBatchSize', 'checkpointInterval'] as $key) {
             if (array_key_exists($key, $data)) {
                 self::positive($key, $data[$key]);
+            }
+        }
+        foreach (['maxTransactionEvents', 'maxTransactionBytes'] as $key) {
+            if (array_key_exists($key, $data)) {
+                self::limit($key, $data[$key]);
             }
         }
         foreach (['allowPartialRowImages', 'checkCascadingForeignKeys'] as $key) {

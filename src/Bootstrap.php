@@ -37,10 +37,12 @@ final class Bootstrap
         }
         if ($snapshot !== null) {
             // 已见旧断点，即使本次建连失败也绝不能退回首次 AUTO。
-            $retry?->checkpointSeen();
+            $retry?->checkpointSeen($snapshot->checkpoint);
         }
-        $result = self::start($config, $store, $snapshot, $history, $openStream);
-        $retry?->checkpointSeen();
+        $result = self::start($config, $store, $snapshot, $history, $openStream, retry: $retry);
+        if ($snapshot === null) {
+            $retry?->checkpointSeen($result->checkpoint);
+        }
         return $result;
     }
 
@@ -58,6 +60,7 @@ final class Bootstrap
     private static function start(
         Config $config, CheckpointStore $store, ?StartupSnapshot $snapshot, ?BinlogHistory $history,
         ?Closure $openStream = null, bool $replace = false, bool $refresh = false, ?GtidIdentifier $afterGtid = null,
+        ?SubscriptionRetry $retry = null,
     ): StartupSnapshot {
         if ($config->getDatabase() === '') {
             throw new \InvalidArgumentException('请指定订阅的 database');
@@ -72,7 +75,7 @@ final class Bootstrap
         }
         $connection = new Connection($config);
         try {
-            $connection->connect();
+            SubscriptionRetry::connect($retry, $connection->connect(...));
             $source = self::source($connection, $config);
             if ($config->getServerId() === (int) $source['source_id']) {
                 throw new \InvalidArgumentException('复制客户端 serverId 不能与源库相同');
@@ -123,10 +126,10 @@ final class Bootstrap
                 }
             }
             $reader = new SchemaSnapshotReader($connection->query(...),
-                static function (Closure $read) use ($config, $source): void {
+                static function (Closure $read) use ($config, $source, $retry): void {
                     $worker = new Connection(clone $config);
                     try {
-                        $worker->connect();
+                        SubscriptionRetry::connect($retry, $worker->connect(...), worker: true);
                         self::checkWorkerSource($source, self::source($worker, $config));
                         $worker->query(self::SNAPSHOT_SESSION);
                         $read($worker->query(...));
@@ -143,7 +146,7 @@ final class Bootstrap
             if ($afterGtid !== null) {
                 $checkpoint = new Checkpoint(
                     $source['uuid'], $source['db_name'], $boundary->file, $boundary->end, $tables, $metadata,
-                    $lowerCaseTableNames, historyDigest: $boundary->afterDigest,
+                    $lowerCaseTableNames, historyDigest: $boundary->afterDigest, lastGtid: (string) $afterGtid,
                 );
                 // 查找上限 H 不变，E 至 P1 只用最新清单判断相邻文件和旧文件最终长度。
                 self::verifyReset($connection, $scanner, $checkpoint, $logs[array_key_last($logs)], $file, $position, $end);
@@ -151,7 +154,7 @@ final class Bootstrap
                 // 有并发写入时临时连接必须读到 P1，正式连接仍从 P0 重放窗口内的事务。
                 $digest = $position === $end && $openStream !== null
                     ? $openStream($source['uuid'], $file, $position)
-                    : (new ReplicationConnection($config))->inspect($source['uuid'], $file, $position, $end);
+                    : (new ReplicationConnection($config, retry: $retry))->inspect($source['uuid'], $file, $position, $end);
                 $checkpoint = new Checkpoint(
                     $source['uuid'], $source['db_name'], $file, $position, $tables, $metadata, $lowerCaseTableNames,
                     historyDigest: $digest,

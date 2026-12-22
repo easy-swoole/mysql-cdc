@@ -11,6 +11,7 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionLimits;
 use PDO;
 
 /** @internal 与位点共用 SQLite 连接和事务。仅保存待决分支，每张涉及的表保留一份当时的结构。 */
@@ -28,6 +29,7 @@ final class XaStore
             prepare_gtid TEXT,
             binlog_file TEXT NOT NULL,
             binlog_position INTEGER NOT NULL,
+            binlog_start INTEGER NOT NULL,
             payload BLOB NOT NULL
         )');
     }
@@ -90,13 +92,15 @@ final class XaStore
         $payload = serialize([$tables, $statements, $rows]);
         unset($tables, $statements, $rows, $sqlIds);
         $insert = $db->prepare('INSERT INTO cdc_xa_transaction
-            (xid, prepare_gtid, binlog_file, binlog_position, payload) VALUES (?, ?, ?, ?, ?) ON CONFLICT(xid) DO NOTHING');
+            (xid, prepare_gtid, binlog_file, binlog_position, binlog_start, payload)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(xid) DO NOTHING');
         $insert->bindValue(1, $tx->getXaId());
         $insert->bindValue(2, $tx->getGtid());
         $insert->bindValue(3, $tx->getBinlogFile());
         $insert->bindValue(4, $tx->getEndPosition(), PDO::PARAM_INT);
         $digest = self::digest($tx->getXaId(), $tx->getGtid(), $header, $payload);
-        $insert->bindValue(5, $header . $digest . $payload, PDO::PARAM_LOB);
+        $insert->bindValue(5, $tx->getStartPosition(), PDO::PARAM_INT);
+        $insert->bindValue(6, $header . $digest . $payload, PDO::PARAM_LOB);
         unset($payload);
         $insert->execute();
         if ($insert->rowCount() !== 1) {
@@ -127,11 +131,11 @@ final class XaStore
         return unpack('Cversion/Nprepared_at/Nevent_count', $header);
     }
 
-    public static function restore(PDO $db, Transaction $end, bool $staging = false): Transaction
+    private static function select(PDO $db, Transaction $end, bool $staging, string $columns): array
     {
-        $sql = 'SELECT prepare_gtid, payload FROM cdc_xa_transaction WHERE xid = :xid';
+        $sql = "SELECT {$columns} FROM cdc_xa_transaction WHERE xid = :xid";
         if ($staging) {
-            $sql .= ' UNION ALL SELECT prepare_gtid, payload FROM inherited_xa WHERE xid = :xid';
+            $sql .= " UNION ALL SELECT {$columns} FROM inherited_xa WHERE xid = :xid";
         }
         $select = $db->prepare($sql);
         $select->execute(['xid' => $end->getXaId()]);
@@ -140,12 +144,28 @@ final class XaStore
             throw new CheckpointException(CheckpointError::XA_NOT_FOUND,
                 "缺少 XA PREPARE {$end->getXaId()}，可能早于订阅起点或待决记录已丢失");
         }
+        return $record;
+    }
+
+    public static function restore(
+        PDO $db, Transaction $end, bool $staging = false, ?TransactionLimits $limits = null,
+    ): Transaction {
+        if ($limits !== null) {
+            // 重启后限额可能已收紧。先读固定长度头部，超限时不把完整载荷取回 PHP。
+            $size = self::HEADER_SIZE;
+            $meta = self::select($db, $end, $staging, "prepare_gtid, binlog_file, binlog_start, binlog_position,
+                substr(payload, 1, {$size}) AS header");
+            $limits->checkBytes($meta['binlog_file'], $meta['binlog_start'], $meta['prepare_gtid'], $meta['binlog_position']);
+            $limits->checkEvents($meta['binlog_file'], $meta['binlog_start'], $meta['prepare_gtid'],
+                self::header($meta['header'])['event_count']);
+        }
+        $record = self::select($db, $end, $staging, 'prepare_gtid, payload');
         $gtid = $record['prepare_gtid'];
         $header = substr($record['payload'], 0, self::HEADER_SIZE);
         $info = self::header($header);
         $digest = substr($record['payload'], self::HEADER_SIZE, self::DIGEST_SIZE);
         $payload = substr($record['payload'], self::HEADER_SIZE + self::DIGEST_SIZE);
-        unset($record, $select);
+        unset($record);
         if (!hash_equals($digest, self::digest($end->getXaId(), $gtid, $header, $payload))) {
             throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段校验失败');
         }

@@ -18,7 +18,8 @@ final class GtidSeek
     public static function run(
         Config $config, CheckpointStore $store, SubscriptionLock $lock, GtidIdentifier $gtid, ?callable $onMissingXa,
     ): Checkpoint {
-        $session = new SubscriptionSession($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys());
+        $session = new SubscriptionSession($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
+            limits: TransactionLimits::fromConfig($config));
         $snapshot = Bootstrap::initialize($config, $store, StartupMode::RESUME, $session->history);
         $old = $snapshot->checkpoint;
         $scanner = new BinlogScanner($config, $old->serverUuid);
@@ -36,13 +37,13 @@ final class GtidSeek
         try {
             $stage->stage($old, $store->path);
             $events = $scanner->range($old, $target->file, $target->end, DecodeMode::FULL, $target->start);
-            $timestamp = $session->run($snapshot, $target->before($events, $session->history), $stage, null, $onMissingXa);
+            $progress = $session->run($snapshot, $target->before($events, $session->history), $stage, null, $onMissingXa);
             $candidate = $stage->load();
             $stage->close();
             // FORMAT_DESCRIPTION 和 PREVIOUS_GTIDS 也占用物理位置，最后一笔事务不一定紧邻目标。
             $next = new Checkpoint($old->serverUuid, $old->database, $target->file, $target->start,
                 $candidate->tables, $candidate->schemaMetadata, $old->lowerCaseTableNames,
-                $old->createdAt, time(), $timestamp, $target->beforeDigest);
+                $old->createdAt, time(), $progress->timestamp(), $target->beforeDigest, $progress->lastGtid());
             $store->publish($old, $next, $path);
             return $next;
         } finally {

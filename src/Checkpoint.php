@@ -28,6 +28,8 @@ final class Checkpoint
         public readonly ?int $eventTimestamp = null,
         /** 当前文件至断点的事件链摘要，文件起点 4 由格式描述标识。 */
         public readonly ?string $historyDigest = null,
+        /** 最近确认的日志组标识，仅供诊断。匿名事务或未知起点为 null。 */
+        public readonly ?string $lastGtid = null,
     ) {
         $this->createdAt = $createdAt ?? time();
         $this->updatedAt = $updatedAt ?? $this->createdAt;

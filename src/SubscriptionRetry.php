@@ -13,15 +13,40 @@ use EasySwoole\Mysqli\Exception\TimeoutException;
 use Generator;
 use RuntimeException;
 use Throwable;
+use WeakMap;
 
 /** @internal 只在源端访问边界登记故障，不能把下游抛出的同类异常当成断线。 */
 final class SubscriptionRetry
 {
-    private int $attempts = 0;
+    /** @var WeakMap<Throwable, bool> 并发工作连接按异常对象归因，不共享当前阶段标志。 */
+    private WeakMap $connectFailures;
     private ?DisconnectEvent $failure = null;
 
-    public function __construct(private StartupMode $mode)
+    public function __construct(
+        private StartupMode $mode, private readonly SubscriptionMonitor $monitor = new SubscriptionMonitor(),
+    ) {
+        $this->connectFailures = new WeakMap();
+    }
+
+    public static function connect(?self $retry, callable $connect, bool $worker = false): void
     {
+        if ($retry === null) {
+            $connect();
+            return;
+        }
+        if (!$worker) {
+            $retry->monitor->status = SubscriptionStatus::CONNECTING;
+        }
+        try {
+            $connect();
+        } catch (Throwable $error) {
+            $retry->connectFailures[$error] = true;
+            throw $error;
+        } finally {
+            if (!$worker) {
+                $retry->monitor->status = SubscriptionStatus::INITIALIZING;
+            }
+        }
     }
 
     public function mode(): StartupMode
@@ -29,9 +54,10 @@ final class SubscriptionRetry
         return $this->mode;
     }
 
-    public function checkpointSeen(): void
+    public function checkpointSeen(Checkpoint $checkpoint): void
     {
         $this->mode = StartupMode::RESUME;
+        $this->monitor->durable = new BinlogPosition($checkpoint->file, $checkpoint->position);
     }
 
     /** @param iterable<Event> $events 正式复制流，起始轮转和格式描述由前缀检查重放。 */
@@ -41,11 +67,16 @@ final class SubscriptionRetry
         try {
             foreach ($events as $event) {
                 if ($phase === DisconnectPhase::SUBSCRIBE) {
-                    if ($this->attempts && ($event->type->isHeartbeat() || $event->nextPosition > 0)) {
-                        $this->attempts = 0;
+                    if ($event->type->isHeartbeat()) {
+                        $this->monitor->heartbeatTime = time();
+                        $this->monitor->attempts = 0;
+                    } elseif ($event->nextPosition > 0) {
+                        $this->monitor->eventTime = time();
+                        $this->monitor->attempts = 0;
                     }
                 } elseif ($event->type === EventType::FORMAT_DESCRIPTION) {
                     $phase = DisconnectPhase::SUBSCRIBE;
+                    $this->monitor->status = SubscriptionStatus::SUBSCRIBING;
                 }
                 yield $event;
             }
@@ -59,9 +90,12 @@ final class SubscriptionRetry
     {
         $cause = $error instanceof BootstrapException ? $error->getPrevious() : $error;
         if ($cause !== null) {
+            if (isset($this->connectFailures[$cause])) {
+                $phase = DisconnectPhase::CONNECT;
+            }
             $phase = self::transportPhase($cause, $phase);
             if ($phase !== null) {
-                $this->failure = new DisconnectEvent($error, ++$this->attempts, $phase);
+                $this->failure = new DisconnectEvent($error, ++$this->monitor->attempts, $phase);
             }
         }
         throw $error;
@@ -74,20 +108,28 @@ final class SubscriptionRetry
             return $phase;
         }
         $type = $cause::class;
-        if (($type === MySqlException::class || $type === RuntimeException::class)
-            && in_array($cause->getCode(), [1053, 1158, 1159, 1160, 1161, 4031], true)) {
-            return $phase;
-        }
-        if ($type !== MySqlException::class && !$cause instanceof TimeoutException) {
-            return null;
-        }
-        if (preg_match('/^MySQL (connect|handshake|authentication(?: switch)?|full authentication|public key(?: request)?|TLS request) (?:failed:|timed out)/', $cause->getMessage())) {
-            return DisconnectPhase::CONNECT;
+        if ($type === MySqlException::class || $type === RuntimeException::class) {
+            // 建连容量不足、主动取消查询与会话终止分别处理。
+            // 有阶段限制的服务端错误不能再按驱动的通用 I/O 文案匹配。
+            $code = $cause->getCode();
+            if ($code === 1040) {
+                return $phase === DisconnectPhase::CONNECT ? $phase : null;
+            }
+            if ($code === 1317) {
+                return $phase === DisconnectPhase::SUBSCRIBE ? $phase : null;
+            }
+            if (in_array($code, [1053, 1158, 1159, 1160, 1161, 3169, 4031], true)) {
+                return $phase;
+            }
         }
         if ($cause instanceof TimeoutException) {
-            return str_starts_with($cause->getMessage(), 'MySQL TLS handshake ') ? DisconnectPhase::CONNECT : $phase;
+            return $phase;
         }
-        return preg_match('/^MySQL (?:query|charset|column metadata|column terminator|result row|replication) failed:/', $cause->getMessage())
+        if ($type !== MySqlException::class) {
+            return null;
+        }
+        // 仅用驱动的 I/O 前缀识别通用异常，阶段由实际调用边界确定。
+        return preg_match('/^MySQL (?:connect|handshake|authentication(?: switch)?|full authentication|public key(?: request)?|TLS request|query|charset|column metadata|column terminator|result row|replication) failed:/', $cause->getMessage())
             ? $phase : null;
     }
 
@@ -101,6 +143,7 @@ final class SubscriptionRetry
         if ($session->isStopping()) {
             return false;
         }
+        $this->monitor->disconnected();
         $answer = $onDisconnect($event);
         if ($session->isStopping()) {
             return false;
@@ -108,6 +151,8 @@ final class SubscriptionRetry
         if ($answer !== true) {
             throw $error;
         }
+        ++$this->monitor->reconnects;
+        $this->monitor->status = SubscriptionStatus::INITIALIZING;
         return true;
     }
 }

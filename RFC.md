@@ -2,7 +2,7 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-[三阶段实现](#roadmap) · [支持范围](#scope) · [启动与清空](#startup) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
+[三阶段实现](#roadmap) · [支持范围](#scope) · [启动与清空](#startup) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
 
 **阅读约定**　示例中的 P0、P1 等代表同一段日志中可恢复的文件和下一读取位置。除非另有说明，各例独立，订阅库为 `shop`，表使用 InnoDB，行镜像为 FULL。每个示例给出应断言的结果。第 3 节的预期是验收标准，当前实现与验证进度见[状态表](#verification)。已执行的测试单列在第 4 节。
 
@@ -319,6 +319,40 @@ $cdc->subscribe(
 
 设计见[订阅生命周期](design.md#reconnect)，验收见 [S121 至 S130](#disconnect-cases)。
 
+<a id="runtime"></a>
+
+### 轮转等待、重连分类与运行状态
+
+**第一批。** 等待新文件头的心跳仍检查旧批次是否到期。到期时只能写入旧文件已处理的完整边界。心跳不能证明集合缺失，GTID 关闭也可能有空集合。业务批量大于 1 时，订阅请求的心跳上限为刷新间隔限制在 100 至 1,000 毫秒之间，再受读超时一半约束。默认逐笔仍为 1 秒，低于 100 毫秒的刷新间隔不保证空闲时准时触发。
+
+| 故障 | 可交给 onDisconnect 的范围 |
+|---|---|
+| 1040 连接数耗尽 | 仅 CONNECT |
+| 1053 关机、3169 会话被终止 | 按实际操作阶段报告。主连接、采集工作连接和复制连接的握手均属 CONNECT |
+| 1317 查询中断 | 仅正式续读中的复制命令被中断。初始化查询被取消时直接停止 |
+| 有限扫描 EOF | 达到目标即可正常结束。目标前的 EOF 单独不足以证明网络故障，仍报 HISTORY_MISMATCH。明确的传输故障走重连决策 |
+
+**第二批。** `getState()` 返回当前实例的只读 SubscriptionState，不访问 SQLite。只有 subscribe 运行期间提供状态，退出后回到 IDLE，时间和位置为空、计数为 0。跨进程查询持久化状态仍用 `getCheckpoint()`。
+
+| 方法 | 含义 |
+|---|---|
+| `getStatus()` | SubscriptionStatus 枚举，IDLE、CONNECTING、INITIALIZING、SUBSCRIBING、PROCESSING、RECONNECTING、STOPPING |
+| `getLastHeartbeatTime()`、`getLastEventTime()`、`getLastTransactionTime()` | 本地 Unix 秒，分别为收到心跳、收到实际物理事件及完成事务处理的时间。未发生时为空，不用源端事件时间推测连接健康 |
+| `getProcessedPosition()`、`getDurablePosition()` | 可空的 BinlogPosition，含 file、position。回调内不提前计入当前事务。断线后丢弃未落盘批次，等待时处理位置退回落盘位置 |
+| `getPendingTransactionCount()` | 已处理未落盘的普通事务笔数，包含空事务，不含待决 XA |
+| `getReconnectCount()`、`getReconnectAttempts()` | 本次订阅实际开始的重连总数及当前连续失败次数。回调决定重连前尚未计入下一轮 |
+
+`Checkpoint::$lastGtid` 对应落盘位置前最后一个完整日志组。XA 准备和终态分别取各自的 GTID，不能用准备标识代替结束标识。匿名组清空，心跳、轮转和结构刷新保留。首次快照及普通 reset 未知时为 null。`reset(afterGtid:)` 采用已核验目标，`seekToGtid()` 采用目标前最后一组，不提前登记目标。仅供诊断，不能推导已消费 GTID 集合或替代文件、历史、结构和 XA 恢复。
+
+```php
+$config->setMaxTransactionEvents(50000);      // 业务事件数
+$config->setMaxTransactionBytes(32 * 1024 * 1024); // 单个日志组的物理字节
+```
+
+两项均为非负整数，默认 0 表示该项不限。仅约束 subscribe 和 seekToGtid 的事务组装，包含 XA。事件数按订阅库行变化和 DDL 计，一次 UPDATE 算一条。字节数从组起点至当前事件末尾，包含控制事件及同组外库字节，不含心跳。XA 准备和终态按各自物理组计算。等于上限允许，超过抛 `TransactionLimitException`，包含文件、组起点、限制名、阈值、观测值及可用 GTID。不得交付半笔、跳过、重连或在异常退出时补写。调整限额后从最后断点重试。原始包和单行可能已分配，两项限制都不能保证 PHP 不发生 OOM。
+
+见[实现设计](design.md#runtime-design)及[验收 S131 至 S144](#runtime-cases)。
+
 <a id="sql-replay"></a>
 
 ### 事务逆向事件与单条 SQL
@@ -471,6 +505,7 @@ flowchart LR
 | [S101 至 S110](#recovery-cost) | 离线和双版本样本通过，见[文件头与采集验证](#header-results) | 补测百文件真实流量及并发采集窗口内的写入和轮转 |
 | [S111 至 S120](#checkpoint-cases) | 离线回归、双版本强杀恢复和本地规模测试通过，见[断点验证](#checkpoint-results) | 高延迟磁盘、真实下游与跳转发布时强杀仍需专项实测 |
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
+| [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 
 ### 已建立的恢复与字段用例
 
@@ -563,7 +598,7 @@ flowchart LR
 
 #### S28　区分损坏的本地摘要和源端历史变化
 
-使用同一有效 v5 断点的独立副本，保持表结构、文件名和位置不变。只修改 `cdc_checkpoint.history_digest` 这一列。
+使用同一有效 v6 断点的独立副本，保持表结构、文件名和位置不变。只修改 `cdc_checkpoint.history_digest` 这一列。
 
 | 输入 | `getCheckpoint()` | `subscribe($callback, StartupMode::RESUME)` 的预期 |
 |---|---|---|
@@ -1301,6 +1336,66 @@ AUTO 首次尝试已加载 P0，但连接失败。若断点随后丢失，下次
 
 未设置 onDisconnect 的订阅遇传输故障立即抛出。events、rows、initialize 和 seekToGtid 不提供自动重连。回调等待期间不持有 SQLite 写事务，放弃、异常及停止后均关闭连接、释放订阅锁。
 
+<a id="runtime-cases"></a>
+
+### 运行边界 · S131 至 S144
+
+#### S131　文件头等待期间刷新旧批次
+
+旧文件 P1 已处理，收到轮转、新格式描述和到期心跳。此时 SQLite 只写旧 P1 及对应摘要。后续集合结束于 157，再确认新文件 157。业务批次和纯空批次分别测试。没有后续物理事件时不得发布新文件头。
+
+#### S132　状态码与阶段
+
+主连接、工作连接及复制握手遇 1053 均报告 CONNECT，采集查询遇同码为 INITIALIZE。1040 只允许 CONNECT，3169 按真实阶段报告，1317 只允许 SUBSCRIBE。用户回调同码错误原样抛出。
+
+#### S133　有限扫描提前结束
+
+P0 < P1，P1 前出现无其他故障依据的 EOF，报 HISTORY_MISMATCH，无重连决策或新断点。换成明确的源端读取超时，允许 INITIALIZE 决策。常驻流 EOF 继续遵守 S128。
+
+#### S134　心跳请求上限
+
+默认 1 秒。批量 3，间隔 200、20、5000 毫秒时上限依次为 0.2、0.1、1 秒。再受超时一半约束。只读入口上限仍为 30 秒。
+
+#### S135　空闲和运行阶段
+
+首次查询 IDLE，位置为空。连接、采集、续读分别可见 CONNECTING、INITIALIZING、SUBSCRIBING。纯心跳只更新心跳时间，不填充业务时间或待写数。普通事务回调可见 PROCESSING，stop 后为 STOPPING，退出后 IDLE。
+
+#### S136　内存位置和确认位置
+
+批量 2，第二次回调观察到已处理 P1、已落盘 P0、待写 1。第三次回调看到 P2、P2、0。保留的第二次快照不随之后的处理改变。读取状态不得写 SQLite。
+
+#### S137　重连观测
+
+P1 未落盘时断线，第一次决策看到 RECONNECTING、P0、P0、0，总重连次数 0，连续失败 1。决定重连后再失败为 1 和 2。实际恢复读取后连续失败归零，总数保留。
+
+#### S138　落盘 GTID
+
+连续带标签 G1、G2，批量 2。首笔返回后 SQLite 保留旧值，第二笔确认后为 G2。后续匿名事务落盘后为 null。更新失败保留原值。空事务、DDL 及普通回滚按各组实际标识更新。
+
+#### S139　XA 与轮转
+
+G100 准备 A，G101 普通写入，G102 结束 A。对应落盘时 lastGtid 依次为 G100、G101、G102。中间轮转和 syncSchema 不覆盖已确认值。明确跳过缺失结束段仍记录该结束段 GTID。
+
+#### S140　管理入口
+
+首次初始化和普通 reset 为 null。跳转到 G105 前，若 G104 为最后一笔纯 DML，保存 G104 而非 G105。重置到 G105 之后为 G105。读取旧格式或无效标识时拒绝恢复。
+
+#### S141　业务事件上限
+
+上限 2，同一 ROWS 内 2 行通过，3 行在第 3 行停止。混合 DDL 和行事件共用计数。下一组重新计数，失败时不回调、不提交。提高上限后可以从旧位置重放。
+
+#### S142　日志字节上限
+
+按真实事件长度计算 BEGIN 到 COMMIT 的跨度 N。阈值 N 通过，N−1 报超限且观测值为 N。夹入心跳不改变结果。超限发生在行事件时先于该事件的行展开。
+
+#### S143　XA 限额变化
+
+超限准备段不入库。先不限额准备 3 行，重启将上限改为 2，终态在加载完整载荷前拒绝，保留原准备记录与位点。恢复限额后允许重新交付。字节限制也检查历史准备段。
+
+#### S144　跳转与异常隔离
+
+工作库演进时同样检查事务上限。超限时正式位置、结构和 XA 保持不变。错误包含实际文件、组起点、阈值和观测值，不能触发 onDisconnect。events 与 rows 不受组装限制。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
@@ -1309,25 +1404,34 @@ AUTO 首次尝试已加载 P0，但连接失败。若断点随后丢失，下次
 
 ### 本轮架构调整验证
 
-以 `2c368f1` 之后的工作区为准。PHP 8.5.11、PHPUnit 10.5.67，两个隔离 MySQL 实例均开启 GTID，使用 MINIMAL 表元数据。
+以 `b42c5df` 之后的工作区为准。PHP 8.5.11、PHPUnit 10.5.67，两个隔离 MySQL 实例均开启 GTID，使用 MINIMAL 表元数据。
 
 | 套件 | 通过用例 | 断言 |
 |---|---:|---:|
-| 单元测试 | 2,837 | 15,206 |
-| MySQL 8.0.46 集成测试 | 1,672 | 49,037 |
-| MySQL 8.4.13 集成测试 | 1,672 | 49,040 |
-| 独立 Docker 恢复测试 | 4 | 130 |
+| 单元测试 | 2,863 | 15,442 |
+| MySQL 8.0.46 集成测试 | 1,673 | 49,104 |
+| MySQL 8.4.13 集成测试 | 1,673 | 49,107 |
+| 独立 Docker 恢复测试 | 4 | 210 |
 
 - [RollbackTest](tests/Unit/RollbackTest.php) 验证决策严格返回值、异常与停止、损坏载荷不进入决策、重复准备和定点删除。[SeekTest](tests/Unit/SeekTest.php) 验证刷新前准备的行继续使用 `price`，刷新后的行使用 `amount`，并逐条核对生成的 SQL。
 - [SqlTest](tests/Unit/SqlTest.php) 覆盖联合键变更、部分镜像、二进制、SET、自动时间列和 DDL 操作分类。[SubscribeTest](tests/Integration/SubscribeTest.php) 在六种排序规则上分别使用文本主键和复合唯一键，以预处理与纯文本逆向再正向执行。每一步核对目标行和对照行。
 - [SubscribeTest](tests/Integration/SubscribeTest.php) 和 [XaTest](tests/Integration/XaTest.php) 验证跨文件跳转、重置拒绝后续相关 DDL、缺失 XA 决策及同名分支重用。离线用 SQLite 触发器使合并失败，核对旧状态与重试结果。模拟持锁者退出后，下次持锁者清理残留工作文件。
-- 上表按套件统计，规模测试单列。S51 至 S130 中仍有组合待验收。跳转发布期间的真实强杀、独立恢复库全字段回放、大规模定位成本、历史快照导入导出评估仍需专项验证。独立 Docker 恢复测试覆盖正常订阅中的故障。
+- 上表按套件统计，规模测试单列。S51 至 S144 中仍有组合待验收。跳转发布期间的真实强杀、独立恢复库全字段回放、大规模定位成本、历史快照导入导出评估仍需专项验证。独立 Docker 恢复测试覆盖正常订阅中的故障。
+
+<a id="runtime-results"></a>
+
+### S131 至 S144 验证记录
+
+- S131 至 S134。[批量确认](tests/Unit/CheckpointBatchTest.php) 组合轮转、真实文件头样本和心跳，核对旧批次及新文件头两次分别确认。[连续性](tests/Unit/ContinuityTest.php) 检查提前 EOF 的目标位置及实际进度。[重连分类](tests/Unit/SubscriptionRetryTest.php) 用构造的异常验证 1040、1053、1317、3169 的阶段，覆盖带驱动 I/O 前缀的反例。[配置](tests/Unit/ConfigTest.php) 核对 20、200 和 5000 毫秒对应的心跳上限。未测真实调度延迟，也未在源端逐一触发上述错误码。
+- S135 至 S137。离线核对状态快照、时间、首笔与第二笔确认、停止及重试次数。[Docker 恢复](tests/Docker/RecoveryTest.php) 在两个版本上断开复制连接，决策期间两处位置均为 P3，待写 0，总重连 0，连续失败 1。恢复后总重连 1，连续失败 0。回调停止时可见 STOPPING，退出后 IDLE。
+- S138 至 S140。[批量确认](tests/Unit/CheckpointBatchTest.php) 复用带标签 GTID 报文，验证普通批次、匿名组、XA 两阶段、缺失决策、轮转及结构刷新。通过 SQLite 触发器中止写入，原位点和 GTID 一起保留。[本地断点](tests/Unit/CheckpointStoreTest.php) 拒绝旧版本和非法标识。[双版本集成](tests/Integration/SubscribeTest.php) 跨文件跳到第三组前得到第二组 GTID，重置到第四组后得到第四组 GTID。
+- S141 至 S144。[事务限额](tests/Unit/TransactionLimitTest.php) 覆盖同一 ROWS 多行、DDL 与 DML 共用额度、物理组长度恰好达标及超出一字节、XA 重启后收紧限额再放宽。无 GTID 时从 BEGIN 计入同组外库字节。跳转工作库先建表再恢复继承的超限准备段时，正式结构、待决 XA 和位点均未改变。双版本实测以两行上限读取三行事务，订阅和跳转均拒绝且正式断点不变，未进入断线回调。只读入口可读，放宽到三行可完成跳转。没有据此推算安全内存上限。
 
 <a id="disconnect-results"></a>
 
 ### S121 至 S130 验证记录
 
-- [SubscriptionRetryTest](tests/Unit/SubscriptionRetryTest.php) 共 19 项，验证重连次数、三个阶段、严格返回值、异常对象、半笔事务丢弃、等待期间 stop、已加载断点丢失与各入口不配置重连时的行为。以构造的报文和异常验证计数归零、证书和协议错误分类。使用本机未监听端口触发建连失败。
+- [SubscriptionRetryTest](tests/Unit/SubscriptionRetryTest.php) 共 25 项，验证重连次数、三个阶段、严格返回值、异常对象、半笔事务丢弃、等待期间 stop、已加载断点丢失与各入口不配置重连时的行为。以构造的报文和异常验证计数归零、证书和协议错误分类。使用本机未监听端口触发建连失败。
 - [RecoveryTest](tests/Docker/RecoveryTest.php) 的 LiveReconnect 在 MySQL 8.0.46、8.4.13 各运行一次。首次 AUTO 先观察到 CONNECT 1、2，再启动容器并建点。错误密码返回 1045，业务回调主动抛出 mysqli 超时异常时原样向上传播，两者均未进入断线决策。原有历史重建用例也检查了摘要不符时不重连。
 - 终止复制连接时，批量 3 的决策读取 P3，持锁期间同实例及其他实例均无法接管。重连后完整交付序列为 1、2、3、4、5、4、5、6。逐笔模式使用 id 7、8、9 对照 S127，7 未重发，8 按 n 解码，改表后 9 按 amount 解码。
 - 准备 id=10 的 XA 分支后交付普通行 11，重启源端容器。断线决策期间仍有一条待决记录，源端恢复后提交 XA，最终交付顺序为 11、10，待决数为 0，严格恢复得到相同断点。服务端可能先用 EOF 结束常驻流，须与有限扫描结束和未知响应分开处理。
@@ -1470,6 +1574,10 @@ XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadma
 | P1 | 大事务占用内存，长时间悬挂的分支占用磁盘 | 按 V02 至 V04 评估是否分段暂存。最早时间和告警由调用方按记录统计。不能按超时自动删除分支 | S08、V02 至 V04 |
 | P2 | Group Replication 下的首次采集尚未验证 | 取得实际事件样本再决定采集窗口规则，暂不整体放宽白名单 | V06 |
 | P2 | 大量准备段清理后 SQLite 文件可能保留已分配空间 | 观察后续复用和 WAL 增长，再决定维护策略 | V03、V04 |
+
+### 第三批及后续待决
+
+表级过滤须先确定改名、规则变化及跨起点 XA 的语义。大事务磁盘溢出与 XA 压缩须先验证逆向遍历、内存峰值及异常清理。另保留跨主 GTID 集合接续、头尾快速校验、一致快照导入及多库共享复制流评估，本轮均不实现。
 
 ### 已确定的支持边界
 

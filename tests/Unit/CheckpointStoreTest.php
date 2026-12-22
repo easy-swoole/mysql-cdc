@@ -79,6 +79,19 @@ final class CheckpointStoreTest extends TestCase
         return $snapshot;
     }
 
+    public function testInvalidLastGtidIsRejected(): void
+    {
+        $this->saveOrders();
+        $db = new PDO('sqlite:' . $this->path);
+        $db->exec("UPDATE cdc_checkpoint SET last_gtid = 'bad:1'");
+        try {
+            (new CheckpointStore($this->path))->load();
+            self::fail();
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::INVALID_SCHEMA, $error->reason);
+        }
+    }
+
     public function testInvalidHistoryDigestStopsLocalReadAndResume(): void
     {
         $this->saveOrders();
@@ -198,7 +211,7 @@ final class CheckpointStoreTest extends TestCase
         $store = new CheckpointStore($this->path);
         $replacement = $store->load();
         $db = new PDO('sqlite:' . $this->path);
-        $db->exec("UPDATE cdc_checkpoint SET schema_json = '{\"version\":4}'");
+        $db->exec("UPDATE cdc_checkpoint SET schema_json = '{\"version\":5}'");
         $db->exec('ALTER TABLE cdc_checkpoint RENAME COLUMN history_digest TO legacy_digest');
         $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop']));
         foreach (StartupMode::cases() as $mode) {

@@ -11,6 +11,7 @@ use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionLimits;
 use Generator;
 
 /** 每次重放独立加载断点结构。DDL 与行事件共用一个按日志顺序前进的迭代器。 */
@@ -49,9 +50,10 @@ final class SchemaDecoder
      * @internal 每条事件经事务边界检查后交还订阅层。事务末尾用组装结果替换原事件。
      * @return Generator<int, Event|Transaction>
      */
-    public function stream(iterable $events, bool $allowPartialRowImages = true): Generator
-    {
-        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid);
+    public function stream(
+        iterable $events, bool $allowPartialRowImages = true, ?TransactionLimits $limits = null,
+    ): Generator {
+        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $limits);
         return $this->read($events, $assembler, $allowPartialRowImages);
     }
 
@@ -65,6 +67,7 @@ final class SchemaDecoder
         foreach ($events as $event) {
             $data = $event->data;
             try {
+                $assembler?->checkSize($event, $file);
                 switch ($event->type) {
                     case EventType::ROTATE:
                         $file = $data->file;
@@ -103,7 +106,7 @@ final class SchemaDecoder
                                 if ($assembler === null) {
                                     yield new NamedRow($map->database, $map->table, $table, $event, $before, $after);
                                 } else {
-                                    $assembler->add($event, $map, $table, $before, $after);
+                                    $assembler->add($event, $map, $table, $before, $after, $file);
                                 }
                             }
                         }
