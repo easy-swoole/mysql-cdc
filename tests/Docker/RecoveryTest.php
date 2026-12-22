@@ -6,13 +6,20 @@ namespace EasySwoole\MysqlCdc\Tests\Docker;
 
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\DisconnectEvent;
+use EasySwoole\MysqlCdc\DisconnectPhase;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\Mysqli\Exception\Exception as MySqlException;
+use EasySwoole\Mysqli\Exception\TimeoutException;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PHPUnit\Framework\Attributes\TestWith;
+use Swoole\Coroutine;
 use Swoole\Timer;
 
 /** 破坏性场景只操作本测试创建的容器。独立执行，不读取 CDC_TEST_PORT。 */
@@ -47,28 +54,205 @@ final class RecoveryTest extends MySqlTestCase
         $port = $this->docker('port', $id, '3306/tcp');
         self::assertMatchesRegularExpression('/^127\.0\.0\.1:\d+$/D', $port);
         $this->config->setPort((int) explode(':', $port)[1]);
+        $this->runInCoroutine(function (): void {
+            $this->reconnectSql()->close();
+        });
+    }
+
+    /** 容器初次启动及重启均等待真实 MySQL 握手成功，不能只检查端口。 */
+    private function reconnectSql(): Connection
+    {
         $until = microtime(true) + 80;
         do {
-            if (@stream_socket_client('tcp://' . $port, $errno, $error, 0.5)) {
-                $ready = false;
-                $this->runInCoroutine(function () use (&$ready): void {
-                    $connection = new Connection($this->config);
-                    try {
-                        $connection->connect();
-                        $ready = true;
-                    } catch (\Throwable) {
-                        // 容器首次初始化时端口可能先于数据库就绪。
-                    } finally {
-                        $connection->close();
+            $sql = new Connection($this->config);
+            try {
+                $sql->connect();
+                return $sql;
+            } catch (MySqlException $error) {
+                $sql->close();
+                Coroutine::sleep(0.25);
+            }
+        } while (microtime(true) < $until);
+        throw $error;
+    }
+
+    private static function killDump(Connection $sql): void
+    {
+        $dump = array_values(array_filter($sql->query('SHOW PROCESSLIST'),
+            static fn(array $row) => $row['Command'] === 'Binlog Dump'));
+        self::assertCount(1, $dump);
+        $sql->query('KILL CONNECTION ' . (int) $dump[0]['Id']);
+    }
+
+    #[TestWith(['8.0'])]
+    #[TestWith(['8.4'])]
+    public function testLiveReconnect(string $version): void
+    {
+        // 固定本次测试的本机端口，确保重启后订阅配置不变。
+        $socket = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int) explode(':', stream_socket_get_name($socket, false))[1];
+        fclose($socket);
+        $this->config->setPort($port);
+        $id = $this->docker('create', '-p', "127.0.0.1:{$port}:3306", '-e', 'MYSQL_ROOT_PASSWORD',
+            '-e', 'MYSQL_DATABASE=cdc_test', "mysql:{$version}", '--server-id=321',
+            '--gtid-mode=ON', '--enforce-gtid-consistency=ON');
+        try {
+            $this->runInCoroutine(function () use ($id): void {
+                $cdc = new MysqlCdc($this->config);
+                $sql = null;
+                $timeout = Timer::after(120000, $cdc->stop(...));
+                try {
+                    $attempts = [];
+                    $cdc->subscribe(static fn() => self::fail('首次建点前不应交付'),
+                        onDisconnect: function (DisconnectEvent $event) use ($id, $cdc, &$sql, &$attempts): bool {
+                            self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
+                            $attempts[] = $event->getAttempts();
+                            self::assertLessThanOrEqual(2, count($attempts));
+                            self::assertNull($cdc->getCheckpoint());
+                            if (count($attempts) === 2) {
+                                $this->docker('start', $id);
+                                $sql = $this->reconnectSql();
+                                $sql->query('CREATE TABLE t(id INT PRIMARY KEY, n INT)');
+                                Timer::after(1500, $cdc->stop(...));
+                            }
+                            return true;
+                        });
+                    self::assertSame([1, 2], $attempts);
+                    self::assertNotNull($cdc->getCheckpoint());
+                    $this->rejectUnrelatedFailures($cdc, $sql);
+                    $this->replayBatch($cdc, $sql);
+                    $this->renameDuringDisconnect($cdc, $sql);
+                    $this->restartWithXa($cdc, $sql, $id);
+                } finally {
+                    $sql?->close();
+                    if (Timer::exists($timeout)) {
+                        Timer::clear($timeout);
                     }
-                });
-                if ($ready) {
-                    return;
+                }
+            });
+        } finally {
+            $this->docker('rm', '-f', '-v', $id);
+        }
+    }
+
+    private function rejectUnrelatedFailures(MysqlCdc $cdc, Connection $sql): void
+    {
+        $reject = static fn() => self::fail('认证失败和用户异常不可进入重连决策');
+        $bad = clone $this->config;
+        $bad->setPassword('incorrect');
+        try {
+            (new MysqlCdc($bad))->subscribe(static fn() => self::fail(), onDisconnect: $reject);
+            self::fail();
+        } catch (BootstrapException $error) {
+            self::assertSame(1045, $error->getPrevious()->getCode());
+        }
+        $old = $cdc->getCheckpoint();
+        $sql->query('INSERT INTO t VALUES (0,0)');
+        $failure = new TimeoutException('MySQL replication timed out');
+        try {
+            $cdc->subscribe(static fn() => throw $failure, onDisconnect: $reject);
+            self::fail();
+        } catch (TimeoutException $error) {
+            self::assertSame($failure, $error);
+        }
+        self::assertEquals($old, $cdc->getCheckpoint());
+        $cdc->subscribe(static function (Transaction $tx) use ($cdc): void {
+            self::assertSame(0, $tx->getEvents()[0]->getAfter()['id']);
+            $cdc->stop();
+        }, onDisconnect: $reject);
+    }
+
+    private function replayBatch(MysqlCdc $cdc, Connection $sql): void
+    {
+        $this->config->setCheckpointBatchSize(3);
+        $this->config->setCheckpointInterval(60000);
+        for ($i = 1; $i <= 5; ++$i) {
+            $sql->query("INSERT INTO t VALUES ({$i}, {$i})");
+        }
+        $seen = $ends = $faults = [];
+        $cdc->subscribe(function (Transaction $tx) use ($sql, $cdc, &$seen, &$ends): void {
+            $key = $tx->getEvents()[0]->getAfter()['id'];
+            $seen[] = $key;
+            $ends[$key] = $tx->getEndPosition();
+            if (count($seen) === 5) {
+                self::killDump($sql);
+            }
+            if ($key === 6) {
+                $cdc->stop();
+            }
+        }, onDisconnect: function (DisconnectEvent $event) use ($cdc, $sql, &$ends, &$faults): bool {
+            $faults[] = [$event->getAttempts(), $event->getPhase()];
+            self::assertCount(1, $faults, $event->getException()->getMessage());
+            self::assertSame($ends[3], $cdc->getCheckpoint()->position);
+            foreach ([$cdc, new MysqlCdc($this->config)] as $other) {
+                try {
+                    $other->initialize();
+                    self::fail('重连等待期间不能接管订阅');
+                } catch (SubscriptionLockedException $error) {
+                    self::assertNotEmpty($error->getMessage());
                 }
             }
-            usleep(400000);
-        } while (microtime(true) < $until);
-        self::fail('MySQL 容器未就绪');
+            $sql->query('INSERT INTO t VALUES (6,6)');
+            Coroutine::sleep(0.01);
+            return true;
+        });
+        self::assertSame([[1, DisconnectPhase::SUBSCRIBE]], $faults);
+        self::assertSame([1, 2, 3, 4, 5, 4, 5, 6], $seen);
+        self::assertSame($ends[6], $cdc->initialize(StartupMode::RESUME)->position);
+    }
+
+    private function renameDuringDisconnect(MysqlCdc $cdc, Connection $sql): void
+    {
+        $this->config->setCheckpointBatchSize(1);
+        $sql->query('INSERT INTO t VALUES (7,7)');
+        $seen = [];
+        $cdc->subscribe(static function (Transaction $tx) use ($sql, $cdc, &$seen, &$end): void {
+            $seen[] = $tx->isDdl() ? 'DDL' : $tx->getEvents()[0]->getAfter();
+            if (count($seen) === 1) {
+                $end = $tx->getEndPosition();
+                self::killDump($sql);
+            } elseif (count($seen) === 4) {
+                $cdc->stop();
+            }
+        }, onDisconnect: static function (DisconnectEvent $event) use ($sql, $cdc, &$end): bool {
+            self::assertSame(DisconnectPhase::SUBSCRIBE, $event->getPhase());
+            self::assertSame($end, $cdc->getCheckpoint()->position);
+            $sql->query('INSERT INTO t VALUES (8,8)');
+            $sql->query('ALTER TABLE t RENAME COLUMN n TO amount');
+            $sql->query('INSERT INTO t VALUES (9,9)');
+            return true;
+        });
+        self::assertSame([['id' => 7, 'n' => 7], ['id' => 8, 'n' => 8], 'DDL', ['id' => 9, 'amount' => 9]], $seen);
+        self::assertEquals($cdc->getCheckpoint(), $cdc->initialize(StartupMode::RESUME));
+    }
+
+    private function restartWithXa(MysqlCdc $cdc, Connection &$sql, string $id): void
+    {
+        $sql->query("XA START 'resume'");
+        $sql->query('INSERT INTO t VALUES (10,10)');
+        $sql->query("XA END 'resume'");
+        $sql->query("XA PREPARE 'resume'");
+        $sql->query('INSERT INTO t VALUES (11,11)');
+        $seen = [];
+        $cdc->subscribe(function (Transaction $tx) use ($cdc, $id, &$seen): void {
+            $seen[] = $tx->getEvents()[0]->getAfter()['id'];
+            if (count($seen) === 1) {
+                $this->docker('restart', '-t', '40', $id);
+            } else {
+                self::assertTrue($tx->isXa());
+                $cdc->stop();
+            }
+        }, onDisconnect: function (DisconnectEvent $event) use ($cdc, &$sql): bool {
+            self::assertSame(DisconnectPhase::SUBSCRIBE, $event->getPhase(), $event->getException()->getMessage());
+            self::assertCount(1, $cdc->getPendingXaTransactions());
+            $sql->close();
+            $sql = $this->reconnectSql();
+            $sql->query("XA COMMIT 'resume'");
+            return true;
+        });
+        self::assertSame([11, 10], $seen);
+        self::assertSame([], $cdc->getPendingXaTransactions());
+        self::assertEquals($cdc->getCheckpoint(), $cdc->initialize(StartupMode::RESUME));
     }
 
     private function connected(callable $test): void
@@ -110,7 +294,8 @@ final class RecoveryTest extends MySqlTestCase
                         if ($mode === StartupMode::AUTO) {
                             $cdc->initialize($mode);
                         } else {
-                            $cdc->subscribe(static fn() => self::fail('历史变化时禁止交付'), $mode);
+                            $cdc->subscribe(static fn() => self::fail('历史变化时禁止交付'), $mode,
+                                onDisconnect: static fn() => self::fail('历史摘要不符禁止重连'));
                         }
                         self::fail('同名文件同位点的不同历史必须拒绝');
                     } catch (CheckpointException $error) {

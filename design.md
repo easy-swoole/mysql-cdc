@@ -1,6 +1,6 @@
 # MySQL CDC 设计说明
 
-**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [断点合并](#checkpoint-tracker) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3)
+**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [断点合并](#checkpoint-tracker) · [重连](#reconnect) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3)
 
 > 本文描述当前工作区的实现。三个阶段的验收范围与实际覆盖见 [RFC 本轮验证](RFC.md#architecture-results)。
 
@@ -63,7 +63,8 @@ flowchart TD
 | SubscriptionSchema、SchemaRepository | 前者判断订阅范围和原语句归属。后者原子演进表结构并返回有序变化 |
 | SchemaDecoder | 按源版本和语句维护表映射，解码具名行 |
 | TransactionAssembler | 按事务阶段组装有序事件，同时记录 DDL 引用 |
-| SubscriptionSession | 管理停止请求、交付与缺失 XA 决策 |
+| SubscriptionSession | 管理本轮停止请求、交付与缺失 XA 决策 |
+| SubscriptionRetry | 仅登记源端传输错误，维护连续失败次数及下一轮启动模式 |
 | CheckpointTracker | 管理处理进度、已落盘位置、确认批次与刷新时机 |
 | CheckpointStore、XaStore | 前者提交本地事务，后者使用同一连接保存和恢复待决分支 |
 
@@ -136,7 +137,7 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 
 将本地记录有效性和远端日志连续性分两步判断。对持久化的 v5 断点，`history_digest` 必须是 64 个小写十六进制字符。`getCheckpoint()` 及恢复加载先检查格式，缺失或非法报 `INVALID_SCHEMA`。格式正确但源端计算结果不同才报 `HISTORY_MISMATCH`。禁止从当前源端补造旧摘要。
 
-[ReplicationConnection](src/Protocol/ReplicationConnection.php) 使用复制心跳。请求间隔为 `min(timeout / 2, 上限)` 秒，`subscribe()` 上限 1 秒，`events()` 和 `rows()` 上限 30 秒。以默认 15 秒读超时为例，分别请求 1 秒和 7.5 秒。调度和网络延迟会影响实际到达时间。读取超时向上传播，由调用方决定何时续读。
+[ReplicationConnection](src/Protocol/ReplicationConnection.php) 使用复制心跳。请求间隔为 `min(timeout / 2, 上限)` 秒，`subscribe()` 上限 1 秒，`events()` 和 `rows()` 上限 30 秒。以默认 15 秒读超时为例，分别请求 1 秒和 7.5 秒。调度和网络延迟会影响实际到达时间。订阅的网络读取超时可交给[重连决策](#reconnect)，默认仍向上传播。
 
 - 追平日志后，心跳可唤醒停止检查和已处理事务的到期刷新。没有待刷新的事务时不写 SQLite。心跳自身不触发业务回调，也不能结束事务。
 - 历史扫描与实时跟踪统一排除 `HEARTBEAT`、`HEARTBEAT_V2`。在检查物理事件位置之前识别心跳，同步排除在复制层的扫描进度计算之外。不能把心跳报告的位置当作已验证字节，也不能让心跳掩盖真实事件断档。
@@ -147,6 +148,35 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 首次流式 AUTO 在 P0 = P1 时用正式 serverId 和该入口的心跳周期校验前缀，先原子保存初始断点，再从同一生成器输出模拟轮转、格式描述和后续物理事件。即使 P1 之后立即有写入，也不能多调用一次 next()。写入失败、提前释放和异常退出均由会话关闭连接。P0 < P1 时保留临时窗口校验和正式连接重读两步，不缓存窗口事务，不从 P1 跳读。独立初始化和重置不保留连接。见 [V01](RFC.md#capacity)。
 
 字典按库批量读取列和索引。对有索引的表保留 SHOW CREATE TABLE，保证声明次序和显式算法可恢复。[V05 历史采样](docs/verification-history.md) 的查询次数随有索引的表数线性增加。大库的逐表查询采用[有限并发](#header-search)，详见[串行与并发采集对照](RFC.md#header-results)。
+
+<a id="reconnect"></a>
+
+### 订阅生命周期与重连
+
+[公开契约](RFC.md#disconnect) · [验收场景 S121 至 S130](RFC.md#disconnect-cases)
+
+```mermaid
+flowchart TD
+    A["锁定订阅并固定配置"] --> B["加载本地断点"]
+    B --> C["连接源端，建立或验证断点"]
+    C --> D["建立新的解析状态，从已落盘位置续读"]
+    D --> E{"本轮结果"}
+    E -->|正常停止| F["刷新已处理进度"]
+    E -->|源端传输中断| G["丢弃未确认状态并关闭连接"]
+    C -->|源端传输中断| G
+    G --> H{"持锁调用 onDisconnect"}
+    H -->|严格 true 且未停止| B
+    H -->|已请求停止| J["释放订阅锁"]
+    H -->|未设置、拒绝或抛异常| I["向外抛出异常"]
+    E -->|其他错误| I
+    F --> J
+    I --> J
+```
+
+- 一次 subscribe 占用一次实例标记和文件锁。每次尝试独立创建复制连接、SubscriptionSession、历史跟踪、结构映射、事务组装和 CheckpointTracker。断线时先关闭本轮连接及 SQLite 句柄，回调等待期间继续持锁。stop 在决策前后检查，不强行打断协程等待。没有后台重连任务。
+- [SubscriptionRetry](src/SubscriptionRetry.php) 只在启动访问源库及复制流取包范围内识别传输异常。启动包装保留 BootstrapException 和 mysqli 前因。底层通用异常只识别已知传输错误和明确的服务端断连。mysqli 的 PacketStream 可能用通用异常和错误码 0 表示连接关闭，因此按驱动生成的 I/O 操作前缀识别，升级驱动时需复测。对端发送合法 EOF 时，常驻复制流抛出 `ReplicationEndedException`，有限扫描仍按正常结束处理。未知响应直接报错。认证、证书、协议、解码、历史、存储和用户回调失败不重试。网络中断不执行尾部刷新。
+- CONNECT 对应连接和握手。INITIALIZE 包括字典查询、正式复制会话建立与断点前缀核验。起始格式描述交还订阅层后进入 SUBSCRIBE。失败次数只在随后首次收到物理事件或正常心跳时清零。历史前缀、起始控制包和仅建立 TCP 都不表示恢复成功。
+- 读取到已有快照时立即固定后续模式为 RESUME，首次 AUTO 发布快照后也固定为 RESUME。每轮重新读取 SQLite，保持原 serverId 和订阅源，严格校验历史。若断点丢失按 NOT_FOUND 停止。未完成首次建点时仍使用原启动模式。`events()` 和 `rows()` 不参加重连。
 
 ### 实时连续性
 
@@ -166,7 +196,7 @@ Group Replication 的采集窗口尚未专项验证。运行时能识别某类�
 
 **入口。** 保持 `initialize()`、无参数 `reset()`、`clear()` 的状态语义。移除 Config 中的 `setCheckPendingXa()`、对应读取和采集连接的 `XA RECOVER`。只移除启动前对实例全部待决分支的检查，保留采集窗口内对 XA、DDL 和轮转的限制。`events()` 和 `rows()` 不承担终态决策。
 
-**独立结束段。** 在 `subscribe(callable $callback, StartupMode $mode = StartupMode::AUTO, ?callable $onMissingXa = null): void` 末尾增加处理入口。`SubscriptionSession` 在恢复准备段这一步区分查无记录和载荷损坏。只处理该次读取明确返回的 `XA_NOT_FOUND`，不在整个回调或确认流程外捕获同名异常。普通订阅仍走[原交付流程](#transaction-status)。
+**独立结束段。** `subscribe()` 的第三个参数 `onMissingXa` 专门处理找不到对应准备记录的独立结束段。`SubscriptionSession` 在恢复准备段这一步区分查无记录和载荷损坏。只处理该次读取明确返回的 `XA_NOT_FOUND`，不在整个回调或确认流程外捕获同名异常。普通订阅仍走[原交付流程](#transaction-status)。
 
 ```mermaid
 flowchart TD

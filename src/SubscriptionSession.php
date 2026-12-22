@@ -28,6 +28,11 @@ final class SubscriptionSession
         $this->history = new BinlogHistory();
     }
 
+    public function isStopping(): bool
+    {
+        return $this->stopping;
+    }
+
     public function stop(): void
     {
         $this->stopping = true;

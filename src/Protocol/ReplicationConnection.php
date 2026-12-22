@@ -11,6 +11,7 @@ use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\Mysqli\Protocol\Authenticator;
 use EasySwoole\Mysqli\Protocol\Deadline;
 use EasySwoole\Mysqli\Protocol\PacketStream;
@@ -74,7 +75,7 @@ final class ReplicationConnection
                 if ($finite) {
                     return;
                 }
-                throw new RuntimeException('Binlog 流提前结束');
+                throw new ReplicationEndedException('Binlog 流提前结束');
             }
             yield $events->current();
         }
@@ -102,11 +103,15 @@ final class ReplicationConnection
             $position = 4;
             while (true) {
                 $packet = $this->read();
-                if ($serverId === 0 && ($packet[0] ?? '') === "\xfe") {
-                    return;
+                if (($packet[0] ?? '') === "\xfe" && (strlen($packet) === 5 || strlen($packet) === 1)) {
+                    // 有限扫描以 EOF 正常收尾。源端关机时也可能主动结束常驻复制流。
+                    if ($serverId === 0) {
+                        return;
+                    }
+                    throw new ReplicationEndedException('源端提前结束 Binlog 复制流');
                 }
                 if (($packet[0] ?? '') !== "\0") {
-                    throw new RuntimeException('Binlog 流意外结束或收到未知响应');
+                    throw new RuntimeException('Binlog 流收到未知响应');
                 }
                 $event = $decoder->decode(substr($packet, 1),
                     $position < $start ? DecodeMode::HEADER : ($mode ?? $this->mode));

@@ -29,13 +29,19 @@ final class Bootstrap
     /** @param null|Closure(string, string, int): string $openStream 仅用于无并发写入的首次流式启动 */
     public static function initialize(
         Config $config, CheckpointStore $store, StartupMode $mode, ?BinlogHistory $history = null,
-        ?Closure $openStream = null,
+        ?Closure $openStream = null, ?SubscriptionRetry $retry = null,
     ): StartupSnapshot {
         $snapshot = $store->loadSnapshot();
         if ($snapshot === null && $mode === StartupMode::RESUME) {
             throw new CheckpointException(CheckpointError::NOT_FOUND, '没有可恢复的订阅断点');
         }
-        return self::start($config, $store, $snapshot, $history, $openStream);
+        if ($snapshot !== null) {
+            // 已见旧断点，即使本次建连失败也绝不能退回首次 AUTO。
+            $retry?->checkpointSeen();
+        }
+        $result = self::start($config, $store, $snapshot, $history, $openStream);
+        $retry?->checkpointSeen();
+        return $result;
     }
 
     public static function reset(Config $config, CheckpointStore $store, ?GtidIdentifier $afterGtid = null): Checkpoint

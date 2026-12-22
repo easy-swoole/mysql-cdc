@@ -13,6 +13,7 @@ use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
+use Throwable;
 
 class MysqlCdc
 {
@@ -127,16 +128,43 @@ class MysqlCdc
      * 有订阅事件的提交与回滚均串行回调。同步回调的返回值被忽略，正常返回后按配置合并确认。异常向外传播。
      * @param callable(Transaction):mixed $callback
      * @param null|callable(Transaction):bool $onMissingXa 只有返回 true 才放弃缺失的独立结束段。
+     * @param null|callable(DisconnectEvent):bool $onDisconnect 仅源端断线时调用，严格返回 true 才重连。
      */
     public function subscribe(
         callable $callback, StartupMode $mode = StartupMode::AUTO, ?callable $onMissingXa = null,
+        ?callable $onDisconnect = null,
     ): void {
-        $subscription = new SubscriptionSession(
-            $this->config->isAllowPartialRowImages(), $this->config->isCheckCascadingForeignKeys(),
-            $this->config->getCheckpointBatchSize(), $this->config->getCheckpointInterval(),
-        );
-        foreach ($this->session($mode, $subscription) as [$snapshot, $events, $store]) {
-            $subscription->run($snapshot, $events, $store, $callback, $onMissingXa);
+        $config = clone $this->config;
+        $serverId = self::serverId($config);
+        $store = new CheckpointStore($config->getSqlitePath());
+        $lock = $this->acquire($store);
+        try {
+            $retry = $onDisconnect === null ? null : new SubscriptionRetry($mode);
+            do {
+                $session = $this->subscription = new SubscriptionSession(
+                    $config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
+                    $config->getCheckpointBatchSize(), $config->getCheckpointInterval(),
+                );
+                try {
+                    foreach (self::stream($config, $serverId, $store, $retry?->mode() ?? $mode, $session, $retry)
+                        as [$snapshot, $events]) {
+                        $session->run($snapshot, $events, $store, $callback, $onMissingXa);
+                    }
+                    return;
+                } catch (Throwable $error) {
+                    if ($retry === null) {
+                        throw $error;
+                    }
+                    unset($snapshot, $events);
+                    if (!$retry->retry($error, $session, $onDisconnect)) {
+                        return;
+                    }
+                    unset($error);
+                }
+            } while (true);
+        } finally {
+            $this->subscription = null;
+            $this->release($lock);
         }
     }
 
@@ -146,24 +174,39 @@ class MysqlCdc
         $this->subscription?->stop();
     }
 
-    /** 在订阅锁内只打开一次会话，三种读取方式共享同一份起点和复制连接。 */
-    private function session(StartupMode $mode, ?SubscriptionSession $subscription = null): \Generator
+    private static function serverId(Config $config): int
     {
-        $config = clone $this->config;
         $serverId = $config->getServerId();
         if ($serverId === null || $serverId < 1 || $serverId > 0xffffffff) {
             throw new \InvalidArgumentException('serverId 必须是 1 到 4294967295 之间的整数');
         }
+        return $serverId;
+    }
+
+    /** 只读入口始终只打开一条流，迭代期间持锁。 */
+    private function session(StartupMode $mode): \Generator
+    {
+        $config = clone $this->config;
+        $serverId = self::serverId($config);
         $store = new CheckpointStore($config->getSqlitePath());
         $lock = $this->acquire($store);
-        $this->subscription = $subscription;
-        $connection = null;
         try {
-            $history = $subscription?->history ?? new BinlogHistory();
-            $replica = clone $config;
-            $replica->setDatabase('');
-            $connection = new ReplicationConnection($replica);
-            // 订阅依靠心跳检查停止请求和待确认事务的刷新期限，原始流沿用原心跳周期。
+            yield from self::stream($config, $serverId, $store, $mode);
+        } finally {
+            $this->release($lock);
+        }
+    }
+
+    /** 每轮尝试独占连接，退出后关闭本轮资源，订阅锁由外层持有。 */
+    private static function stream(
+        Config $config, int $serverId, CheckpointStore $store, StartupMode $mode,
+        ?SubscriptionSession $subscription = null, ?SubscriptionRetry $retry = null,
+    ): \Generator {
+        $history = $subscription?->history ?? new BinlogHistory();
+        $replica = clone $config;
+        $replica->setDatabase('');
+        $connection = new ReplicationConnection($replica);
+        try {
             $heartbeat = $subscription === null ? 30.0 : 1.0;
             $events = null;
             $openStream = static function (string $uuid, string $file, int $position) use (
@@ -172,20 +215,24 @@ class MysqlCdc
                 [$digest, $events] = $connection->open($uuid, $file, $position, $serverId, $heartbeat);
                 return $digest;
             };
-            $snapshot = Bootstrap::initialize($config, $store, $mode, $history, $openStream);
+            try {
+                $snapshot = Bootstrap::initialize($config, $store, $mode, $history, $openStream, $retry);
+            } catch (Throwable $error) {
+                $retry?->failed($error);
+                throw $error;
+            }
             $events ??= $connection->events($snapshot->checkpoint, $serverId, $heartbeat);
-            // 订阅在 run 内跟踪同一条流并冻结确认摘要。只读入口也须验证实时位置。
             if ($subscription === null) {
                 $events = $history->track($snapshot->checkpoint, $events);
+            } elseif ($retry !== null) {
+                $events = $retry->watch($events);
             }
-            yield [$snapshot, $events, $store];
+            yield [$snapshot, $events];
         } finally {
-            $this->subscription = null;
             try {
-                $connection?->close();
+                $connection->close();
             } finally {
                 $store->close();
-                $this->release($lock);
             }
         }
     }
