@@ -1,8 +1,8 @@
 # MySQL CDC 设计说明
 
-**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php)
+**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [逆向事件与 SQL 提案](#sql-design)
 
-> 本文描述以 `534500f` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
+> 本文描述以 `734f6c7` 为基线的开发工作区。「提案」表示尚未定稿。各分支的验证进度见 [RFC 状态表](RFC.md#verification)。
 
 一次订阅对应一个源实例、一个数据库和一个本地 SQLite 文件。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
@@ -330,7 +330,7 @@ enum TransactionStatus: string
 | 独立的 XA COMMIT 或 XA ROLLBACK 结束段 | 按完整分支标识从 SQLite 恢复准备段的行、顺序和历史结构 | 分别为 `COMMITTED`、`ROLLED_BACK` |
 | 已确认没有订阅库事件的结束段 | 无回调，仍按对应事务类型确认进度 | 无公开结果 |
 
-状态描述日志段的结束方式。非事务表的修改可能在回滚后仍生效，也可能出现在独立的日志段。调用方可从 DML 事件的 `getSchema()->engine` 读取当时的引擎。CDC 不按引擎删行、不交换前后镜像、不生成反向 DML，也不拼接独立的日志段。源端未记录的回滚无法交付。语句结束、心跳、XA END 和回滚到保存点均不代表最终结果。
+状态描述日志段的结束方式。非事务表的修改可能在回滚后仍生效，也可能出现在独立的日志段。调用方可从 DML 事件的 `getSchema()->engine` 读取当时的引擎。订阅交付时不按引擎删行、不自动交换前后镜像或生成反向 DML，也不拼接独立的日志段。源端未记录的回滚无法交付。语句结束、心跳、XA END 和回滚到保存点均不代表最终结果。
 
 混合引擎事务的验证要分别保存源表最终行、实际日志组和 CDC 回调三份结果。对照每组的错误码、GTID、XA 标识和结束位点，不能仅从客户端发出的 ROLLBACK 推断回调次数。两个版本的 MyISAM 样本在 XA ROLLBACK 后均留下普通 COMMIT 组，按日志交付 COMMITTED，不追加 XA 回滚回调。离线验证与实机采样分别见 [S21 至 S24](RFC.md#rollback-cases) 和 [S36](RFC.md#engine-cases)。
 
@@ -434,3 +434,111 @@ SQLite 的普通位点 UPDATE 只在当前写连接内复用。带结构头的�
 - 待决分支持久化后不必全部驻留内存。SQLite 文件和 WAL 需要预留空间。等待时间不代表回滚，禁止依据年龄丢弃分支。
 - 串行回调会把下游等待时间计入消费延迟。回调再访问源库时可能遇到待决 XA 持有的行锁。回调失败应向上传播，保留可重试的断点。
 - 文件前缀校验、大事务峰值和积压分支的验证计划见 [RFC 容量验证](RFC.md#capacity)。当前未承诺生产吞吐量。
+
+<a id="sql-design"></a>
+
+## 7. 事务逆向事件与单条 SQL（提案，尚未实现）
+
+[Transaction](src/Transaction.php) 管理一笔事务内的事件顺序，[Event](src/Event.php) 描述一次变化，`Sql` 提供同一语句的两种输出。调用方可独立使用逆向事件，无需连接 MySQL。两个转换入口都在交付后按需调用，不改变组装过程、XA 载荷或确认逻辑。公开契约见 [RFC](RFC.md#sql-replay)，验收见 [S51 至 S60](RFC.md#sql-cases)。
+
+```mermaid
+flowchart TD
+    T["Transaction"] -->|getEvents| F["原事件 A → B → C → D"]
+    T -->|toBackEvents| R["按 D、C、B、A 逐个构造新事件"]
+    R -->|含 DDL 或镜像不足| X["整笔逆向失败，不返回部分列表"]
+    R -->|全部成功| B["逆向事件 D⁻¹ → C⁻¹ → B⁻¹ → A⁻¹"]
+    F --> E["调用方按列表顺序逐个读取 Event"]
+    B --> E
+    E -->|直接处理| N["其他下游"]
+    E -->|toSql| S{"当前事件类型"}
+    S -->|DDL| D["Sql 保留原文，仅供审阅"]
+    S -->|DML| G["按当前镜像和历史表结构生成单条 SQL"]
+    G -->|无法定位或编码| Y["该事件生成 SQL 失败"]
+    G -->|成功| Q["Sql 提供模板、参数和纯文本"]
+```
+
+### 7.1 事务只负责一笔内的逆向转换
+
+`getEvents()` 保持现有语义。`toBackEvents()` 从原列表末尾向前读取，按访问顺序向局部数组追加新建的 DML 事件，结果从下标 0 开始。遇到不可逆事件即抛异常，全部成功才返回 `list<Event>`。不使用逐项交付的生成器，不合并同一主键的多次变化。原下标 i 在结果中的下标为 `n - 1 - i`，n 为原事件数。
+
+构造新事件时沿用 `Event::dml()` 的字段约定。库名、表名、时间戳与历史 Table 来自原事件，来源 SQL 传 null。沿用已有不可变结构，镜像数组按值传递，不就地修改原事件，不查询当前 SchemaRepository。无需给 Event 添加正向或反向标记。
+
+| 原类型 | 转换规则 | 必要信息 |
+|---|---|---|
+| INSERT | 创建 DELETE，before 取原 after，after 为 null | 保留已记录的列，定位能力交给下游判断 |
+| DELETE | 创建 INSERT，before 为 null，after 取原 before | 所有可写列都有原值，含自增及不可见普通列，不要求生成列 |
+| UPDATE | 创建 UPDATE，交换 before 与 after | 两侧已记录的列名集合相同，允许两侧同时缺少某列 |
+| DDL | 终止整笔逆向 | 结构变化无法还原被删除的行或列值 |
+
+**部分 UPDATE 先比较列名集合。** `getChangedColumns()` 会把仅在 after 的列视为变更。若原 before 只有 id，after 包含 id 和 note，直接交换会让 note 从变更集合消失。反过来，原 before 独有的 id 会在交换后被误当成要修改的列。因此首版要求两侧列集合相同，比较键的存在性，SQL NULL 计为已知值。通过后复用原有的变更列和镜像完整性判断。参见 [S53](RFC.md#sql-cases)。
+
+跨事务排序由调用方完成。若事务 T1、T2 依次交付，分别含 A、B 和 C、D，恢复时先取 T2 的 D⁻¹、C⁻¹，再取 T1 的 B⁻¹、A⁻¹。应用保留最终结束段的交付顺序和事务边界。XA 采用终态交付顺序，不能按 PREPARE 到达顺序或 GTID 数值排序。是否处理回滚事务由应用根据状态及历史引擎决定。
+
+### 7.2 单个事件生成一个 Sql
+
+对齐 easyswoole/mysqli 的 `CompiledQuery` 字段命名。其 `toDebugSql()` 面向调试，CDC 的纯文本要通过独立执行验证。单独定义 `EasySwoole\MysqlCdc\Sql`，不继承驱动的查询构建器，不要求修改 mysqli。
+
+| 公开成员 | 含义 |
+|---|---|
+| `public readonly EventType $type` | 输出语句类型，用于区分可执行 DML 和仅保留原文的 DDL |
+| `public readonly string $sql` | DML 预处理模板或 DDL 原文 |
+| `public readonly array $parameters` | 从零开始的有序标量列表，可直接交给 `Statement::execute()` |
+| `toPlainText(): string` | 使用相同的编码结果生成完整 DML，DDL 原样返回 |
+
+`Event::toSql()` 是唯一的 SQL 生成入口。不引入切换返回类型的参数、隐式字符串转换或自动执行方法。预处理走 `Client::prepare($sql->sql)` 和 `$stmt->execute($sql->parameters)`，语句由调用方关闭。文本走 `Client::rawQuery($sql->toPlainText())`。`Client::query()` 接收驱动的 QueryBuilder，不把 CDC 对象传进去。
+
+| 职责 | 输入与结果 |
+|---|---|
+| SqlBuilder | 读取一个 Event 的实际类型、历史库表名、列和镜像，组装一条 DML，或保留 DDL 原文 |
+| WhereBuilder | 从当前 before 选唯一键，给出按索引顺序排列的列和值，只供 UPDATE、DELETE 使用 |
+| ValueEncoder | 按历史 Column 和已解码值产生 SQL 表达式及其绑定值。SET、VALUES 和 WHERE 共用相同规则 |
+| Sql | 保留模板、参数和生成时已知的参数位置，负责按需输出纯文本 |
+
+**SQL 生成只看当前事件。** INSERT 按 `Table::columns()` 顺序从 after 取全部可写列。与 DELETE 逆向检查共用可写列定义，排除 `isVirtual()` 和 `isStored()`，用 `array_key_exists` 区分缺列与 NULL。DELETE 仅取 before 中的定位列。
+
+UPDATE 读取当前事件的 `getChangedColumns()`，移除生成列，按历史列序从 after 取值写入 SET。没有可写变化则拒绝生成。对 `attributes->onUpdate` 标识的时间列，已变化或仅在 after 出现时显式赋值，两侧都有且相等时自赋值，缺少 after 值时拒绝生成。自赋值不占参数，避免执行时自动写入当前时间。参见 [MySQL 自动更新时间列](https://dev.mysql.com/doc/refman/8.4/en/timestamp-initialization.html)。
+
+**定位始终读取当前 before。** 例如 id 从 100 改为 200，逆向事件的 before.id 为 200、after.id 为 100，因此相同的生成逻辑会写回 100 并定位 200。WhereBuilder 先检查 PRIMARY，再依次检查 `Table::indexes()` 中的其他唯一索引。各键必须由完整的 NOT NULL 普通列构成，排除前缀、表达式、生成列和含缺失值或 NULL 的候选。只选一个合格键，不拼接不同索引的部分列。SET 参数始终先于 WHERE，见 [S52](RFC.md#sql-cases)。
+
+### 7.3 让预处理与纯文本保持一致
+
+MySQL 的[参数标记](https://dev.mysql.com/doc/refman/8.4/en/prepare.html)只能放在数据值的位置。库、表、列逐段加反引号，内部反引号加倍。字符集名从支持的历史字符集中选择，精度、标度从结构化列定义取得。DML 中没有来自原始查询的 SQL 片段。
+
+构建时区分固定片段和参数。每写入一个参数，就记下它在模板中的字节位置，并顺序追加绑定值。`toPlainText()` 依次复制固定片段和该位置对应的字面量。无需重新扫描 SQL、正则替换问号或调用连接转义函数。即使列名含 `?` 也不会错位。纯文本按需生成，不在每个事件里同时缓存两份完整语句。
+
+| 值 | 模板及绑定 | 纯文本与条件 |
+|---|---|---|
+| SQL NULL | `?`，PHP null | `NULL`，优先于所有类型分支 |
+| PHP 范围内的整数、YEAR | `?`，int | 十进制整数 |
+| 超出有符号范围的 BIGINT UNSIGNED、BIT | `CAST(? AS UNSIGNED)`，十进制字符串 | 例如 `CAST('18446744073709551615' AS UNSIGNED)`，不经 float |
+| DECIMAL | `CAST(? AS DECIMAL(p,s))`，保留标度的十进制字符串 | p、s 为历史精度与标度，示例见 S52 |
+| FLOAT、DOUBLE | `?`，有限 PHP float | 使用可往返、与区域和 PHP 精度配置无关的数字格式，带指数以表达浮点类型 |
+| DATE、TIME、DATETIME、TIMESTAMP | `?`，解码后的日期时间字符串 | 单引号包裹，保留符号和小数秒，TIMESTAMP 使用 UTC |
+| BINARY、VARBINARY、BLOB | `UNHEX(?)`，大写十六进制字符串 | `UNHEX('00FF')`，空字节串写作 `UNHEX('')` |
+| CHAR、VARCHAR、TEXT | `CONVERT(UNHEX(?) USING cs)`，原列字节的十六进制 | cs 为历史列字符集，保留 latin1 等非 UTF-8 字节 |
+| JSON | `CAST(CONVERT(UNHEX(?) USING utf8mb4) AS JSON)`，JSON 文本的十六进制 | 以解码后的 JSON 逻辑值为准，不承诺恢复内部二进制布局及原生扩展类型 |
+| ENUM、SET | `CAST(? AS UNSIGNED)`，历史成员对应的序号或掩码十进制字符串 | 按声明顺序精确匹配，不能唯一还原时拒绝生成 |
+| 空间列 | `ST_GeomFromWKB(UNHEX(?), 0)`，去掉 4 字节 SRID 后的 WKB 十六进制 | 首版仅接受 SRID 0，其他情况拒绝生成 |
+
+字符串参数只包含约定格式的数字、日期时间或十六进制字符。任意业务字节均先转十六进制，避免连接字符集或反斜线模式改变含义。对象中的参数是**实际绑定值**，例如二进制 `00FF` 对应四个 ASCII 字符 `'00FF'`。编码规则参考 MySQL 的[类型转换](https://dev.mysql.com/doc/refman/8.4/en/cast-functions.html)、[UNHEX](https://dev.mysql.com/doc/refman/8.4/en/string-functions.html)、[ENUM](https://dev.mysql.com/doc/refman/8.4/en/enum.html)、[SET](https://dev.mysql.com/doc/refman/8.4/en/set.html) 和 [WKB 构造函数](https://dev.mysql.com/doc/refman/8.4/en/gis-wkb-functions.html)。
+
+### 7.4 失败范围和执行条件
+
+| 调用与异常 | 原因 | 结果 |
+|---|---|---|
+| `toBackEvents()` 抛 `EventReversalException` | `IRREVERSIBLE_DDL` | 纯 DDL 或混合事务含 DDL，整笔不可逆 |
+| 同上 | `INCOMPLETE_IMAGE` | DELETE 缺少可写列，或 UPDATE 两侧列集合不同，整笔不可逆 |
+| `toSql()` 抛 `SqlGenerationException` | `NO_LOCATOR` | 当前 UPDATE 或 DELETE 没有可用唯一键 |
+| 同上 | `MISSING_VALUE` | 当前 INSERT 缺可写列，或 UPDATE 缺必要的目标值 |
+| 同上 | `NO_WRITABLE_CHANGE` | 当前 UPDATE 没有可重建的可写变化 |
+| 同上 | `UNSUPPORTED_VALUE` | 类型、字符集、成员或空间值超出编码范围 |
+
+逆向异常保留原事件从零开始的下标。SQL 异常只描述当前事件，列表中的位置由遍历方掌握。两者均给出原因、库表及相关列，不附行值、参数或完整 SQL。异常若离开回调，沿用现有的未确认重试流程。
+
+**整笔逆向成功仅保证事件列表完整。** 例如没有唯一键的 INSERT 可逆向为 DELETE，其他下游仍可读取镜像。生成该 DELETE 的 SQL 时才会报 `NO_LOCATOR`。逐条转换失败不会撤销调用方已经执行的语句。应用若要在执行前发现整笔的 SQL 生成错误，可先收集全部 `Sql` 再写入。目标库执行阶段的事务、失败回滚和幂等仍由应用控制。
+
+逆向列表额外持有与原事件数量相同的新事件对象，共享历史结构。只有逐条调用 `toSql()` 才分配相应模板和参数。收集整笔 SQL 会增加内存消耗，十六进制参数的字符数是源字节数的两倍。
+
+执行两种 DML 都假设目标结构及起始行状态匹配、连接使用 utf8mb4、`time_zone='+00:00'`、SQL_MODE 接受相应值。显式恢复自增列的 0 需要 `NO_AUTO_VALUE_ON_ZERO`。组件不修改会话、不切换库名、不自动处理冲突。参见 [MySQL 时间类型](https://dev.mysql.com/doc/refman/8.4/en/datetime.html) 和 [SQL 模式](https://dev.mysql.com/doc/refman/8.4/en/sql-mode.html)。
+
+DDL 原文可能依赖源会话的默认库和解析模式。事件上的订阅库名不足以重建全部上下文，且许多 DDL 会[隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html)。因此保留原文供审阅，不解析其中的问号，也不通过改写 DDL 生成逆操作。回滚状态、XA 终态与回调确认继续遵循[第 4 节](#transaction-status)，不新增 SQL 生成专用的订阅分支。

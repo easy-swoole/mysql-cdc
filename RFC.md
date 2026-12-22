@@ -2,7 +2,7 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-[支持范围](#scope) · [启动与清空](#startup) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
+[支持范围](#scope) · [启动与清空](#startup) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [逆向事件与 SQL 提案](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
 
 **阅读约定**　示例中的 P0、P1 等代表同一段日志中可恢复的文件和下一读取位置。除非另有说明，各例独立，订阅库为 `shop`，表使用 InnoDB，行镜像为 FULL。每个示例给出应断言的结果。第 3 节的预期是验收标准，当前实现与验证进度见[状态表](#verification)。已执行的测试单列在第 4 节。
 
@@ -207,6 +207,76 @@ INSERT INTO shop.staging VALUES (7), (8);
 - 提交与回滚遵守相同的确认规则。主动过滤后直接返回或返回 `false` 都视为处理成功。抛异常终止本次订阅。回调中 `stop()` 后正常返回，仍确认本笔。只有本地写入成功才算确认。业务处理与本地确认之间发生中断，允许重新交付未确认事务。不得漏掉应交付的结束段或重发已确认的事务。
 - 比较列序和值时保留类型，显式区分缺列、NULL、空串和二进制值。`isBeforeImageComplete()` 和 `isAfterImageComplete()` 对缺列及不适用的镜像都返回 false。UPDATE 的 `getChangedColumns()` 包含值不同及仅在后镜像出现的列，旧值缺失时无法判定等值写入。
 
+<a id="sql-replay"></a>
+
+### 事务逆向事件与单条 SQL（提案，尚未实现）
+
+**先选事件顺序，再决定如何处理每个事件。** `getEvents()` 已经提供原始事件。新增的 `toBackEvents()` 负责把一笔事务转换为可用于恢复的事件列表。两个列表里的事件都可以直接交给其他下游，只有需要 MySQL 语句时才调用 `toSql()`。设计见[第 7 节](design.md#sql-design)，验收见 [S51 至 S60](#sql-cases)。
+
+| 调用 | 返回 | 约定 |
+|---|---|---|
+| `Transaction::getEvents()` | `list<Event>` | 保持日志原序及原始镜像 |
+| `Transaction::toBackEvents()` | `list<Event>` | 按原序的逆序返回新建的逆向事件，全部转换成功后一次返回 |
+| `Event::toSql()` | `Sql` | 按当前事件生成一条 DML，DDL 仅保留原文 |
+| `Sql::toPlainText()` | `string` | 按需输出与预处理等价的完整 DML，DDL 原样返回 |
+
+例如一笔事务按 A → B → C → D 修改数据，`toBackEvents()` 依次返回 D⁻¹、C⁻¹、B⁻¹、A⁻¹。调用方直接遍历，不能再反转一次。下面的示例对一笔纯 DML 事务先生成全部语句，成功后再交给应用执行。
+
+```php
+$events = $restore ? $transaction->toBackEvents() : $transaction->getEvents();
+$statements = [];
+foreach ($events as $event) {
+    $statements[] = $event->toSql();
+}
+```
+
+#### 逆向事件
+
+| 原事件 | 新事件 | 新 before | 新 after |
+|---|---|---|---|
+| INSERT | DELETE | 原 after | null |
+| DELETE | INSERT | null | 原 before |
+| UPDATE | UPDATE | 原 after | 原 before |
+| DDL | 整笔拒绝逆向 | — | — |
+
+- 新事件沿用原库名、表名、事件时间戳和当时的表结构，`getSql()` 为 null。原事件的来源 SQL、前后镜像和顺序保持不变。原事务的状态、GTID、XA 信息及位点不变。
+- 部分镜像按操作判断。INSERT 可用已有 after 描述要删除的行。DELETE 恢复为 INSERT 时要求原 before 包含全部可写列。UPDATE 首版仅在两侧记录的列名集合相同时交换镜像，两侧都缺的列仍缺失。只在一侧出现的列可能丢失旧值或被误判为变更。列值为 SQL NULL 表示已记录。
+- 任一事件缺少逆向所需的镜像，或事务含 DDL，`toBackEvents()` 抛 `EventReversalException`，指出原事件下标，不返回部分列表。`getEvents()` 仍可完整读取。逆向阶段不选择 SQL 定位键，也不编码参数。
+
+#### 从当前事件生成 SQL
+
+`EasySwoole\MysqlCdc\Sql` 是不可变对象。`$sql->type` 等于当前事件的 `getType()`。`$sql->sql` 是带 `?` 的单条 DML，`$sql->parameters` 是按占位符从左到右排列的 `list<int|float|string|null>`。参数已按表达式编码，可能与行内原始值不同。生成的 DML 不带结尾分号。
+
+对同一条 DML，应用可选择预处理或直接执行纯文本。以下两段示例各自独立，`$client` 指向独立恢复库。
+
+```php
+$sql = $event->toSql();
+$stmt = $client->prepare($sql->sql);
+try {
+    $stmt->execute($sql->parameters);
+} finally {
+    $stmt->close();
+}
+```
+
+```php
+$sql = $event->toSql();
+$client->rawQuery($sql->toPlainText());
+```
+
+- INSERT 从 after 写入全部可写列，包含不可见普通列和显式自增值，排除 VIRTUAL、STORED 生成列。DELETE 用 before 定位。UPDATE 用 before 定位，按历史列序写入 after 中发生变化的可写列，显式保留未变化的自动更新时间列。
+- 定位优先用完整主键，其次按历史索引顺序选第一个可用的唯一键。首版只用全部为 NOT NULL 普通列、无前缀、无表达式、before 中各值齐全且非 NULL 的键。联合键按索引列序连接。不跨镜像补键，不拼全行条件或 `LIMIT 1`。
+- `toSql()` 仅检查当前事件。缺少定位键、所需字段或无法保真编码时抛 `SqlGenerationException`。逆向事件列表创建成功，不保证每条事件都能生成 SQL。应用可在第一条写入前完成整笔转换，如上例所示。
+- 原始 DML 的 `getSql()` 可能为空，也可能是多行共享的来源语句。生成时只读历史结构和当前镜像。DDL 的 `toSql()` 返回原文，`type=DDL`、`parameters=[]`。原文可能依赖源会话、影响外库或隐式提交，仅供审阅。含 DDL 和行事件的事务须单独处理，避免重复写入。
+
+#### 恢复边界
+
+跨事务恢复由调用方保存事务边界，按 binlog 最终结束段从新到旧遍历，每笔只调用一次 `toBackEvents()` 即可。以两阶段 XA 为例，先 PREPARE 的 A 在普通事务 B 提交之后才 COMMIT，交付顺序为 B、A，恢复顺序为 A、B。不能按准备时间或 GTID 数字排序。遇到 DDL 时单独处理结构边界。
+
+正向执行要求目标行处于变化前状态，反向要求处于变化后状态，两者都要求事件发生时的表结构。唯一键无法检测同键数据是否已被覆盖。应用负责隔离目标、检查结果、控制事务及重试。触发器、外键级联、自增计数器等副作用不在行值还原承诺内。
+
+事件列表不包含事务控制语句。回滚状态不触发自动求逆。调用方结合 `getStatus()` 和历史引擎决定处理哪些操作。两个转换方法都不访问数据库或改变订阅状态。异常离开回调时沿用原有的未确认重试规则。
+
 <a id="diagnosis"></a>
 
 ## 2. 从症状定位
@@ -220,6 +290,7 @@ flowchart LR
     A -->|字段和值| F{"核对行"}
     F --> G["列序或类型 · S03、S04、S19、S20、S29、S31、S37、S42、S44、S45、S46、S47 至 S50"]
     F --> H["缺列或 NULL · S05、S13、S31"]
+    A -->|逆向事件与 SQL 提案| S["定位、参数、逆序与执行结果 · S51 至 S60"]
     A -->|回滚交付| R["状态、过滤和重试 · S21 至 S25、S34、S36"]
     A -->|QUERY| Q["对象归属与语句分类 · S26、S27、S32、S33、S35、S38"]
     A -->|交付或确认| I{"核对事务"}
@@ -250,7 +321,7 @@ flowchart LR
 
 ### 验证进度
 
-以 `534500f` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
+以 `734f6c7` 为基线，按当前工作区的分支记录结果。**待实现**表示尚有代码差距，**已实现，待验证**表示行为已有实现但缺少对应验证，**离线验证通过**和**实机验证通过**仅覆盖列出的输入。**验证失败**需附失败输入、版本和实际输出。对于尚未确认源端是否产生的日志，先标注“待采样”，不预设事件序列。
 
 | 场景 | 现有证据 | 下一次验证 |
 |---|---|---|
@@ -274,6 +345,7 @@ flowchart LR
 | S46 | 两版本、两种元数据模式通过，含位字面量、DDL 回放、重启和重新采集 | 其他字符集的位字面量仍需逐一核对源端字节 |
 | S47、S50 | 低精度配置下离线及四组实机验证通过，含改列、重启、XA 提交及回滚 | 其他 PHP 小版本继续核对浮点格式 |
 | S48、S49 | 字段边界、上游场景和两份真实事件集合通过，详见[记录](#field-results) | 增加真实字段样本时保留输入、源端字节及 PHP 预期值 |
+| [S51 至 S60](#sql-cases) | 逆向事件与 SQL 提案，未实现、未验证 | 先独立验证逆向事件，再核对单行 SQL 和两种执行方式的恢复结果 |
 
 ### 已建立的恢复与字段用例
 
@@ -665,15 +737,109 @@ INSERT INTO bits VALUES (1,1,3);
 
 同一混合行依次通过直接解码、普通订阅、字段改名及重排后的恢复、XA PREPARE 后重新打开 SQLite 再 COMMIT 或 ROLLBACK。核对键名、顺序、PHP 类型、值、事务状态与确认位置。准备段不提前交付，终态确认后待决数为 0。源端按 MySQL 8.0、8.4 各运行 MINIMAL 和 FULL 元数据，保留可离线复用的真实事件样本。
 
+<a id="sql-cases"></a>
+
+### 逆向事件与 SQL 验收提案 · S51 至 S60
+
+以下均为待实现的断言，不计入已有通过数。除特别说明，列按示例顺序定义。离线测试先独立断言事件序列、类型和镜像，再对每个事件调用 `toSql()`，核对模板、参数、纯文本及失败阶段。实机对照见 S60。
+
+#### S51　插入与删除互逆
+
+`shop.items(id INT PRIMARY KEY, note VARCHAR(8) NULL)` 插入 `(7, NULL)`。正向类型为 INSERT，参数是 `[7, null]`。反向类型为 DELETE，参数是 `[7]`。若同一行来自 DELETE，交换两项预期。
+
+```sql
+INSERT INTO `shop`.`items` (`id`, `note`) VALUES (?, ?)
+DELETE FROM `shop`.`items` WHERE `id` = ?
+```
+
+另测一条多行 INSERT 同时插入 `(7,NULL)` 和 `(8,NULL)`。即使两行共享来源 SQL，也只生成两条单行语句，参数分别为 `[7,null]` 和 `[8,null]`。去掉主键且无唯一键后，`toBackEvents()` 仍返回两条 DELETE，before.id 依次为 8、7，after 均为 null。原 INSERT 仍能生成 SQL，逆向 DELETE 在调用 `toSql()` 时才报 `NO_LOCATOR`。
+
+#### S52　更新联合主键
+
+`shop.orders(tenant_id INT, id INT, amount DECIMAL(12,2), PRIMARY KEY(tenant_id,id))` 从 `(7,100,'100.00')` 变成 `(7,200,'150.00')`。逆向事件的 before 为 `(7,200,'150.00')`，after 为 `(7,100,'100.00')`。两次 `getChangedColumns()` 都返回 `['id','amount']`。两个事件的 SQL 模板相同。
+
+```sql
+UPDATE `shop`.`orders` SET `id` = ?, `amount` = CAST(? AS DECIMAL(12,2)) WHERE `tenant_id` = ? AND `id` = ?
+```
+
+正向参数为 `[200, '150.00', 7, 100]`，反向为 `[100, '100.00', 7, 200]`。反向纯文本必须定位新键，执行后 `(7,200)` 消失，`(7,100)` 的金额为 `100.00`，其他租户不变。
+
+```sql
+UPDATE `shop`.`orders` SET `id` = 100, `amount` = CAST('100.00' AS DECIMAL(12,2)) WHERE `tenant_id` = 7 AND `id` = 200
+```
+
+#### S53　唯一键选择与部分镜像
+
+下表的 `toSql()` 作用于原事件，最后一列先调用所属事务的 `toBackEvents()`，成功后再测试逆向事件。
+
+| 输入 | 原事件 SQL | 逆向结果 |
+|---|---|---|
+| 无主键，有 `UNIQUE(b,a)`，两列均为 NOT NULL，删除完整行 `a=1,b=2` | 条件按 b、a 排列，参数 `[2,1]` | INSERT 按列序绑定 `[1,2]` |
+| 完整 DELETE 仅有普通索引、可空唯一键、前缀唯一键或函数唯一键 | 分别报 `NO_LOCATOR` | 均可生成逆向 INSERT |
+| S51 表的 DELETE 只有 before.id=7 | 删除成功 | 逆向缺 note，报 `INCOMPLETE_IMAGE` |
+| UPDATE 的 before 只有 id=7，after 有 id=7、note=NULL | 参数 `[null,7]` | 逆向缺旧 note，报 `INCOMPLETE_IMAGE` |
+| before 有 id=7、note=NULL，after 只有 note='x' | 更新成功 | 逆向缺新 id，报 `INCOMPLETE_IMAGE`，不把 id 当成待写列 |
+| 两侧都有 id=7，note 从 NULL 变成空串，另有一列两侧均未记录 | 只更新 note | 逆向仍缺同一列，变更列只有 note，参数 `[null,7]`，恢复后 `note IS NULL` 为 1 |
+
+#### S54　列属性及历史结构
+
+插入包含自增 id=42、不可见普通列 n=3、虚拟列 v 和存储生成列 g 的行，列清单只有 id、n，参数为 `[42,3]`。更新 n 时，若另有自动更新时间列 ts 且前后等值，必须包含自赋值 `ts = ts`，不能额外绑定当前时间。若 ts 已变化，正反向分别绑定新旧时间。若更新 n 时两份镜像均缺 ts 且其余列集合相同，事件可逆，两次 `toSql()` 均报 `MISSING_VALUE`。没有可写变化时由 `toSql()` 报 `NO_WRITABLE_CHANGE`。
+
+事件交付后再将 n 改名为 qty 并调整列序，旧事件仍生成 n，新事件使用 qty。XA 准备段恢复后的 SQL 与同一事件未重启时逐项相同。
+
+#### S55　文本、二进制与占位符
+
+列名包含问号和一个反引号时，保留问号并将内部反引号写两次。utf8mb4 值由问号、单引号、反斜线和 NUL 组成，参数为 `'3F275C00'`，模板表达式为 `CONVERT(UNHEX(?) USING utf8mb4)`，纯文本为 `CONVERT(UNHEX('3F275C00') USING utf8mb4)`。标识符中的问号不消耗参数。分别开启和关闭 `NO_BACKSLASH_ESCAPES`，回读 `HEX()` 均为 `3F275C00`。同一行另测 latin1 的 `E9`、BLOB 的 `00FF`、空串和 NULL，不能相互替换。
+
+#### S56　字段保真
+
+- `BIGINT UNSIGNED` 和 `BIT(64)` 最大值均绑定 `'18446744073709551615'`，回读无符号十进制相同。`DECIMAL(12,4)` 的 `'12.3000'` 保留四位。低精度 PHP 配置下复用 S47 的有限浮点样本，比较相应宽度的浮点值。
+- 使用[时区示例](#values)的行，按 UTC 恢复后时间戳与原行相同，DATETIME 的墙上时间不变。对 SQL NULL、JSON `null`、JSON 字符串 `"null"` 查询 `IS NULL` 和 `JSON_TYPE()`，结果依次为 `(1,NULL)`、`(0,'NULL')`、`(0,'STRING')`。
+- `ENUM('春','秋')` 的秋写入序号 2，`SET('甲','乙','丙')` 的甲和丙写入掩码 5。不能唯一确定序号的空成员报 `UNSUPPORTED_VALUE`。SRID 0 的 POINT(1,2) 回读 SRID、WKB 相同，首版非零 SRID 报 `UNSUPPORTED_VALUE`。
+
+#### S57　事务内逆序与失败范围
+
+同一事务依次执行以下四步。只调用 `toBackEvents()`，先核对事件，不生成 SQL。表中元组为 `(id, name)`。
+
+| 原下标与操作 | 逆向下标与操作 | 逆向 before | 逆向 after |
+|---|---|---|---|
+| 3 · D 删除 | 0 · INSERT | null | `(2,'李四')` |
+| 2 · C 修改主键 1→2 | 1 · UPDATE | `(2,'李四')` | `(1,'李四')` |
+| 1 · B 改名 | 2 · UPDATE | `(1,'李四')` | `(1,'张三')` |
+| 0 · A 插入 | 3 · DELETE | `(1,'张三')` | null |
+
+逐项断言新旧对象不同，库、表、时间戳和历史结构对应原事件。新事件 `getSql()` 均为 null。连续两次求逆结果等值，`getEvents()` 仍为 A、B、C、D，原始镜像和来源 SQL 不变。再将 B 的旧 name 从镜像中移除，整次逆向报 `INCOMPLETE_IMAGE`，原下标为 1，即使已处理 D、C 也不返回前缀。
+
+#### S58　跨事务顺序、状态与位点
+
+XA 分支 X 准备、普通事务 Y 提交、X 提交。准备阶段零回调，应用保存的交付次序为 Y、X，恢复时先遍历 X 的逆向事件，再遍历 Y 的逆向事件。每笔内部顺序由 `toBackEvents()` 确定。
+
+对相同行镜像分别构造已提交与已回滚的事务，原始列表相同，显式求逆的结果也相同。检查状态、GTID、XA 标识及位点未变。回调内两种转换均不写 SQLite。分别让逆向异常和 SQL 生成异常离开回调，重启仍从 P0 重读。应用决定忽略并正常返回时，沿用原确认流程推进到 P1。
+
+#### S59　DDL 边界
+
+`ALTER TABLE items DROP COLUMN note` 的原事件 `toSql()` 返回 DDL，`sql` 与 `toPlainText()` 逐字等于日志原文，`parameters=[]`。纯 DDL 事务及建表 DDL 与写行事件混合的事务，`getEvents()` 均保留所有原始事件。两者调用 `toBackEvents()` 均报 `IRREVERSIBLE_DDL`，定位到原 DDL 下标，不返回任何逆向行。
+
+#### S60　独立恢复库双向验证
+
+在 Docker MySQL 8.0、8.4 分别准备同结构的初态 V1 和执行源事务后的 V2。每条路径从独立副本开始，库名保持一致，恢复连接使用 utf8mb4、UTC 和兼容的 SQL_MODE。参数化路径逐条 prepare、execute、close，文本路径逐条 rawQuery。每条路径使用同一批事件，按原事务划分执行。
+
+| 起点 | 方向 | 执行方式 | 期望终态 |
+|---|---|---|---|
+| V1 | 按交付顺序取 `getEvents()`，逐条 `toSql()` | 参数化、纯文本各一次 | 两份均等于 V2 |
+| V2 | 按交付逆序取 `toBackEvents()`，逐条 `toSql()` | 参数化、纯文本各一次 | 两份均等于 V1 |
+
+至少包含两笔连续修改同一行的事务、一次主键变更、一次多行写入和一条未触及的对照行。按键核对行数、键集合、字段值及类型，字节列比较 HEX，JSON 比较逻辑值。两条路径互相一致且各自与源快照相同才通过。另测应用先收集一笔事务的所有 SQL，最后一条因无定位键失败，应用未执行任何写入。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
 
 <a id="field-results"></a>
 
-### 本轮字段验证
+### 734f6c7 字段验证
 
-基线 `534500f` 加当前工作区。PHP 8.5.11、PHPUnit 10.5.67，单元测试 **2,719 项、14,354 次断言通过**。本轮新增 S47 至 S50 共 4 项，4 项通过。计分限于上述样本。配置 `serialize_precision=6`、`precision=5` 另跑 219 项离线测试、2,375 次断言通过。独立 Docker 恢复套件 2 项、54 次断言通过，包含待决 XA 跨文件恢复和进程强杀重启。
+测试在提交 `734f6c7` 前的工作区执行。PHP 8.5.11、PHPUnit 10.5.67，单元测试 **2,719 项、14,354 次断言通过**。本轮新增 S47 至 S50 共 4 项，4 项通过。计分限于上述样本。配置 `serialize_precision=6`、`precision=5` 另跑 219 项离线测试、2,375 次断言通过。独立 Docker 恢复套件 2 项、54 次断言通过，包含待决 XA 跨文件恢复和进程强杀重启。
 
 | MySQL | GTID | 元数据 | 集成用例 / 断言 | 低精度配置字段复测 | S12 万行回放 | V09 宽表与大字段 |
 |---|---|---|---:|---:|---:|---:|
