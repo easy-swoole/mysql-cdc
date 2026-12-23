@@ -17,6 +17,10 @@ final class ConfigTest extends TestCase
     #[TestWith([['checkpointInterval' => null]])]
     #[TestWith([['maxTransactionEvents' => '1']])]
     #[TestWith([['maxTransactionBytes' => null]])]
+    #[TestWith([['tables' => ['t' => true]]])]
+    #[TestWith([['excludeTables' => [1]]])]
+    #[TestWith([['tempDir' => null]])]
+    #[TestWith([['transactionBufferBytes' => '12']])]
     #[TestWith([['serverId' => '1']])]
     #[TestWith([['sqlitePath' => null]])]
     #[TestWith([['allowPartialRowImages' => 'true']])]
@@ -48,6 +52,19 @@ final class ConfigTest extends TestCase
         }
         $this->expectException(InvalidArgumentException::class);
         new Config([$key => -1]);
+    }
+
+    public function testBufferOptions(): void
+    {
+        $config = new Config();
+        self::assertSame(sys_get_temp_dir(), $config->getTempDir());
+        self::assertSame(8 * 1024 * 1024, $config->getTransactionBufferBytes());
+        $config->setTempDir('/data/cdc');
+        $config->setTransactionBufferBytes(1234);
+        self::assertSame('/data/cdc', $config->getTempDir());
+        self::assertSame(1234, $config->getTransactionBufferBytes());
+        $this->expectException(InvalidArgumentException::class);
+        new Config(['transactionBufferBytes' => 0]);
     }
 
     public function testBatchHeartbeat(): void

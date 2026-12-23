@@ -9,6 +9,8 @@ use EasySwoole\MysqlCdc\Event as ChangeEvent;
 use EasySwoole\MysqlCdc\EventType as ChangeType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\Table;
+use EasySwoole\MysqlCdc\Storage\BufferOptions;
+use EasySwoole\MysqlCdc\Storage\EventBuffer;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
 use EasySwoole\MysqlCdc\TransactionStatus;
@@ -24,11 +26,27 @@ final class TransactionAssembler
     private ?string $sql = null;
     /** @var list<ChangeEvent> 与 changes 共享同一批 DDL 对象。 */
     private array $ddlEvents = [];
-    /** @var list<ChangeEvent> */
-    private array $changes = [];
+    private readonly EventBuffer $changes;
+    private int $eventCount = 0;
 
-    public function __construct(private readonly string $serverUuid, private readonly ?TransactionLimits $limits = null)
+    public function __construct(
+        private readonly string $serverUuid, private readonly ?TransactionLimits $limits,
+        BufferOptions $buffer, private readonly bool $staging,
+    ) {
+        $this->changes = new EventBuffer($buffer);
+    }
+
+    /** 跳转仍按原规则验证每行和计数。只有 XA 可能需要保留准备段。 */
+    public function collectRow(string $file): bool
     {
+        $this->countEvent($file);
+        return !$this->staging || $this->xaId !== null;
+    }
+
+    private function countEvent(string $file): void
+    {
+        ++$this->eventCount;
+        $this->limits?->checkEvents($file, $this->start, $this->gtid, $this->eventCount);
     }
 
     /** 在应用 DDL 或展开行之前按连续物理位置检查。心跳不占日志空间。 */
@@ -53,16 +71,15 @@ final class TransactionAssembler
         }
     }
 
-    public function add(Event $event, TableMap $map, Table $table, ?array $before, ?array $after, string $file): void
+    public function add(Event $event, TableMap $map, Table $table, ?array $before, ?array $after): void
     {
-        $this->limits?->checkEvents($file, $this->start, $this->gtid, count($this->changes) + 1);
         $type = match ($event->type) {
             EventType::WRITE_ROWS => ChangeType::INSERT,
             EventType::UPDATE_ROWS => ChangeType::UPDATE,
             EventType::DELETE_ROWS => ChangeType::DELETE,
         };
-        $this->changes[] = ChangeEvent::dml($type, $map->database, $map->table, $table,
-            $before, $after, $event->timestamp, $this->sql);
+        $this->changes->append(ChangeEvent::dml($type, $map->database, $map->table, $table,
+            $before, $after, $event->timestamp, $this->sql));
     }
 
     public function query(Event $event, string $file, ChangeEvent|QueryKind|XaCommand $query): ?Transaction
@@ -99,8 +116,8 @@ final class TransactionAssembler
                 ? TransactionStatus::ROLLED_BACK : TransactionStatus::COMMITTED);
         }
         if ($query instanceof ChangeEvent) {
-            $this->limits?->checkEvents($file, $this->start, $this->gtid, count($this->changes) + 1);
-            $this->changes[] = $query;
+            $this->countEvent($file);
+            $this->changes->append($query);
             $this->ddlEvents[] = $query;
         }
         // 外库和已知无影响的语句不增加业务事件，仍须遵守外围事务边界。
@@ -195,13 +212,14 @@ final class TransactionAssembler
             throw new BinlogException('无效的事务结束位置');
         }
         $transaction = new Transaction($this->gtid, $xid, $end->serverId, $this->serverUuid,
-            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes,
+            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes->finish(),
             $this->ddlEvents, $phase, $this->xaId, status: $status);
         $this->xaId = null;
         $this->xaEnded = false;
         $this->start = $this->gtid = $this->sql = null;
         $this->begun = false;
-        $this->changes = $this->ddlEvents = [];
+        $this->eventCount = 0;
+        $this->ddlEvents = [];
         return $transaction;
     }
 

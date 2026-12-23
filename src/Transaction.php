@@ -11,10 +11,11 @@ use EasySwoole\MysqlCdc\Exception\EventReversalException;
 final class Transaction
 {
     private readonly ?TransactionStatus $status;
+    private readonly EventCollection $events;
 
     /**
      * @internal
-     * @param list<Event> $events
+     * @param list<Event>|EventCollection $events
      * @param list<Event> $ddlEvents
      */
     public function __construct(
@@ -26,7 +27,7 @@ final class Transaction
         private readonly int $startPosition,
         private readonly int $endPosition,
         private readonly int $timestamp,
-        private readonly array $events,
+        array|EventCollection $events,
         private readonly array $ddlEvents,
         /** @internal */
         public readonly ?XaPhase $xaPhase = null,
@@ -34,6 +35,7 @@ final class Transaction
         private readonly ?string $prepareGtid = null,
         TransactionStatus $status = TransactionStatus::COMMITTED,
     ) {
+        $this->events = is_array($events) ? new EventCollection($events, count($events)) : $events;
         $this->status = match ($xaPhase) {
             XaPhase::PREPARE => null,
             XaPhase::ROLLBACK, XaPhase::DIRECT_ROLLBACK => TransactionStatus::ROLLED_BACK,
@@ -79,7 +81,7 @@ final class Transaction
     }
 
     /** @internal 以已持久化的准备段补齐最终结束段的行镜像。 */
-    public function withPreparedEvents(array $events, ?string $gtid): self
+    public function withPreparedEvents(EventCollection $events, ?string $gtid): self
     {
         return new self($this->gtid, $this->xid, $this->serverId, $this->serverUuid, $this->binlogFile,
             $this->startPosition, $this->endPosition, $this->timestamp, $events, [], $this->xaPhase, $this->xaId, $gtid);
@@ -120,18 +122,26 @@ final class Transaction
         return $this->timestamp;
     }
 
-    /** @return list<Event> */
-    public function getEvents(): array
+    public function hasEvents(): bool
+    {
+        return $this->getEventCount() > 0;
+    }
+
+    public function getEventCount(): int
+    {
+        return count($this->events);
+    }
+
+    public function getEvents(): EventCollection
     {
         return $this->events;
     }
 
-    /** @return list<Event> 只转换本笔的行事件，不改变状态、原事件及确认位置。 */
-    public function toBackEvents(): array
+    /** 整笔逆向完成后才交出集合。遇到不可逆事件仍报告原下标。 */
+    public function toBackEvents(): EventCollection
     {
-        $result = [];
-        for ($i = count($this->events) - 1; $i >= 0; --$i) {
-            $event = $this->events[$i];
+        $result = $this->events->newBuffer();
+        foreach ($this->events->reverse() as $i => $event) {
             $before = $event->getBefore();
             $after = $event->getAfter();
             $type = match ($event->getType()) {
@@ -152,10 +162,10 @@ final class Transaction
                     throw new EventReversalException('INCOMPLETE_IMAGE', $i, $event, (string) array_key_first($missing));
                 }
             }
-            $result[] = Event::dml($type, $event->getDatabase(), $event->getTable(), $event->getSchema(),
-                $after, $before, $event->getTimestamp(), null);
+            $result->append(Event::dml($type, $event->getDatabase(), $event->getTable(), $event->getSchema(),
+                $after, $before, $event->getTimestamp(), null));
         }
-        return $result;
+        return $result->finish();
     }
 
     /** CREATE TABLE ... SELECT 可同时包含 DDL 和行变更。 */

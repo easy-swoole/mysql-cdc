@@ -60,6 +60,8 @@ PHP;
             'host' => '127.0.0.1', 'user' => 'root', 'database' => 'cdc_test', 'serverId' => 19013,
             'checkpointBatchSize' => $this->config->getCheckpointBatchSize(),
             'checkpointInterval' => $this->config->getCheckpointInterval(),
+            'tempDir' => $this->config->getTempDir(),
+            'transactionBufferBytes' => $this->config->getTransactionBufferBytes(),
             'port' => $this->config->getPort(), 'sqlitePath' => $this->config->getSqlitePath(),
         ];
         if (getenv('CDC_TEST_CA_FILE')) {

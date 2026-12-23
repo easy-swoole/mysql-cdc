@@ -5,22 +5,17 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Storage;
 
 use EasySwoole\MysqlCdc\CheckpointError;
-use EasySwoole\MysqlCdc\Event;
-use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
-use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
 use PDO;
 
-/** @internal 与位点共用 SQLite 连接和事务。仅保存待决分支，每张涉及的表保留一份当时的结构。 */
+/** @internal 分支头、块和断点的写入由 CheckpointStore 的同一事务保护。 */
 final class XaStore
 {
-    // BLOB 依次存放版本、源端准备时间、行数、SHA-256 和序列化数据。
-    private const VERSION = 2;
-    private const HEADER_SIZE = 9;
-    private const DIGEST_SIZE = 32;
+    private const VERSION = 3;
+    // 版本、准备时间、行数、块数、总字节数、分支摘要。
+    private const HEADER_SIZE = 21 + 32;
 
     public static function create(PDO $db): void
     {
@@ -32,187 +27,137 @@ final class XaStore
             binlog_start INTEGER NOT NULL,
             payload BLOB NOT NULL
         )');
+        $db->exec('CREATE TABLE cdc_xa_chunk (
+            xid TEXT NOT NULL,
+            sequence INTEGER NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY (xid, sequence)
+        ) WITHOUT ROWID');
+        // 终态确认、人工删除和跳转发布均通过删除头记录清理相应块。
+        $db->exec('CREATE TRIGGER cdc_xa_delete AFTER DELETE ON cdc_xa_transaction
+            BEGIN DELETE FROM cdc_xa_chunk WHERE xid = OLD.xid; END');
     }
 
-    /** @return list<string> */
-    private static function floatingColumns(Table $schema): array
-    {
-        $names = [];
-        foreach ($schema->columns() as $column) {
-            if ($column->columnType->base->isFloatingPoint()) {
-                $names[] = $column->name;
-            }
-        }
-        return $names;
-    }
-
-    /** 仅处理有值的浮点列，避免 serialize_precision 舍入。缺列与 NULL 原样保留。 */
-    private static function convertFloats(?array $image, array $columns, bool $encode): ?array
-    {
-        if ($image === null) {
-            return null;
-        }
-        foreach ($columns as $name) {
-            if (!isset($image[$name])) {
-                continue;
-            }
-            if ($encode) {
-                $image[$name] = pack('e', $image[$name]);
-            } else {
-                if (!is_string($image[$name]) || strlen($image[$name]) !== 8) {
-                    throw new \UnexpectedValueException('浮点列编码长度异常');
-                }
-                $image[$name] = unpack('e', $image[$name])[1];
-            }
-        }
-        return $image;
+    private static function digest(
+        string $xid, ?string $gtid, string $file, int $start, int $end,
+    ): \HashContext {
+        $hash = hash_init('sha256');
+        hash_update($hash, serialize([$xid, $gtid, $file, $start, $end]));
+        return $hash;
     }
 
     public static function prepare(PDO $db, Transaction $tx): void
     {
-        $tables = $floats = $rows = $sqlIds = $statements = [];
-        foreach ($tx->getEvents() as $event) {
-            $table = $event->getTable();
-            $schema = $event->getSchema();
-            $tables[$table] ??= SnapshotCodec::encodeTable($schema);
-            $columns = $floats[$table] ??= self::floatingColumns($schema);
-            // 批量写入时整条原始 SQL 只保存一次，避免按行复制大语句。
-            $sql = $event->getSql();
-            if ($sql !== null && !isset($sqlIds[$sql])) {
-                $sqlIds[$sql] = count($statements);
-                $statements[] = $sql;
-            }
-            $sqlId = $sql === null ? null : $sqlIds[$sql];
-            $rows[] = [$event->getType()->value, $event->getDatabase(), $table,
-                self::convertFloats($event->getBefore(), $columns, true),
-                self::convertFloats($event->getAfter(), $columns, true), $event->getTimestamp(), $sqlId];
-        }
-        // 只序列化标量和数组，保留二进制字段、NULL 及整数类型。外库分支也存空记录。
-        $header = pack('CNN', self::VERSION, $tx->getTimestamp(), count($rows));
-        $payload = serialize([$tables, $statements, $rows]);
-        unset($tables, $statements, $rows, $sqlIds);
+        $xid = $tx->getXaId();
+        $gtid = $tx->getGtid();
+        $file = $tx->getBinlogFile();
+        $start = $tx->getStartPosition();
+        $end = $tx->getEndPosition();
+        // 先保留 XID，重复时不得触碰原有块。头部填充完成前事务不可见。
         $insert = $db->prepare('INSERT INTO cdc_xa_transaction
             (xid, prepare_gtid, binlog_file, binlog_position, binlog_start, payload)
-            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(xid) DO NOTHING');
-        $insert->bindValue(1, $tx->getXaId());
-        $insert->bindValue(2, $tx->getGtid());
-        $insert->bindValue(3, $tx->getBinlogFile());
-        $insert->bindValue(4, $tx->getEndPosition(), PDO::PARAM_INT);
-        $digest = self::digest($tx->getXaId(), $tx->getGtid(), $header, $payload);
-        $insert->bindValue(5, $tx->getStartPosition(), PDO::PARAM_INT);
-        $insert->bindValue(6, $header . $digest . $payload, PDO::PARAM_LOB);
-        unset($payload);
-        $insert->execute();
+            VALUES (?, ?, ?, ?, ?, zeroblob(0)) ON CONFLICT(xid) DO NOTHING');
+        $insert->execute([$xid, $gtid, $file, $end, $start]);
         if ($insert->rowCount() !== 1) {
-            throw new CheckpointException(CheckpointError::XA_ALREADY_EXISTS, "重复 XA PREPARE {$tx->getXaId()}");
+            throw new CheckpointException(CheckpointError::XA_ALREADY_EXISTS, "重复 XA PREPARE {$xid}");
         }
+        $hash = self::digest($xid, $gtid, $file, $start, $end);
+        $bytes = self::HEADER_SIZE;
+        $sequence = 0;
+        $put = $db->prepare('INSERT INTO cdc_xa_chunk (xid, sequence, payload) VALUES (?, ?, ?)');
+        $put->bindValue(1, $xid);
+        foreach ($tx->getEvents()->blocks() as $block) {
+            $put->bindValue(2, $sequence++, PDO::PARAM_INT);
+            $put->bindValue(3, $block, PDO::PARAM_LOB);
+            $put->execute();
+            $bytes += strlen($block);
+            hash_update($hash, $block);
+        }
+        $header = pack('CNNNP', self::VERSION, $tx->getTimestamp(), $tx->getEventCount(), $sequence, $bytes);
+        hash_update($hash, $header);
+        $save = $db->prepare('UPDATE cdc_xa_transaction SET payload = ? WHERE xid = ?');
+        $save->bindValue(1, $header . hash_final($hash, true), PDO::PARAM_LOB);
+        $save->bindValue(2, $xid);
+        $save->execute();
     }
 
-    /** 监控只读固定长度头部，不加载行镜像。 */
+    /** 监控只读固定长度头部，不读取块。 */
     public static function pending(PDO $db): array
     {
         $result = [];
-        $size = self::HEADER_SIZE;
-        $query = $db->query("SELECT xid, prepare_gtid, binlog_file, binlog_position,
-            substr(payload, 1, {$size}) AS header, length(payload) AS payload_bytes FROM cdc_xa_transaction ORDER BY rowid");
+        $query = $db->query('SELECT xid, prepare_gtid, binlog_file, binlog_position, payload
+            FROM cdc_xa_transaction ORDER BY rowid');
         while ($row = $query->fetch(PDO::FETCH_ASSOC)) {
-            $info = self::header($row['header']);
-            unset($row['header']);
+            $info = self::header($row['payload']);
+            unset($row['payload'], $info['chunk_count']);
             $result[] = $row + $info;
         }
         return $result;
     }
 
-    private static function header(string $header): array
+    private static function header(string $payload): array
     {
-        if (strlen($header) !== self::HEADER_SIZE || ord($header[0]) !== self::VERSION) {
+        if (strlen($payload) !== self::HEADER_SIZE || ord($payload[0]) !== self::VERSION) {
             throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段格式不支持或头部不完整');
         }
-        return unpack('Cversion/Nprepared_at/Nevent_count', $header);
-    }
-
-    private static function select(PDO $db, Transaction $end, bool $staging, string $columns): array
-    {
-        $sql = "SELECT {$columns} FROM cdc_xa_transaction WHERE xid = :xid";
-        if ($staging) {
-            $sql .= " UNION ALL SELECT {$columns} FROM inherited_xa WHERE xid = :xid";
-        }
-        $select = $db->prepare($sql);
-        $select->execute(['xid' => $end->getXaId()]);
-        $record = $select->fetch(PDO::FETCH_ASSOC);
-        if ($record === false) {
-            throw new CheckpointException(CheckpointError::XA_NOT_FOUND,
-                "缺少 XA PREPARE {$end->getXaId()}，可能早于订阅起点或待决记录已丢失");
-        }
-        return $record;
+        return unpack('Cversion/Nprepared_at/Nevent_count/Nchunk_count/Ppayload_bytes', $payload);
     }
 
     public static function restore(
         PDO $db, Transaction $end, bool $staging = false, ?TransactionLimits $limits = null,
+        BufferOptions $buffer = new BufferOptions(),
     ): Transaction {
-        if ($limits !== null) {
-            // 重启后限额可能已收紧。先读固定长度头部，超限时不把完整载荷取回 PHP。
-            $size = self::HEADER_SIZE;
-            $meta = self::select($db, $end, $staging, "prepare_gtid, binlog_file, binlog_start, binlog_position,
-                substr(payload, 1, {$size}) AS header");
-            $limits->checkBytes($meta['binlog_file'], $meta['binlog_start'], $meta['prepare_gtid'], $meta['binlog_position']);
-            $limits->checkEvents($meta['binlog_file'], $meta['binlog_start'], $meta['prepare_gtid'],
-                self::header($meta['header'])['event_count']);
+        $xid = $end->getXaId();
+        $sql = 'SELECT *, 0 AS inherited FROM main.cdc_xa_transaction WHERE xid = :xid';
+        if ($staging) {
+            $sql .= ' UNION ALL SELECT *, 1 FROM inherited_xa WHERE xid = :xid';
         }
-        $record = self::select($db, $end, $staging, 'prepare_gtid, payload');
-        $gtid = $record['prepare_gtid'];
-        $header = substr($record['payload'], 0, self::HEADER_SIZE);
+        $select = $db->prepare($sql);
+        $select->execute(['xid' => $xid]);
+        $record = $select->fetch(PDO::FETCH_ASSOC);
+        $select->closeCursor();
+        if ($record === false) {
+            throw new CheckpointException(CheckpointError::XA_NOT_FOUND,
+                "缺少 XA PREPARE {$xid}，可能早于订阅起点或待决记录已丢失");
+        }
+        $header = $record['payload'];
         $info = self::header($header);
-        $digest = substr($record['payload'], self::HEADER_SIZE, self::DIGEST_SIZE);
-        $payload = substr($record['payload'], self::HEADER_SIZE + self::DIGEST_SIZE);
-        unset($record);
-        if (!hash_equals($digest, self::digest($end->getXaId(), $gtid, $header, $payload))) {
-            throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段校验失败');
-        }
-        try {
-            // 反序列化失败时由下方检查统一报告 INVALID_XA。
-            $data = @unserialize($payload, ['allowed_classes' => false]);
-            unset($payload);
-            if (!is_array($data) || !array_is_list($data) || count($data) !== 3
-                || !is_array($data[0]) || !array_is_list($data[1]) || !array_is_list($data[2])
-                || count($data[2]) !== $info['event_count']) {
-                throw new \UnexpectedValueException('准备段结构或行数不一致');
+        $file = $record['binlog_file'];
+        $start = $record['binlog_start'];
+        $gtid = $record['prepare_gtid'];
+        $limits?->checkBytes($file, $start, $gtid, $record['binlog_position']);
+        $limits?->checkEvents($file, $start, $gtid, $info['event_count']);
+        // 旧 XID 结束后可以在工作库重用。块的来源必须和本次命中的头一致。
+        $source = $record['inherited'] ? 'original' : 'main';
+        $read = $db->prepare("SELECT sequence, payload FROM {$source}.cdc_xa_chunk WHERE xid = ? ORDER BY sequence");
+        $read->execute([$xid]);
+        $hash = self::digest($xid, $gtid, $file, $start, $record['binlog_position']);
+        $bytes = self::HEADER_SIZE;
+        $sequence = $count = 0;
+        $events = new EventBuffer($buffer);
+        while ($row = $read->fetch(PDO::FETCH_ASSOC)) {
+            if ($row['sequence'] !== $sequence++ || $sequence > $info['chunk_count']) {
+                throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块序号不连续：{$xid}");
             }
-            [$tables, $sql, $rows] = $data;
-            unset($data);
-            $schemas = $floats = [];
-            // 逐项替换已解码的行，避免同时保留两份完整列表。
-            for ($i = 0, $count = count($rows); $i < $count; ++$i) {
-                $row = $rows[$i];
-                if (!array_is_list($row) || count($row) !== 7) {
-                    throw new \UnexpectedValueException('行记录不完整');
-                }
-                [$type, $database, $name, $before, $after, $timestamp, $sqlId] = $row;
-                $kind = EventType::from($type);
-                if (!isset($tables[$name]) || $kind === EventType::DDL
-                    || ($kind === EventType::INSERT ? $before !== null : !is_array($before))
-                    || ($kind === EventType::DELETE ? $after !== null : !is_array($after))
-                    || ($sqlId !== null && (!is_int($sqlId) || !is_string($sql[$sqlId] ?? null)))) {
-                    throw new \UnexpectedValueException('行镜像、表结构或 SQL 引用无效');
-                }
-                $schemas[$name] ??= SnapshotCodec::decodeTable(...$tables[$name]);
-                $columns = $floats[$name] ??= self::floatingColumns($schemas[$name]);
-                $rows[$i] = Event::dml($kind, $database, $name, $schemas[$name],
-                    self::convertFloats($before, $columns, false),
-                    self::convertFloats($after, $columns, false), $timestamp, $sqlId === null ? null : $sql[$sqlId]);
+            $bytes += strlen($row['payload']);
+            hash_update($hash, $row['payload']);
+            try {
+                $decoded = EventCodec::decode($row['payload']);
+            } catch (\Throwable $error) {
+                throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块解码失败：{$xid}", $error);
             }
-        } catch (\Throwable $error) {
-            throw new CheckpointException(CheckpointError::INVALID_XA, 'XA 准备段解码失败', $error);
+            foreach ($decoded as $event) {
+                $events->append($event);
+                ++$count;
+            }
+            unset($decoded);
         }
-        return $end->withPreparedEvents($rows, $gtid);
-    }
-
-    private static function digest(string $xid, ?string $gtid, string $header, string $payload): string
-    {
-        $context = hash_init('sha256');
-        hash_update($context, $xid . "\0" . $gtid . "\0" . $header);
-        hash_update($context, $payload);
-        return hash_final($context, true);
+        hash_update($hash, substr($header, 0, -32));
+        if ($sequence !== $info['chunk_count'] || $count !== $info['event_count'] || $bytes !== $info['payload_bytes']
+            || !hash_equals(substr($header, -32), hash_final($hash, true))) {
+            throw new CheckpointException(CheckpointError::INVALID_XA, "XA 准备段校验失败：{$xid}");
+        }
+        return $end->withPreparedEvents($events->finish(), $gtid);
     }
 
     public static function forget(PDO $db, string $xid, bool $staging = false): void

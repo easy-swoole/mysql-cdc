@@ -88,7 +88,7 @@ final class CheckpointTracker
             return;
         }
         $this->pendingDigest = $digest;
-        $business = (bool) $tx->getEvents();
+        $business = $tx->hasEvents();
         $count = $business ? ++$this->businessCount : ++$this->emptyCount;
         if ($count >= ($business ? $this->batchSize : self::EMPTY_BATCH)) {
             $this->flush();

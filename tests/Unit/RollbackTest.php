@@ -166,7 +166,7 @@ final class RollbackTest extends SubscriptionTestCase
                 function (Transaction $tx) use ($answer, &$calls) {
                     ++$calls;
                     self::assertSame(self::XA, $tx->getXaId());
-                    self::assertSame([], $tx->getEvents());
+                    self::assertFalse($tx->hasEvents());
                     self::assertTrue($tx->isCommitted());
                     $this->session->stop();
                     return $answer;
@@ -200,7 +200,8 @@ final class RollbackTest extends SubscriptionTestCase
         $checkpoint = $this->store->load();
         $pending = $this->store->pendingXa();
         $db = new PDO('sqlite:' . $this->store->path);
-        self::assertSame($db->query('SELECT length(payload) FROM cdc_xa_transaction')->fetchColumn(),
+        self::assertSame($db->query('SELECT length(payload) +
+            (SELECT sum(length(payload)) FROM cdc_xa_chunk) FROM cdc_xa_transaction')->fetchColumn(),
             $pending[0]['payload_bytes']);
         try {
             (new SubscriptionSession())->run($checkpoint, [...$this->branch(), $this->prepare()], $this->store, null);
@@ -257,7 +258,7 @@ final class RollbackTest extends SubscriptionTestCase
                     self::assertSame('abababab-abab-abab-abab-abababababab:100', $tx->getPrepareGtid());
                     self::assertSame('abababab-abab-abab-abab-abababababab:102', $tx->getGtid());
                     self::assertSame(['id'], $tx->getEvents()[0]->getSchema()->getColumnNames());
-                    $seen[] = array_map(static fn($event) => $event->getAfter(), $tx->getEvents());
+                    $seen[] = array_map(static fn($event) => $event->getAfter(), iterator_to_array($tx->getEvents()));
                     if ($failure !== null) {
                         throw $failure;
                     }

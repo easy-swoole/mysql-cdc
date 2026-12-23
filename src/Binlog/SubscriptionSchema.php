@@ -30,16 +30,31 @@ final class SubscriptionSchema
     private readonly SchemaRepository $repository;
     private readonly SchemaContext $context;
 
-    public function __construct(StartupSnapshot $snapshot, private readonly bool $checkCascades = false)
-    {
+    private readonly array $included;
+    private readonly array $excluded;
+
+    public function __construct(
+        StartupSnapshot $snapshot, private readonly bool $checkCascades = false,
+        array $tables = [], array $excludeTables = [],
+    ) {
         $checkpoint = $snapshot->checkpoint;
         $this->repository = $snapshot->repository();
         $this->context = new SchemaContext($checkpoint->database, $checkpoint->lowerCaseTableNames === 1);
+        $this->included = array_fill_keys(array_map($this->context->normalize(...), $tables), true);
+        $this->excluded = array_fill_keys(array_map($this->context->normalize(...), $excludeTables), true);
     }
 
     public function table(TableMap $map): ?Table
     {
-        return $this->subscribed($map->database) ? $this->repository->getTable($map->database, $map->table) : null;
+        if (!$this->subscribed($map->database)) {
+            return null;
+        }
+        // 只在 TABLE_MAP 选择行。未选表仍可参与 LIKE、改名和分区交换。
+        $name = $this->context->normalize($map->table);
+        if (isset($this->excluded[$name]) || ($this->included && !isset($this->included[$name]))) {
+            return null;
+        }
+        return $this->repository->getTable($map->database, $map->table);
     }
 
     public function apply(Query $query, ?int $version, int $timestamp): ChangeEvent|QueryKind|XaCommand

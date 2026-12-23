@@ -24,6 +24,8 @@
 
 ### 责任边界
 
+- **一个实例订阅一个库。** 多库由调用者分别创建 Config 和 MysqlCdc，分配独立的 serverId、sqlitePath 和协程或进程。各自建立复制连接、确认、重试、停止，可共用 tempDir。跨库事务按各库投影分别交付，不提供跨实例原子确认、全局顺序或统一去重。
+
 - 开发阶段只维护当前实现和当前存储格式。接口、内部逻辑及持久化格式允许直接调整，无需保留旧调用路径、兼容读取或数据迁移。恢复仍须按断点对应的历史表结构解码。
 - 调用方按公开 API 和参数类型使用组件，为每个订阅配置独立的持久化路径和复制客户端 ID。一次只运行一个消费入口。调用顺序错误、直接组合内部类、手工修改 SQLite 的结果不在兼容保证内。配置入口拒绝类型错误，不猜测配置值。
 - 业务回调必须同步完成。调用方负责下游的事务、去重、重试和异步任务生命周期。CDC 忽略返回值，不执行返回的生成器，也不等待其他协程。回调抛出异常时本笔不确认。
@@ -261,7 +263,7 @@ INSERT INTO shop.staging VALUES (7), (8);
 `subscribe()` 对有订阅库事件且已知最终结果的事务统一回调，**不设回滚过滤开关**。调用方自行决定哪些事件用于同步、审计或忽略。接口定义和调用示例见 [设计第 4 节](design.md#transaction-status)。
 
 - `getStatus()` 返回 `TransactionStatus::COMMITTED` 或 `TransactionStatus::ROLLED_BACK`。`isCommitted()` 和 `isRolledBack()` 对同一笔已交付事务恰有一个为真。普通提交、成功的 DDL 和单阶段 XA 提交均为 COMMITTED。
-- 普通回滚保留 binlog 实际记录的行。本段 XA END 后匹配同一分支的直接回滚使用当前内存行。两阶段 XA PREPARE 只暂存，独立的 COMMIT 或 ROLLBACK 恢复准备段后才交付。一次消费尝试中，每笔有订阅库事件的结束段回调一次，保留跨表、多语句的事件顺序和原始前后镜像。
+- 普通回滚保留 binlog 实际记录的行。本段 XA END 后匹配同一分支的直接回滚使用当前事务缓存中的行。两阶段 XA PREPARE 只暂存，独立的 COMMIT 或 ROLLBACK 恢复准备段后才交付。一次消费尝试中，每笔有订阅库事件的结束段回调一次，保留跨表、多语句的事件顺序和原始前后镜像。
 - 以日志中的事务组为交付单位。客户端的一笔事务可能对应多个日志组，组件不跨组猜测合并。回滚状态不保证每行修改都已撤销。非事务表的修改可能保留，应用可依据事件发生时的 `getSchema()->engine` 决定如何处理。只同步已提交数据的应用可在回调中检查 `isRolledBack()` 后直接返回。
 - 无日志记录的回滚不补造事件。普通空事务和已确认仅含外库事件的 XA 不触发业务回调。独立 XA 结束段缺失准备记录时默认停止，可通过决策回调[显式跳过](#phase1-cases)。准备记录损坏始终停止，两者都不能判定为空分支。`rows()` 和 `events()` 维持原有的逐行及原始事件语义。
 
@@ -319,6 +321,24 @@ $cdc->subscribe(
 
 设计见[订阅生命周期](design.md#reconnect)，验收见 [S121 至 S130](#disconnect-cases)。
 
+<a id="buffers"></a>
+
+### 表过滤与事务缓存
+
+```php
+$config->setTables(['orders', 'order_items']);
+$config->setExcludeTables(['order_items']);
+$config->setTempDir('/data/cdc/tmp');
+$config->setTransactionBufferBytes(8 * 1024 * 1024);
+```
+
+- `tables` 和 `excludeTables` 均为表名列表，默认空。前者为空表示全部，排除优先。按源库表名大小写规则精确匹配，无通配符或正则。订阅开始时固定配置，自动重连沿用。`events()` 输出原流，`rows()`、`subscribe()` 和 `seekToGtid()` 使用相同的行过滤规则。
+- 订阅库全量采集结构、解析并交付 DDL。多表 DDL 和来源 SQL 保留原文，过滤不提供数据脱敏。按 TABLE_MAP 当时的名字选择行。被排除的行不解码、不计事件数，物理字节上限仍覆盖整组。普通纯过滤事务按空组确认。混合事务一次交付所有命中事件，回滚状态不变。
+- XA 的交付范围在准备时确定。过滤后零行仍持久化准备记录。重启变更规则后旧分支按准备时的结果交付，即使该表已被排除。不会补回以前未收集的行。新规则从实际重读的断点生效，可能改变未落盘批次的重放结果。
+- `tempDir` 留空或默认使用 `sys_get_temp_dir()`，使用已存在的本地可写目录。`transactionBufferBytes` 为正整数，默认 8 MiB，按事件估算开销决定何时转入临时文件。它与两个硬限制独立，不能限制单包、单行、单块、结构或应用持有对象的峰值。临时文件只在溢出时创建，读写失败抛 `TransactionBufferException`，不重连、不确认失败事务。文件由事件集合持有，释放最后引用后回收，不能用于恢复。
+- 业务始终按完整事务同步回调。`getEvents()` 和 `toBackEvents()` 返回只读 `EventCollection`，支持重复 foreach、count、从 0 开始的下标读取。文件集合推荐顺序遍历。`hasEvents()` 和 `getEventCount()` 无需解码。需要 PHP 数组时显式 `iterator_to_array($events)`，其内存由调用方承担。
+- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点 v7、XA v3，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
+
 <a id="runtime"></a>
 
 ### 轮转等待、重连分类与运行状态
@@ -349,7 +369,7 @@ $config->setMaxTransactionEvents(50000);      // 业务事件数
 $config->setMaxTransactionBytes(32 * 1024 * 1024); // 单个日志组的物理字节
 ```
 
-两项均为非负整数，默认 0 表示该项不限。仅约束 subscribe 和 seekToGtid 的事务组装，包含 XA。事件数按订阅库行变化和 DDL 计，一次 UPDATE 算一条。字节数从组起点至当前事件末尾，包含控制事件及同组外库字节，不含心跳。XA 准备和终态按各自物理组计算。等于上限允许，超过抛 `TransactionLimitException`，包含文件、组起点、限制名、阈值、观测值及可用 GTID。不得交付半笔、跳过、重连或在异常退出时补写。调整限额后从最后断点重试。原始包和单行可能已分配，两项限制都不能保证 PHP 不发生 OOM。
+两项均为非负整数，默认 0 表示该项不限。仅约束 subscribe 和 seekToGtid 的事务组装，包含 XA。事件数按命中的行变化和订阅库 DDL 计，一次 UPDATE 算一条。字节数从组起点至当前事件末尾，包含控制事件及同组外库字节，不含心跳。XA 准备和终态按各自物理组计算。等于上限允许，超过抛 `TransactionLimitException`，包含文件、组起点、限制名、阈值、观测值及可用 GTID。不得交付半笔、跳过、重连或在异常退出时补写。调整限额后从最后断点重试。原始包和单行可能已分配，两项限制都不能保证 PHP 不发生 OOM。
 
 见[实现设计](design.md#runtime-design)及[验收 S131 至 S144](#runtime-cases)。
 
@@ -361,8 +381,8 @@ $config->setMaxTransactionBytes(32 * 1024 * 1024); // 单个日志组的物理�
 
 | 调用 | 返回 | 约定 |
 |---|---|---|
-| `Transaction::getEvents()` | `list<Event>` | 保持日志原序及原始镜像 |
-| `Transaction::toBackEvents()` | `list<Event>` | 按原序的逆序返回新建的逆向事件，全部转换成功后一次返回 |
+| `Transaction::getEvents()` | `EventCollection` | 保持日志原序及原始镜像 |
+| `Transaction::toBackEvents()` | `EventCollection` | 按原序的逆序返回新建的逆向事件，全部转换成功后一次返回 |
 | `Event::toSql()` | `Sql` | 按当前事件生成一条 DML，DDL 仅保留原文 |
 | `Sql::toPlainText()` | `string` | 按需输出与预处理等价的完整 DML，DDL 原样返回 |
 
@@ -506,6 +526,7 @@ flowchart LR
 | [S111 至 S120](#checkpoint-cases) | 离线回归、双版本强杀恢复和本地规模测试通过，见[断点验证](#checkpoint-results) | 高延迟磁盘、真实下游与跳转发布时强杀仍需专项实测 |
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
+| [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
 
 ### 已建立的恢复与字段用例
 
@@ -598,7 +619,7 @@ flowchart LR
 
 #### S28　区分损坏的本地摘要和源端历史变化
 
-使用同一有效 v6 断点的独立副本，保持表结构、文件名和位置不变。只修改 `cdc_checkpoint.history_digest` 这一列。
+使用同一有效 v7 断点的独立副本，保持表结构、文件名和位置不变。只修改 `cdc_checkpoint.history_digest` 这一列。
 
 | 输入 | `getCheckpoint()` | `subscribe($callback, StartupMode::RESUME)` 的预期 |
 |---|---|---|
@@ -859,7 +880,7 @@ INSERT INTO bits VALUES (1,1,3);
 
 - JSON DOUBLE 必须生成合法数字，读回后与解码出的双精度数逐位一致。`1.0`、`-0.0` 保留浮点形式，JSON 整数和定点数沿用原有表示。非有限值停止解码。
 - 普通事务与两阶段 XA 对相同 FLOAT、DOUBLE 镜像给出相同的 PHP float。按 IEEE 754 字节比较正负零、极小值和高精度小数。仅要求保留源端实际存入的精度。前后镜像分别校验，SQL NULL 及缺列保持原样。
-- XA 载荷使用当前格式 v2。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
+- XA 载荷使用当前格式 v3。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
 
 #### S48　字段宽度与位图边界
 
@@ -1003,7 +1024,7 @@ XA 分支 X 准备、普通事务 Y 提交、X 提交。准备阶段零回调，
 
 #### S62　缺失处理的返回值与终态
 
-P0 后遇到独立 XA 结束段，结束位置 P1，之后有一笔普通事务 C。分别对 COMMIT、ROLLBACK 执行以下矩阵。传入的 `getXaId()`、`getGtid()`、文件和结束位置与日志一致，状态分别为 COMMITTED、ROLLED_BACK，`getPrepareGtid()` 为 null，`getEvents()` 为 `[]`。该结束段业务回调始终为 0 次。
+P0 后遇到独立 XA 结束段，结束位置 P1，之后有一笔普通事务 C。分别对 COMMIT、ROLLBACK 执行以下矩阵。传入的 `getXaId()`、`getGtid()`、文件和结束位置与日志一致，状态分别为 COMMITTED、ROLLED_BACK，`getPrepareGtid()` 为 null，`getEvents()` 为空集合，`hasEvents()` 为 false。该结束段业务回调始终为 0 次。
 
 | 缺失处理 | 预期 |
 |---|---|
@@ -1120,7 +1141,7 @@ P0 已确认，接着两笔外库普通事务尚未刷新，P3 为独立 XA 结�
 
 #### S82　第一阶段 · XA 冲突、容量和定点删除
 
-已确认 A、B，B 为零行准备段。`getPendingXaTransactions()` 的 `payload_bytes` 等于对应 BLOB 字节数，含头部与摘要，B 也大于 0。再次 PREPARE A 报 `XA_ALREADY_EXISTS`，原始 A、B 和位点不变，不进入缺失回调。磁盘写失败仍报 `STORAGE_ERROR`。停订后 `forgetPendingXa($xidA)` 只删本地 A，位点、摘要、结构和 B 不变。不存在报 `XA_NOT_FOUND`，锁冲突或写失败不删除。分别验证后来出现旧结束段走 S62、重新使用 A 准备新行后只恢复新行。人工删除会放弃准备数据，须核对该 XID 对应的分支。禁止自动按时间或行数删除。
+已确认 A、B，B 为零行准备段。`getPendingXaTransactions()` 的 `payload_bytes` 等于分支头与全部块的 BLOB 字节数之和，含摘要，B 也大于 0。再次 PREPARE A 报 `XA_ALREADY_EXISTS`，原始 A、B 和位点不变，不进入缺失回调。磁盘写失败仍报 `STORAGE_ERROR`。停订后 `forgetPendingXa($xidA)` 只删本地 A，位点、摘要、结构和 B 不变。不存在报 `XA_NOT_FOUND`，锁冲突或写失败不删除。分别验证后来出现旧结束段走 S62、重新使用 A 准备新行后只恢复新行。人工删除会放弃准备数据，须核对该 XID 对应的分支。禁止自动按时间或行数删除。
 
 #### S83　第一阶段 · 刷新后的历史 XA
 
@@ -1396,6 +1417,66 @@ G100 准备 A，G101 普通写入，G102 结束 A。对应落盘时 lastGtid 依
 
 工作库演进时同样检查事务上限。超限时正式位置、结构和 XA 保持不变。错误包含实际文件、组起点、阈值和观测值，不能触发 onDisconnect。events 与 rows 不受组装限制。
 
+<a id="buffer-cases"></a>
+
+### 表过滤、缓存和 XA 分块 · S145 至 S158
+
+#### S145　精确过滤
+
+空列表接收全部。包含 t、u 并排除 u 时，同一事务写 t、u、tt，只交付 t。按源端大小写模式判断 T。只读具名行同样过滤，原始流不裁剪。缺 TABLE_MAP 仍停止。
+
+#### S146　未选表的历史结构
+
+仅选 t。创建 u、修改列名、改名为 t 后插入，三条 DDL 仍按原序交付，新行按新列名解码。改回 u 后行不交付。
+
+#### S147　空组、回滚与上限
+
+全被过滤的普通事务零回调，结束后推进。混合组回滚只交付命中行，状态为 ROLLED_BACK。过滤行不占事件额度，物理字节超限仍拒绝。
+
+#### S148　XA 跨过滤规则
+
+只选 t 时准备含 t、u 的 A 和仅含 u 的 B。改为只选 u 后结束 A、B，A 只交付 t，B 无回调且不触发缺失决策。两笔终态均删除对应准备段。
+
+#### S149　独立实例
+
+两个库使用独立 serverId 和 SQLite，共用临时目录。一个停止、失败或清空时另一个的锁、进度和已保留事件均可独立使用。
+
+#### S150　目录与失败
+
+小事务无临时文件。强制溢出至不存在的目录，回调数为 0，原位点不变。改到有效目录重试成功。目录中的其他文件不变。
+
+#### S151　文件集合
+
+低阈值写入多块，正序、重复遍历、交错读取和下标访问结果相同。事务仅回调一次。回调后保留集合仍可读取，释放最后引用时回收资源。
+
+#### S152　逆向预检
+
+多块 A、B、C 的逆向结果为 C⁻¹、B⁻¹、A⁻¹。即使第一块含不可逆 DDL 或缺列，也必须在返回逆向集合前抛出并报告原下标，不泄漏部分结果。
+
+#### S153　异常与强杀
+
+文件写入或读取失败停止。回调抛错、断线、持有缓存时 SIGKILL 均不允许确认未完成事务。重启从原断点整笔重读，不扫描共享目录。
+
+#### S154　跳转缓存
+
+普通 DML 跳转逐行校验并计数，无业务事件缓存。相同阈值下 XA PREPARE 必须保存完整命中行。工作库失败不修改正式库。
+
+#### S155　多块 XA
+
+准备含大量行及二进制、浮点值的分支，关闭再打开 SQLite，提交和回滚均一次交付完整原序。待决摘要的 event_count、payload_bytes 等于实际值，结束后头和块均为 0。
+
+#### S156　不完整准备段
+
+删除中间块、篡改末块、错误顺序或计数均报 INVALID_XA，不回调，不进入缺失决策，位点及分支不变。
+
+#### S157　原子写入与清理
+
+第二块插入失败不留下分支头、块或新断点。终态确认失败保留所有块。人工删除仅删除指定分支，重置与清空移除全部块。
+
+#### S158　跳转中的块归属
+
+工作库读取继承分支，结束后重用同一 XID。发布成功只保留新块，发布中断时旧头、旧块、结构和位点完全不变。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
@@ -1404,19 +1485,28 @@ G100 准备 A，G101 普通写入，G102 结束 A。对应落盘时 lastGtid 依
 
 ### 本轮架构调整验证
 
-以 `b42c5df` 之后的工作区为准。PHP 8.5.11、PHPUnit 10.5.67，两个隔离 MySQL 实例均开启 GTID，使用 MINIMAL 表元数据。
+以 `cce6379` 之后的工作区为准。PHP 8.5.11、PHPUnit 10.5.67，两个隔离 MySQL 实例均开启 GTID，使用 MINIMAL 表元数据。
 
 | 套件 | 通过用例 | 断言 |
 |---|---:|---:|
-| 单元测试 | 2,863 | 15,442 |
-| MySQL 8.0.46 集成测试 | 1,673 | 49,104 |
-| MySQL 8.4.13 集成测试 | 1,673 | 49,107 |
+| 单元测试 | 2,888 | 15,569 |
+| MySQL 8.0.46 集成测试 | 1,674 | 49,116 |
+| MySQL 8.4.13 集成测试 | 1,674 | 49,119 |
 | 独立 Docker 恢复测试 | 4 | 210 |
 
 - [RollbackTest](tests/Unit/RollbackTest.php) 验证决策严格返回值、异常与停止、损坏载荷不进入决策、重复准备和定点删除。[SeekTest](tests/Unit/SeekTest.php) 验证刷新前准备的行继续使用 `price`，刷新后的行使用 `amount`，并逐条核对生成的 SQL。
 - [SqlTest](tests/Unit/SqlTest.php) 覆盖联合键变更、部分镜像、二进制、SET、自动时间列和 DDL 操作分类。[SubscribeTest](tests/Integration/SubscribeTest.php) 在六种排序规则上分别使用文本主键和复合唯一键，以预处理与纯文本逆向再正向执行。每一步核对目标行和对照行。
 - [SubscribeTest](tests/Integration/SubscribeTest.php) 和 [XaTest](tests/Integration/XaTest.php) 验证跨文件跳转、重置拒绝后续相关 DDL、缺失 XA 决策及同名分支重用。离线用 SQLite 触发器使合并失败，核对旧状态与重试结果。模拟持锁者退出后，下次持锁者清理残留工作文件。
-- 上表按套件统计，规模测试单列。S51 至 S144 中仍有组合待验收。跳转发布期间的真实强杀、独立恢复库全字段回放、大规模定位成本、历史快照导入导出评估仍需专项验证。独立 Docker 恢复测试覆盖正常订阅中的故障。
+- 上表按套件统计，规模测试单列。S51 至 S158 中仍有组合待验收。跳转发布期间的真实强杀、独立恢复库全字段回放、大规模定位成本、历史快照导入导出评估仍需专项验证。独立 Docker 恢复测试覆盖正常订阅中的故障。
+
+<a id="buffer-results"></a>
+
+### S145 至 S158 验证记录
+
+- S145 至 S148。[TableFilterTest](tests/Unit/TableFilterTest.php) 覆盖精确表名、排除优先、大小写、混合回滚、改名进出范围及物理字节限制。准备 A、B 的保留行数为 1、0。重启更换过滤规则后只交付 A 的原有 t 行，B 不进入缺失决策，结束后无待决记录。
+- S149 至 S154。[EventBufferTest](tests/Unit/EventBufferTest.php) 强制文件缓存，核对交错迭代、下标、逆向原下标、匿名文件链接数、不可用目录、文件截断、回调失败和跳转缓存策略。[SubscribeTest](tests/Integration/SubscribeTest.php) 在两个版本上分别以两个独立实例共用一个目录，跨库事务分别得到 id=10 和 20，清空第二个实例不影响第一个。缓存阈值 1 字节时强杀停在第 5 笔回调的进程，恢复只交付 4、5。[RecoveryTest](tests/Docker/RecoveryTest.php) 在同样阈值下验证断线重放及源端重启。
+- S155 至 S158。[XaChunkTest](tests/Unit/XaChunkTest.php) 将 3 行拆成 3 块，COMMIT 和 ROLLBACK 均只交付一次，删除后保留的事件仍可读取。缺块、换序、坏块及替换成另一个有效块均停止。通过 SQLite 触发器中断第二块写入及终态确认，核对回滚结果。[FloatPrecisionTest](tests/Unit/FloatPrecisionTest.php) 核对多块浮点和二进制字节。[SeekTest](tests/Unit/SeekTest.php) 中断块发布后旧块逐字节不变，重试后同名 A 和未变化的 B 分别还原 4 和 2。双版本 [XaTest](tests/Integration/XaTest.php) 强制文件缓存，验证 XA 恢复后的来源 SQL 和二进制镜像。
+- [RowStreamTest](tests/Workload/RowStreamTest.php) 另计 4 项、26 个断言。单整型列、8 MiB 缓存阈值、单笔 10 万行，拆成 100、1,000、10,000 个行事件，每组回调一次，逐行校验 id 和最终位点。一次本地采样 PHP 峰值依次为 23.0、23.1、23.1 MiB。另测 10 万笔单行事务。数据由本地构造，不能推算宽表内存上限或线上吞吐。磁盘写入失败通过不可用目录和 SQLite 触发器验证，未执行真实满盘实验。
 
 <a id="runtime-results"></a>
 
@@ -1566,18 +1656,18 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 6. 待决问题
 
-XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。第三批的大 XA 分段或压缩、SQLite 空间回收、快速恢复仍待独立论证。保留严格的完整前缀校验，`clear()` 只负责逻辑清空。优先级表示讨论顺序。
+XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。XA 分块压缩、SQLite 空间回收、快速恢复仍待独立论证。保留严格的完整前缀校验，`clear()` 只负责逻辑清空。优先级表示讨论顺序。
 
 | 优先级 | 当前风险 | 需要决定的事项 | 依据 |
 |---|---|---|---|
 | P1 | 大文件使首次回调变慢，完全相同的已读前缀不能证明源端未重建 | 是否引入额外的源端重建标识，先测量当前恢复成本 | S02、V01 |
-| P1 | 大事务占用内存，长时间悬挂的分支占用磁盘 | 按 V02 至 V04 评估是否分段暂存。最早时间和告警由调用方按记录统计。不能按超时自动删除分支 | S08、V02 至 V04 |
+| P1 | 大事务占用内存，长时间悬挂的分支占用磁盘 | 按 V02 至 V04 评估块大小和压缩收益。最早时间和告警由调用方按记录统计。不能按超时自动删除分支 | S08、V02 至 V04 |
 | P2 | Group Replication 下的首次采集尚未验证 | 取得实际事件样本再决定采集窗口规则，暂不整体放宽白名单 | V06 |
 | P2 | 大量准备段清理后 SQLite 文件可能保留已分配空间 | 观察后续复用和 WAL 增长，再决定维护策略 | V03、V04 |
 
-### 第三批及后续待决
+### 后续待决
 
-表级过滤须先确定改名、规则变化及跨起点 XA 的语义。大事务磁盘溢出与 XA 压缩须先验证逆向遍历、内存峰值及异常清理。另保留跨主 GTID 集合接续、头尾快速校验、一致快照导入及多库共享复制流评估，本轮均不实现。
+XA 压缩、跨主 GTID 集合接续、头尾快速校验和一致快照导入仍需独立评估。多库由应用创建独立实例，组件不协调多库共享复制流。
 
 ### 已确定的支持边界
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\Mysqli\Config as MysqliConfig;
 
 class Config extends MysqliConfig
@@ -13,6 +14,15 @@ class Config extends MysqliConfig
 
     /** 保存表结构的 SQLite 数据库文件路径。 */
     protected string $sqlitePath = '';
+
+    /** @var list<string> 精确表名，空列表表示全部。 */
+    protected array $tables = [];
+    /** @var list<string> 排除优先。 */
+    protected array $excludeTables = [];
+
+    /** 大事务文件目录。空字符串使用系统临时目录。 */
+    protected string $tempDir = '';
+    protected int $transactionBufferBytes = BufferOptions::DEFAULT_BYTES;
 
     /** 普通非空事务的合并确认笔数，1 表示逐笔确认。 */
     protected int $checkpointBatchSize = 1;
@@ -29,6 +39,59 @@ class Config extends MysqliConfig
 
     /** 采集和演进时拒绝新增级联更新或删除的外键。 */
     protected bool $checkCascadingForeignKeys = false;
+
+    public function getTables(): array
+    {
+        return $this->tables;
+    }
+
+    public function setTables(array $tables): void
+    {
+        $this->tables = self::names($tables);
+    }
+
+    public function getExcludeTables(): array
+    {
+        return $this->excludeTables;
+    }
+
+    public function setExcludeTables(array $tables): void
+    {
+        $this->excludeTables = self::names($tables);
+    }
+
+    private static function names(array $names): array
+    {
+        if (!array_is_list($names)) {
+            throw new \TypeError('表过滤配置必须是表名列表');
+        }
+        foreach ($names as $name) {
+            if (!is_string($name) || $name === '') {
+                throw new \TypeError('表名必须是非空字符串');
+            }
+        }
+        return $names;
+    }
+
+    public function getTempDir(): string
+    {
+        return $this->tempDir === '' ? sys_get_temp_dir() : $this->tempDir;
+    }
+
+    public function setTempDir(string $directory): void
+    {
+        $this->tempDir = $directory;
+    }
+
+    public function getTransactionBufferBytes(): int
+    {
+        return $this->transactionBufferBytes;
+    }
+
+    public function setTransactionBufferBytes(int $bytes): void
+    {
+        $this->transactionBufferBytes = self::positive('transactionBufferBytes', $bytes);
+    }
 
     public function getCheckpointBatchSize(): int
     {
@@ -120,9 +183,17 @@ class Config extends MysqliConfig
         if (array_key_exists('sqlitePath', $data) && !is_string($data['sqlitePath'])) {
             throw new \TypeError('MySQL CDC 配置项类型错误：sqlitePath');
         }
-        foreach (['checkpointBatchSize', 'checkpointInterval'] as $key) {
+        if (array_key_exists('tempDir', $data) && !is_string($data['tempDir'])) {
+            throw new \TypeError('MySQL CDC 配置项类型错误：tempDir');
+        }
+        foreach (['checkpointBatchSize', 'checkpointInterval', 'transactionBufferBytes'] as $key) {
             if (array_key_exists($key, $data)) {
                 self::positive($key, $data[$key]);
+            }
+        }
+        foreach (['tables', 'excludeTables'] as $key) {
+            if (array_key_exists($key, $data)) {
+                self::names($data[$key]);
             }
         }
         foreach (['maxTransactionEvents', 'maxTransactionBytes'] as $key) {

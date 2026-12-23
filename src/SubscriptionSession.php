@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 
 /** @internal 一次串行订阅。顺序交付完成后，交由 CheckpointTracker 决定何时提交。 */
@@ -26,8 +27,19 @@ final class SubscriptionSession
         private readonly int $intervalMs = 1000,
         private readonly ?SubscriptionMonitor $monitor = null,
         private readonly ?TransactionLimits $limits = null,
+        private readonly array $tables = [],
+        private readonly array $excludeTables = [],
+        private readonly BufferOptions $buffer = new BufferOptions(),
     ) {
         $this->history = new BinlogHistory();
+    }
+
+    public static function fromConfig(Config $config, ?SubscriptionMonitor $monitor = null): self
+    {
+        return new self($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
+            $config->getCheckpointBatchSize(), $config->getCheckpointInterval(), $monitor,
+            TransactionLimits::fromConfig($config), $config->getTables(), $config->getExcludeTables(),
+            new BufferOptions($config->getTransactionBufferBytes(), $config->getTempDir()));
     }
 
     public function isStopping(): bool
@@ -58,8 +70,9 @@ final class SubscriptionSession
         }
         $history = $this->history;
         $stream = $history->track($checkpoint, $events);
-        $decoder = new SchemaDecoder($snapshot, $this->checkCascades);
-        foreach ($decoder->stream($stream, $this->allowPartialRowImages, $this->limits) as $item) {
+        $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->tables, $this->excludeTables);
+        $items = $decoder->stream($stream, $this->allowPartialRowImages, $this->limits, $this->buffer, $store->isStaging());
+        foreach ($items as $item) {
             if ($this->stopping) {
                 break;
             }
@@ -100,7 +113,7 @@ final class SubscriptionSession
     ): ?Transaction {
         if ($tx->xaPhase?->usesPreparedBranch()) {
             try {
-                $tx = $store->restoreXa($tx, $this->limits);
+                $tx = $store->restoreXa($tx, $this->limits, $this->buffer);
             } catch (CheckpointException $error) {
                 if ($error->reason !== CheckpointError::XA_NOT_FOUND || $onMissingXa === null || $onMissingXa($tx) !== true) {
                     throw $error;
@@ -118,7 +131,7 @@ final class SubscriptionSession
                 }
             }
         }
-        if ($callback !== null && $tx->xaPhase !== XaPhase::PREPARE && $tx->getEvents()) {
+        if ($callback !== null && $tx->xaPhase !== XaPhase::PREPARE && $tx->hasEvents()) {
             $callback($tx);
         }
         return $tx;

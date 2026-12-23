@@ -10,6 +10,8 @@ use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Storage\BufferOptions;
+use EasySwoole\MysqlCdc\Storage\EventBuffer;
 use EasySwoole\MysqlCdc\Storage\XaStore;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
@@ -30,6 +32,7 @@ final class FloatPrecisionTest extends TestCase
             $table = $schema->getTable('d', 't');
             $values = [1.2345678901234567, 1.0, -0.0, 0.1, 1.0e-300, PHP_FLOAT_MAX, PHP_FLOAT_MIN, 5e-324];
             $changes = [];
+            $buffer = new EventBuffer(new BufferOptions(1));
             foreach ($values as $value) {
                 $bytes = pack('e', $value);
                 $json = BinaryJson::decode("\x0b" . $bytes);
@@ -39,13 +42,17 @@ final class FloatPrecisionTest extends TestCase
                 $image = ['v' => $value, 'f' => unpack('g', pack('g', 1.2))[1], 'b' => $bytes, 'n' => null];
                 $changes[] = Event::dml(EventType::UPDATE, 'd', 't', $table, $image, ['v' => -$value] + $image, 1, null);
             }
+            foreach ($changes as $change) {
+                $buffer->append($change);
+            }
             $db = new PDO('sqlite::memory:');
             XaStore::create($db);
-            XaStore::prepare($db, new Transaction(null, null, 1, 's', 'log.1', 4, 104, 1, $changes, [],
+            XaStore::prepare($db, new Transaction(null, null, 1, 's', 'log.1', 4, 104, 1, $buffer->finish(), [],
                 XaPhase::PREPARE, 'a'));
-            self::assertSame(2, XaStore::pending($db)[0]['version']);
+            self::assertSame(3, XaStore::pending($db)[0]['version']);
             $end = new Transaction(null, null, 1, 's', 'log.1', 104, 204, 2, [], [], XaPhase::COMMIT, 'a');
-            $restored = XaStore::restore($db, $end)->getEvents();
+            self::assertSame(count($changes), $db->query('SELECT count(*) FROM cdc_xa_chunk')->fetchColumn());
+            $restored = XaStore::restore($db, $end, buffer: new BufferOptions(1))->getEvents();
             self::assertCount(count($changes), $restored);
             foreach ($changes as $i => $event) {
                 self::assertSame(['v'], $restored[$i]->getChangedColumns());

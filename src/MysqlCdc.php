@@ -114,20 +114,22 @@ class MysqlCdc
      */
     public function events(StartupMode $mode = StartupMode::AUTO): \Generator
     {
-        foreach ($this->session($mode) as [, $events]) {
+        foreach ($this->session($mode, clone $this->config) as [, $events]) {
             yield from $events;
         }
     }
 
     /**
-     * 从同一断点的结构和日志开始，按事件发生时的列名逐行读取订阅库。
+     * 从同一断点的结构和日志开始，按事件发生时的列名逐行读取命中的表。
      * 行镜像可能来自最终回滚的 XA。业务消费请使用 subscribe()。
      * @return \Generator<int, NamedRow>
      */
     public function rows(StartupMode $mode = StartupMode::AUTO): \Generator
     {
-        foreach ($this->session($mode) as [$snapshot, $events]) {
-            yield from (new SchemaDecoder($snapshot, $this->config->isCheckCascadingForeignKeys()))->decode($events);
+        $config = clone $this->config;
+        foreach ($this->session($mode, $config) as [$snapshot, $events]) {
+            yield from (new SchemaDecoder($snapshot, $config->isCheckCascadingForeignKeys(),
+                $config->getTables(), $config->getExcludeTables()))->decode($events);
         }
     }
 
@@ -149,11 +151,7 @@ class MysqlCdc
             $this->monitor = new SubscriptionMonitor();
             $retry = new SubscriptionRetry($mode, $this->monitor);
             do {
-                $session = $this->subscription = new SubscriptionSession(
-                    $config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
-                    $config->getCheckpointBatchSize(), $config->getCheckpointInterval(), $this->monitor,
-                    TransactionLimits::fromConfig($config),
-                );
+                $session = $this->subscription = SubscriptionSession::fromConfig($config, $this->monitor);
                 try {
                     foreach (self::stream($config, $serverId, $store, $retry->mode(), $session, $retry)
                         as [$snapshot, $events]) {
@@ -194,9 +192,8 @@ class MysqlCdc
     }
 
     /** 只读入口始终只打开一条流，迭代期间持锁。 */
-    private function session(StartupMode $mode): \Generator
+    private function session(StartupMode $mode, Config $config): \Generator
     {
-        $config = clone $this->config;
         $serverId = self::serverId($config);
         $store = new CheckpointStore($config->getSqlitePath());
         $lock = $this->acquire($store);

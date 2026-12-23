@@ -203,6 +203,7 @@ final class XaTest extends MySqlTestCase
     public function testPreparedMultiStatementRowsKeepSqlTypesAndOrder(): void
     {
         $this->runXa(function (): void {
+            $this->config->setTransactionBufferBytes(1);
             $this->cdc->initialize();
             $this->sql->query("XA START {$this->a}");
             $insert = "INSERT INTO {$this->table} VALUES (1,X'ff00'),(2,NULL)";
@@ -217,7 +218,7 @@ final class XaTest extends MySqlTestCase
             $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
             self::assertFalse($this->nextTransaction()->isXa());
             $this->resolve($this->a, true);
-            $events = $this->nextTransaction()->getEvents();
+            $events = iterator_to_array($this->nextTransaction()->getEvents());
             self::assertSame([$insert, $insert, $update, $delete], array_map(fn($e) => $e->getSql(), $events));
             self::assertSame([EventType::INSERT, EventType::INSERT, EventType::UPDATE, EventType::DELETE],
                 array_map(fn($e) => $e->getType(), $events));
@@ -515,7 +516,7 @@ final class XaTest extends MySqlTestCase
             self::assertSame($this->a, $tx->getXaId());
             self::assertSame($tx->getPrepareGtid(), $pending[0]['prepare_gtid']);
             self::assertSame([], $this->cdc->getPendingXaTransactions());
-            self::assertSame([1, 3], array_map(fn($event) => $event->getAfter()['id'], $tx->getEvents()));
+            self::assertSame([1, 3], array_map(fn($event) => $event->getAfter()['id'], iterator_to_array($tx->getEvents())));
             self::assertSame([], $this->savedIds());
         });
     }

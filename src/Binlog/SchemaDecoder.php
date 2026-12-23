@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\StartupSnapshot;
+use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
 use Generator;
@@ -19,8 +20,10 @@ final class SchemaDecoder
 {
     private readonly StartupSnapshot $snapshot;
 
-    public function __construct(Checkpoint|StartupSnapshot $checkpoint, private readonly bool $checkCascades = false)
-    {
+    public function __construct(
+        Checkpoint|StartupSnapshot $checkpoint, private readonly bool $checkCascades = false,
+        private readonly array $tables = [], private readonly array $excludeTables = [],
+    ) {
         $this->snapshot = StartupSnapshot::from($checkpoint);
     }
 
@@ -52,15 +55,16 @@ final class SchemaDecoder
      */
     public function stream(
         iterable $events, bool $allowPartialRowImages = true, ?TransactionLimits $limits = null,
+        BufferOptions $buffer = new BufferOptions(), bool $staging = false,
     ): Generator {
-        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $limits);
+        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $limits, $buffer, $staging);
         return $this->read($events, $assembler, $allowPartialRowImages);
     }
 
     private function read(
         iterable $events, ?TransactionAssembler $assembler, bool $allowPartialRowImages = true,
     ): Generator {
-        $schema = new SubscriptionSchema($this->snapshot, $this->checkCascades);
+        $schema = new SubscriptionSchema($this->snapshot, $this->checkCascades, $this->tables, $this->excludeTables);
         $file = $this->snapshot->checkpoint->file;
         $version = null;
         $maps = [];
@@ -87,7 +91,7 @@ final class SchemaDecoder
                         }
                         continue 2;
                     case EventType::TABLE_MAP:
-                        // 同一语句可以涉及多张表。保留外库映射，以区分未订阅和缺失的 ID。
+                        // 同一语句可以涉及多张表。保留被过滤表的 ID，以区分未订阅和缺失的 ID。
                         $table = $schema->table($data);
                         $maps[$data->tableId] = $table === null ? null
                             : [$data, $table, $table->getColumnNames(), new RowDecoder($data, $table)];
@@ -101,12 +105,15 @@ final class SchemaDecoder
                         if ($maps[$data->tableId] !== null) {
                             [$map, $table, $names, $decoder] = $maps[$data->tableId];
                             foreach ($decoder->decode($event, $allowPartialRowImages) as $row) {
+                                if ($assembler !== null && !$assembler->collectRow($file)) {
+                                    continue;
+                                }
                                 $before = self::named($row->before, $names);
                                 $after = self::named($row->after, $names);
                                 if ($assembler === null) {
                                     yield new NamedRow($map->database, $map->table, $table, $event, $before, $after);
                                 } else {
-                                    $assembler->add($event, $map, $table, $before, $after, $file);
+                                    $assembler->add($event, $map, $table, $before, $after);
                                 }
                             }
                         }

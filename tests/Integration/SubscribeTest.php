@@ -94,9 +94,62 @@ final class SubscribeTest extends MySqlTestCase
         });
     }
 
+    public function testIndependentDatabasesShareOnlyTemporaryDirectory(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $first, string $a, string $b): void {
+            $database = 'cdc_second_' . bin2hex(random_bytes(6));
+            $sql->query("CREATE DATABASE {$database}");
+            $path = $this->config->getSqlitePath() . '.other';
+            $dir = $path . '.tmp';
+            mkdir($dir);
+            try {
+                $sql->query("CREATE TABLE {$b} LIKE {$a}");
+                $sql->query("CREATE TABLE {$database}.{$b} (id INT PRIMARY KEY)");
+                $this->config->setTempDir($dir);
+                $this->config->setTransactionBufferBytes(1);
+                $this->config->setTables([$a]);
+                $config = clone $this->config;
+                $config->setDatabase($database);
+                $config->setTables([$b]);
+                $config->setServerId(19017);
+                $config->setSqlitePath($path);
+                $second = new MysqlCdc($config);
+                $first->initialize();
+                $second->initialize();
+                $sql->query('BEGIN');
+                $sql->query("INSERT INTO {$b} VALUES (90,90)");
+                $sql->query("INSERT INTO {$a} VALUES (10,10)");
+                $sql->query("INSERT INTO {$database}.{$b} VALUES (20)");
+                $sql->query('COMMIT');
+                foreach ($first->rows(StartupMode::RESUME) as $row) {
+                    self::assertSame(10, $row->after['id']);
+                    break;
+                }
+                $first->subscribe(static function (Transaction $tx) use ($first, $second, $dir): void {
+                    self::assertSame(1, $tx->getEventCount());
+                    $other = self::nextTransaction($second);
+                    self::assertSame(1, $other->getEventCount());
+                    self::assertSame(20, $other->getEvents()[0]->getAfter()['id']);
+                    $second->clear();
+                    self::assertNull($second->getCheckpoint());
+                    self::assertSame(10, $tx->getEvents()[0]->getAfter()['id']);
+                    self::assertSame(['.', '..'], scandir($dir));
+                    $first->stop();
+                }, StartupMode::RESUME);
+                self::assertSame('cdc_test', $first->getCheckpoint()->database);
+            } finally {
+                $sql->query('ROLLBACK');
+                $sql->query("DROP DATABASE {$database}");
+                $this->removeCheckpoint($path);
+                rmdir($dir);
+            }
+        });
+    }
+
     public function testKilledBatchResumesAfterLastCommittedGroup(): void
     {
         $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a): void {
+            $this->config->setTransactionBufferBytes(1);
             $this->config->setCheckpointBatchSize(3);
             $this->config->setCheckpointInterval(60000);
             $initial = $cdc->initialize();
@@ -385,7 +438,7 @@ final class SubscribeTest extends MySqlTestCase
             } else {
                 self::assertNull($transaction->getGtid());
             }
-            $events = $transaction->getEvents();
+            $events = iterator_to_array($transaction->getEvents());
             self::assertSame([EventType::INSERT, EventType::INSERT, EventType::INSERT, EventType::UPDATE, EventType::DELETE],
                 array_map(fn($event) => $event->getType(), $events));
             self::assertSame([$a, $a, $b, $a, $a], array_map(fn($event) => $event->getTable(), $events));

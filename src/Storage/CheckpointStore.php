@@ -22,7 +22,7 @@ use PDOStatement;
 /** @internal 一个 SQLite 文件对应一个订阅。写操作由调用方持有订阅锁。 */
 final class CheckpointStore
 {
-    private const SCHEMA_VERSION = 6;
+    private const SCHEMA_VERSION = 7;
     private const JSON = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
     private const UPDATE_POSITION = 'UPDATE cdc_checkpoint SET binlog_file = ?, binlog_position = ?,
         updated_at = ?, event_timestamp = ?, history_digest = ?, last_gtid = ?';
@@ -106,6 +106,7 @@ final class CheckpointStore
                 $db->exec('INSERT INTO main.cdc_schema SELECT * FROM candidate.cdc_schema ORDER BY rowid');
                 $db->exec('DELETE FROM main.cdc_xa_transaction WHERE xid IN (SELECT xid FROM candidate.removed)');
                 $db->exec('INSERT INTO main.cdc_xa_transaction SELECT * FROM candidate.cdc_xa_transaction ORDER BY rowid');
+                $db->exec('INSERT INTO main.cdc_xa_chunk SELECT * FROM candidate.cdc_xa_chunk');
             });
         } catch (PDOException $error) {
             throw $this->storageError($error);
@@ -208,6 +209,7 @@ final class CheckpointStore
 
     private static function dropTables(PDO $db): void
     {
+        $db->exec('DROP TABLE IF EXISTS cdc_xa_chunk');
         $db->exec('DROP TABLE IF EXISTS cdc_xa_transaction');
         $db->exec('DROP TABLE IF EXISTS cdc_schema');
         $db->exec('DROP TABLE IF EXISTS cdc_checkpoint');
@@ -312,11 +314,12 @@ final class CheckpointStore
     }
 
     /** 在回调之前取出准备段，回调期间不持有 SQLite 写事务。 */
-    public function restoreXa(Transaction $end, ?TransactionLimits $limits = null): Transaction
-    {
+    public function restoreXa(
+        Transaction $end, ?TransactionLimits $limits = null, BufferOptions $buffer = new BufferOptions(),
+    ): Transaction {
         try {
             $db = $this->writer ??= $this->open(false);
-            return XaStore::restore($db, $end, $this->staging, $limits);
+            return XaStore::restore($db, $end, $this->staging, $limits, $buffer);
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }

@@ -18,8 +18,7 @@ final class GtidSeek
     public static function run(
         Config $config, CheckpointStore $store, SubscriptionLock $lock, GtidIdentifier $gtid, ?callable $onMissingXa,
     ): Checkpoint {
-        $session = new SubscriptionSession($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
-            limits: TransactionLimits::fromConfig($config));
+        $session = SubscriptionSession::fromConfig($config);
         $snapshot = Bootstrap::initialize($config, $store, StartupMode::RESUME, $session->history);
         $old = $snapshot->checkpoint;
         $scanner = new BinlogScanner($config, $old->serverUuid);

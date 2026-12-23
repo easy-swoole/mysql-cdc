@@ -165,6 +165,7 @@ final class RecoveryTest extends MySqlTestCase
 
     private function replayBatch(MysqlCdc $cdc, Connection $sql): void
     {
+        $this->config->setTransactionBufferBytes(1);
         $this->config->setCheckpointBatchSize(3);
         $this->config->setCheckpointInterval(60000);
         for ($i = 1; $i <= 5; ++$i) {

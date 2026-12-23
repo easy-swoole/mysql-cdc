@@ -171,10 +171,10 @@ final class XaTest extends TestCase
         self::assertNull($store->load());
     }
 
-    #[TestWith([1, 0, 'a:3:{i:0;a:0:{}i:1;a:0:{}i:2;a:0:{}}'])]
-    #[TestWith([2, 0, 'garbage'])]
-    #[TestWith([2, 1, 'a:3:{i:0;a:0:{}i:1;a:0:{}i:2;a:0:{}}'])]
-    public function testValidDigestCannotHideInvalidPayload(int $version, int $count, string $body): void
+    #[TestWith([2, 1, false])]
+    #[TestWith([3, 1, true])]
+    #[TestWith([3, 0, false])]
+    public function testValidDigestCannotHideInvalidPayload(int $version, int $count, bool $corruptBody): void
     {
         $events = self::stream();
         $initial = self::initial($events);
@@ -184,11 +184,20 @@ final class XaTest extends TestCase
         $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
         $prepare = $transactions[2];
         $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
-        $header = pack('CNN', $version, $prepare->getTimestamp(), $count);
-        $digest = hash('sha256', $prepare->getXaId() . "\0" . $prepare->getGtid() . "\0" . $header . $body, true);
         $db = new PDO('sqlite:' . $this->path);
+        $block = $db->query('SELECT payload FROM cdc_xa_chunk')->fetchColumn();
+        if ($corruptBody) {
+            $block = hash('sha256', 'garbage', true) . 'garbage';
+            $update = $db->prepare('UPDATE cdc_xa_chunk SET payload = ?');
+            $update->bindValue(1, $block, PDO::PARAM_LOB);
+            $update->execute();
+        }
+        $header = pack('CNNNP', $version, $prepare->getTimestamp(), $count, 1, 53 + strlen($block));
+        $identity = serialize([$prepare->getXaId(), $prepare->getGtid(), $prepare->getBinlogFile(),
+            $prepare->getStartPosition(), $prepare->getEndPosition()]);
+        $digest = hash('sha256', $identity . $block . $header, true);
         $update = $db->prepare('UPDATE cdc_xa_transaction SET payload = ?');
-        $update->bindValue(1, $header . $digest . $body, PDO::PARAM_LOB);
+        $update->bindValue(1, $header . $digest, PDO::PARAM_LOB);
         $update->execute();
         try {
             $store->restoreXa($transactions[7]);

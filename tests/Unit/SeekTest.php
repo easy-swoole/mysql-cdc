@@ -162,14 +162,17 @@ final class SeekTest extends SubscriptionTestCase
             self::assertSame([], $stage->pendingXa());
             (new SubscriptionSession())->run($base, [
                 $this->query("XA COMMIT X'61',X'',1"), ...$this->prepare('a', 3),
-                $this->query("XA ROLLBACK X'61',X'',1"), ...$this->prepare('c', 4),
+                $this->query("XA ROLLBACK X'61',X'',1"), ...$this->prepare('a', 4),
+                ...$this->prepare('c', 5), $this->query("XA COMMIT X'63',X'',1"),
                 $this->query('CREATE TABLE u (n INT)'),
             ], $stage, null);
             $next = $stage->load();
-            self::assertSame(["X'63',X'',1"], array_column($stage->pendingXa(), 'xid'));
+            self::assertSame(["X'61',X'',1"], array_column($stage->pendingXa(), 'xid'));
             $stage->close();
             $db = new PDO('sqlite:' . $this->store->path);
-            $db->exec("CREATE TRIGGER reject BEFORE INSERT ON cdc_xa_transaction
+            $oldBlocks = $db->query('SELECT * FROM cdc_xa_chunk ORDER BY xid')->fetchAll(PDO::FETCH_ASSOC);
+            self::assertCount(2, $oldBlocks);
+            $db->exec("CREATE TRIGGER reject BEFORE INSERT ON cdc_xa_chunk
                 BEGIN SELECT RAISE(ABORT,'publish'); END");
             try {
                 $this->store->publish($base, $next, $work);
@@ -179,11 +182,23 @@ final class SeekTest extends SubscriptionTestCase
             }
             self::assertEquals($base, $this->store->load());
             self::assertSame($pending, $this->store->pendingXa());
+            self::assertSame($oldBlocks, $db->query('SELECT * FROM cdc_xa_chunk ORDER BY xid')->fetchAll(PDO::FETCH_ASSOC));
             $db->exec('DROP TRIGGER reject');
             $this->store->publish($base, $next, $work);
-            self::assertSame(["X'62',X'',1", "X'63',X'',1"], array_column($this->store->pendingXa(), 'xid'));
+            self::assertSame(["X'62',X'',1", "X'61',X'',1"], array_column($this->store->pendingXa(), 'xid'));
+            self::assertSame(["X'61',X'',1", "X'62',X'',1"],
+                $db->query('SELECT xid FROM cdc_xa_chunk ORDER BY xid')->fetchAll(PDO::FETCH_COLUMN));
+            self::assertSame($oldBlocks[1], $db->query('SELECT * FROM cdc_xa_chunk ORDER BY xid DESC LIMIT 1')
+                ->fetch(PDO::FETCH_ASSOC));
             self::assertSame($next->position, $this->store->load()->position);
             self::assertArrayHasKey('u', $this->store->load()->tables);
+            $seen = [];
+            (new SubscriptionSession())->run($this->store->load(), [
+                $this->query("XA COMMIT X'61',X'',1"), $this->query("XA COMMIT X'62',X'',1"),
+            ], $this->store, static function (Transaction $tx) use (&$seen): void {
+                $seen[] = $tx->getEvents()[0]->getAfter()['id'];
+            });
+            self::assertSame([4, 2], $seen);
         } finally {
             $stage->close();
             $lock->release();
