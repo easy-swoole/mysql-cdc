@@ -150,7 +150,7 @@ class MysqlCdc
         $config = clone $this->config;
         foreach ($this->session($mode, $config) as [$snapshot, $events]) {
             yield from (new SchemaDecoder($snapshot, $config->isCheckCascadingForeignKeys(),
-                TableFilter::fromConfig($config)))->decode($events);
+                TableFilter::fromConfig($config)))->decode($events, TransactionLimits::fromConfig($config));
         }
     }
 

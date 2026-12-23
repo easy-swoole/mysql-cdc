@@ -55,6 +55,23 @@ final class PartialJsonTest extends TestCase
         self::assertSame([8 => '[18446744073709551615,3]'], $rows[0]->after);
     }
 
+    #[TestWith([1, '$[last-5]', '[7,1,2]'])]
+    #[TestWith([1, '$[5]', '[1,2,7]'])]
+    #[TestWith([1, '$[-1]'])]
+    #[TestWith([1, '$[last-5][0]'])]
+    #[TestWith([0, '$[last-5]'])]
+    #[TestWith([0, '$[5]'])]
+    #[TestWith([2, '$[last-5]'])]
+    #[TestWith([2, '$[5]'])]
+    public function testOnlyArrayInsertCanUseOutOfRangePosition(int $op, string $path, ?string $expected = null): void
+    {
+        if ($expected === null) {
+            $this->expectException(BinlogException::class);
+        }
+        $root = new JsonContainer(false, ['1', '2']);
+        self::assertSame($expected, JsonDiff::apply($root, self::op($op, $path, $op === 2 ? null : "\5\7\0")));
+    }
+
     public function testObjectKeysAndNestedContainersRetainTypes(): void
     {
         $root = new JsonContainer(true, ['0' => '{}', 'a.b' => new JsonContainer(false, ['0']),

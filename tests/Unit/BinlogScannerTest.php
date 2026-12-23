@@ -397,7 +397,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
                     EventType::ANONYMOUS_GTID], true)) {
                     self::assertSame($mode === DecodeMode::FULL || match ($event->type) {
                         EventType::QUERY => $mode === DecodeMode::SCHEMA,
-                        EventType::ANONYMOUS_GTID => $mode === DecodeMode::GTID,
+                        EventType::ANONYMOUS_GTID => $mode !== DecodeMode::HEADER,
                         default => false,
                     }, $event->data !== null);
                 }

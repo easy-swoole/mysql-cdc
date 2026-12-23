@@ -17,13 +17,14 @@ use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
+use EasySwoole\MysqlCdc\TransactionLimits;
 
 /** @internal 共用连续性检查，分段判断历史结构适用性和采集窗口安全性。 */
 final class SchemaVerifier
 {
     public static function verifyReset(
         array $current, BinlogScanner $scanner, Checkpoint $checkpoint, array $upper,
-        string $file, int $position, int $end,
+        string $file, int $position, int $end, ?TransactionLimits $limits = null,
     ): void {
         $names = array_column($current, 'Log_name');
         $h = array_search($upper['Log_name'], $names, true);
@@ -36,12 +37,13 @@ final class SchemaVerifier
             return;
         }
         $events = $scanner->range($checkpoint, $file, $end, DecodeMode::SCHEMA);
-        self::verifySchema($checkpoint, $current, $file, $position, $events);
+        self::verifySchema($checkpoint, $current, $file, $position, $events, $limits);
     }
 
     /** @internal 从 E 到 P1 共用一次连续扫描。P0 前判断适用性，之后执行采集窗口规则。 */
     public static function verifySchema(
         Checkpoint $from, array $logs, string $file, int $position, iterable $events,
+        ?TransactionLimits $limits = null,
     ): void {
         $history = new BinlogHistory();
         $history->rememberFiles($logs);
@@ -49,7 +51,8 @@ final class SchemaVerifier
         $version = null;
         $view = new ViewChangeGroup();
         $reached = $from->file === $file && $from->position === $position;
-        foreach (TransactionPayload::expand($history->track($from, $events), DecodeMode::SCHEMA) as $event) {
+        $stream = $history->track($from, $events);
+        foreach (TransactionPayload::expand($stream, DecodeMode::SCHEMA, $from->file, $limits) as $event) {
             $type = $event->type;
             if ($type === EventType::FORMAT_DESCRIPTION) {
                 $version = ServerVersion::number($event->data->serverVersion)

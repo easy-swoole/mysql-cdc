@@ -33,8 +33,8 @@ final class SubscriptionRunner
     ) {
         $this->monitor = new SubscriptionMonitor();
         $this->transport = new TransportFailure($this->monitor->connecting(...));
-        $this->retry = new SubscriptionRetry($this->monitor, $this->transport);
         $this->sources = new SubscriptionSources();
+        $this->retry = new SubscriptionRetry($this->monitor, $this->transport, $this->sources);
     }
 
     public function stop(): void
@@ -138,22 +138,24 @@ final class SubscriptionRunner
             $durable = $snapshot->checkpoint;
             $id = $this->options->serverId;
             $heartbeat = $config->subscriptionHeartbeat();
-            $progress = $this->sources->progress(...);
+            $onFirstGroup = null;
             if ($start->changesSource()) {
                 $covered = $snapshot->gtidSet();
                 $stream = $connection->dump($start->sourceUuid, '', 4, $id, $heartbeat, $covered);
-                $handoff = GtidHandoff::open($start->sourceUuid, $covered, $this->retry->watch($stream, true, $progress),
+                $handoff = GtidHandoff::open($start->sourceUuid, $covered, $this->retry->watch($stream, handoff: true),
                     $history, $stopping);
                 if ($handoff === null) {
                     return;
                 }
                 [$position, $events] = $handoff;
+                $this->retry->subscribed();
+                $onFirstGroup = $this->retry->progress(...);
                 $snapshot = $snapshot->withPosition($position, $start->address);
             } else {
-                $events = $this->retry->watch($connection->events($durable, $id, $heartbeat), progress: $progress);
+                $events = $this->retry->watch($connection->events($durable, $id, $heartbeat));
             }
             $this->session->run($snapshot, $events, $this->store, $this->options->onTransaction,
-                $this->options->onMissingXa, $durable, $start->address);
+                $this->options->onMissingXa, $durable, $start->address, onFirstGroup: $onFirstGroup);
         } finally {
             $connection->close();
         }

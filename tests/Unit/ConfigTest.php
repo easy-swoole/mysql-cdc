@@ -17,6 +17,7 @@ final class ConfigTest extends TestCase
     #[TestWith([['checkpointInterval' => null]])]
     #[TestWith([['maxTransactionEvents' => '1']])]
     #[TestWith([['maxTransactionBytes' => null]])]
+    #[TestWith([['maxInnerEventBytes' => '5']])]
     #[TestWith([['tables' => ['t' => true]]])]
     #[TestWith([['excludeTables' => [1]]])]
     #[TestWith([['tempDir' => null]])]
@@ -34,6 +35,7 @@ final class ConfigTest extends TestCase
 
     #[TestWith(['maxTransactionEvents'])]
     #[TestWith(['maxTransactionBytes'])]
+    #[TestWith(['maxInnerEventBytes'])]
     public function testTransactionLimits(string $key): void
     {
         $config = new Config();

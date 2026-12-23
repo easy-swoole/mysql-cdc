@@ -14,6 +14,7 @@ use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\ServerVersion;
+use EasySwoole\MysqlCdc\TransactionLimits;
 use EasySwoole\Mysqli\Protocol\Connection;
 
 /** @internal 在同一实例固定起点，采集结构、验证窗口并重建起始集合。 */
@@ -54,14 +55,15 @@ final class SnapshotBuilder
             );
             // 查找上限 H 不变，E 至 P1 只用最新清单判断相邻文件和旧文件最终长度。
             $current = SourceInspector::checkPosition($connection, $checkpoint);
-            SchemaVerifier::verifyReset($current, $scanner, $checkpoint, $logs[array_key_last($logs)], $file, $position, $end);
+            SchemaVerifier::verifyReset($current, $scanner, $checkpoint, $logs[array_key_last($logs)],
+                $file, $position, $end, TransactionLimits::fromConfig($config));
             return $checkpoint;
         }
         $checkpoint = new Checkpoint($source['uuid'], $source['db_name'], $file, $position,
             $tables, $metadata, $lowerCaseTableNames);
         if ($position < $end) {
             $events = $scanner->range($checkpoint, $file, $end, DecodeMode::SCHEMA);
-            SchemaVerifier::verifySchema($checkpoint, [], $file, $position, $events);
+            SchemaVerifier::verifySchema($checkpoint, [], $file, $position, $events, TransactionLimits::fromConfig($config));
         }
         if ($baseline === null) {
             return $checkpoint;

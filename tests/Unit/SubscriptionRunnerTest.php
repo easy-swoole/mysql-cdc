@@ -26,7 +26,9 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
     #[TestWith([true, true])]
     #[TestWith([true, false])]
     #[TestWith([false, true])]
-    public function testCandidateSelection(bool $stop, bool $lagging): void
+    #[TestWith([false, true, '8.0.25'])]
+    #[TestWith([false, true, '8.0.26'])]
+    public function testCandidateSelection(bool $stop, bool $lagging, string $version = '8.4.0'): void
     {
         $base = $this->store->load();
         $d = self::SID . ':1';
@@ -40,7 +42,7 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
                 $cdc->stop();
             }
         }];
-        $this->withSource([$b], function (Config $config) use ($stop, $old, $d, &$cdc): void {
+        $this->withSource([$b], function (Config $config) use ($stop, $old, $d, &$cdc, $version): void {
             $listener = new Socket(AF_INET, SOCK_STREAM, 0);
             try {
                 self::assertTrue($listener->bind('127.0.0.1', 0));
@@ -56,14 +58,14 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
                     $events = [$this->nextEvent(EventType::GTID, "\0" . str_repeat("\xaa", 16) . pack('P', 2)),
                         $this->query('BEGIN'), ...$this->insert('t', 42), $this->query('COMMIT')];
                     $command = ReplicationConnection::gtidCommand(GtidSet::parse($d), 1234);
-                    Coroutine::create(function () use ($listener, $events, $command, &$failure): void {
+                    Coroutine::create(function () use ($listener, $events, $command, &$failure, $version): void {
                         try {
                             foreach ([['uuid' => 'c', 'executed' => self::SID . ':1-2'],
                                 [4, 1234, $events, 'uuid' => 'c', 'command' => $command]] as $stream) {
                                 $socket = $listener->accept(2);
                                 self::assertInstanceOf(Socket::class, $socket);
                                 try {
-                                    $this->respond($socket, $stream);
+                                    $this->respond($socket, $stream + ['version' => $version]);
                                 } finally {
                                     $socket->close();
                                 }

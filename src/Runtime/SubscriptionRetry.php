@@ -16,44 +16,64 @@ use Throwable;
 /** @internal 只在源端访问边界登记故障，不能把下游抛出的同类异常当成断线。 */
 final class SubscriptionRetry
 {
+    private DisconnectPhase $phase;
     private ?DisconnectEvent $failure = null;
 
     public function __construct(
         private readonly SubscriptionMonitor $monitor,
         private readonly TransportFailure $transport,
+        private readonly SubscriptionSources $sources,
     ) {
     }
 
-    /** @param iterable<Event> $events 正式复制流，起始模拟轮转和格式描述不重置失败次数。 */
-    public function watch(iterable $events, bool $handoff = false, ?callable $progress = null): Generator
+    /** 同源在起始文件头就绪，换源必须等 GtidHandoff 交回连续流。 */
+    public function subscribed(): void
     {
-        $phase = DisconnectPhase::INITIALIZE;
+        $this->phase = DisconnectPhase::SUBSCRIBE;
+        $this->monitor->subscribing();
+    }
+
+    public function progress(): void
+    {
+        $this->monitor->resetAttempts();
+        $this->sources->progress();
+    }
+
+    /** @param iterable<Event> $events 仅在真实输入上计量，交还换源首组时不重复计数。 */
+    public function watch(iterable $events, bool $handoff = false): Generator
+    {
+        $this->phase = DisconnectPhase::INITIALIZE;
+        $started = false;
+        $awaitProgress = !$handoff;
         try {
             foreach ($events as $event) {
-                if ($phase === DisconnectPhase::SUBSCRIBE) {
-                    $heartbeat = $event->type->isHeartbeat();
-                    // 换源前缀和轮转文件头也占用物理字节，但不能放宽连续失败次数的重置条件。
-                    if (!$heartbeat && $event->nextPosition > 0
-                        && !($event->type === EventType::ROTATE && ($event->flags & 0x20))) {
+                $type = $event->type;
+                if (!$started && $type === EventType::FORMAT_DESCRIPTION) {
+                    $started = true;
+                    if (!$handoff) {
+                        $this->subscribed();
+                    }
+                } else {
+                    $heartbeat = $type->isHeartbeat();
+                    $physical = $started && !$heartbeat && $event->nextPosition > 0
+                        && !($type === EventType::ROTATE && ($event->flags & 0x20));
+                    if ($physical) {
                         $this->monitor->receivedPhysical(strlen($event->raw));
                     }
-                    $physical = $event->nextPosition > 0 && $event->type !== EventType::FORMAT_DESCRIPTION
-                        && !($handoff && $event->type === EventType::PREVIOUS_GTIDS);
-                    if ($heartbeat || $physical) {
+                    if ($heartbeat || ($physical && $type !== EventType::FORMAT_DESCRIPTION)) {
                         $this->monitor->received($heartbeat);
-                        if ($progress !== null) {
-                            $progress();
+                        // 同源首次活动即可恢复。换源进展由首个处理完成的组报告。
+                        if ($started && $awaitProgress) {
+                            $this->progress();
+                            $awaitProgress = false;
                         }
                     }
-                } elseif ($event->type === EventType::FORMAT_DESCRIPTION) {
-                    $phase = DisconnectPhase::SUBSCRIBE;
-                    $this->monitor->subscribing();
                 }
                 yield $event;
                 unset($event);
             }
         } catch (Throwable $error) {
-            $this->failed($error, $phase);
+            $this->failed($error, $this->phase);
         }
     }
 

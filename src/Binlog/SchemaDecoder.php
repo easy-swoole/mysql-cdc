@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionLimits;
 use Generator;
 
 /** 每次重放独立加载断点结构。DDL 与行事件共用一个按日志顺序前进的迭代器。 */
@@ -35,10 +36,10 @@ final class SchemaDecoder
     }
 
     /** @return Generator<int, NamedRow> */
-    public function decode(iterable $events): Generator
+    public function decode(iterable $events, ?TransactionLimits $limits = null): Generator
     {
         $decoder = new self($this->snapshot, $this->checkCascades, $this->filter);
-        foreach (TransactionPayload::expand($events) as $event) {
+        foreach (TransactionPayload::expand($events, file: $decoder->file, limits: $limits) as $event) {
             if ($event->type->isRows()) {
                 try {
                     foreach ($decoder->statement->rows($event) as $row) {

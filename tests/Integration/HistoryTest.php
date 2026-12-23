@@ -11,6 +11,7 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
@@ -103,6 +104,43 @@ final class HistoryTest extends MySqlTestCase
             }
             self::assertSame([], $cdc->getPendingXaTransactions());
         }, 'id INT PRIMARY KEY, n INT');
+    }
+
+    public function testOversizedCompressedRowCanResumeFromOriginalCheckpoint(): void
+    {
+        if (!ZstdFrame::available()) {
+            self::markTestSkipped('需要支持增量解压的 ext-zstd');
+        }
+        $this->config->setMaxInnerEventBytes(65536);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $before = $cdc->initialize();
+            $sql->query('SET SESSION binlog_transaction_compression=ON');
+            $sql->query("INSERT INTO {$t} VALUES (1, REPEAT('z', 300000))");
+            $logs = $sql->query('SHOW BINARY LOGS');
+            $target = end($logs);
+            $sql->query("INSERT INTO {$t} VALUES (2, 'next')");
+            $cdc->setOnTransaction(static fn() => self::fail('超限组不能交付'));
+            $cdc->setOnDisconnect(static fn() => self::fail('超限不触发重连'));
+            foreach ([fn() => $cdc->rows()->current(), fn() => $cdc->subscribe(StartupMode::RESUME),
+                fn() => $cdc->seekToPosition($target['Log_name'], (int) $target['File_size'])] as $read) {
+                try {
+                    $read();
+                    self::fail('应在拼接大字段前停止');
+                } catch (TransactionLimitException $e) {
+                    self::assertSame('maxInnerEventBytes', $e->limitName);
+                    self::assertSame(65536, $e->limit);
+                    self::assertGreaterThan(300000, $e->actual);
+                    self::assertSame($before->file, $e->binlogFile);
+                    self::assertSame($before->position, $e->startPosition);
+                    self::assertEquals($before, $cdc->getCheckpoint());
+                }
+            }
+            $this->config->setMaxInnerEventBytes(400000);
+            $tx = self::next(new MysqlCdc($this->config));
+            self::assertSame(str_repeat('z', 300000), $tx->getEvents()[0]->getAfter()['v']);
+            self::assertSame((int) $target['File_size'], $tx->getEndPosition());
+            self::assertSame('next', self::next($cdc)->getEvents()[0]->getAfter()['v']);
+        }, 'id INT PRIMARY KEY, v MEDIUMTEXT');
     }
 
     public function testCompressedPositionAndXaAcrossRestart(): void

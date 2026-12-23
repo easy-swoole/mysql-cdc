@@ -15,7 +15,7 @@ enum DecodeMode
     public function reads(EventType $type): bool
     {
         if ($type->isGroupHeader()) {
-            return $this === self::GTID || $this === self::FULL;
+            return $this !== self::HEADER;
         }
         return match ($type) {
             EventType::ROTATE, EventType::FORMAT_DESCRIPTION => true,

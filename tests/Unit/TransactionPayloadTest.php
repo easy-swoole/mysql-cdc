@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
+use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\TransactionPayload;
@@ -15,6 +18,7 @@ use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
+use EasySwoole\MysqlCdc\TransactionLimits;
 use PHPUnit\Framework\Attributes\TestWith;
 
 final class TransactionPayloadTest extends SubscriptionTestCase
@@ -22,7 +26,8 @@ final class TransactionPayloadTest extends SubscriptionTestCase
     private function group(
         string $body, int $algorithm = 255, ?int $size = null, bool $anonymous = false,
     ): array {
-        $header = "\2\3\xfc" . pack('v', $algorithm) . "\3\4\xfd" . substr(pack('V', $size ?? strlen($body)), 0, 3)
+        $header = "\2\3\xfc" . pack('v', $algorithm)
+            . ($size === null ? '' : "\3\4\xfd" . substr(pack('V', $size), 0, 3))
             . "\1\4\xfd" . substr(pack('V', strlen($body)), 0, 3) . "\0";
         $head = "\0" . str_repeat("\xaa", 16) . pack('P', $anonymous ? 0 : 7);
         return [$this->nextEvent($anonymous ? EventType::ANONYMOUS_GTID : EventType::GTID, $head),
@@ -75,6 +80,104 @@ final class TransactionPayloadTest extends SubscriptionTestCase
         }
     }
 
+    /** 真实走 SCHEMA 事件解码，不能把已经 FULL 解码的组头传给采集扫描。 */
+    private function verify(array $group, int $p0): void
+    {
+        $decoder = new EventDecoder(Checksum::NONE);
+        $events = array_map(static fn($event) => $decoder->decode($event->raw, DecodeMode::SCHEMA), $group);
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $p0, $events);
+    }
+
+    #[TestWith([EventType::GTID])]
+    #[TestWith([EventType::ANONYMOUS_GTID])]
+    #[TestWith([EventType::GTID_TAGGED])]
+    public function testDeclaredPhysicalLengthAcrossScanModes(EventType $type): void
+    {
+        $plain = $this->plain();
+        $payload = substr($this->group($plain)[1]->raw, 19);
+        $head = static function (int $length) use ($type): string {
+            if ($type === EventType::GTID_TAGGED) {
+                $fields = "\0\0\2" . str_repeat("\xa9\2", 16) . "\4\x1c\6\x08Blue"
+                    . "\x08\0\x0a\0\x0c\0\x10" . pack('v', ($length << 2) | 1) . "\x12\0";
+                return "\2" . chr((strlen($fields) + 3) * 2) . "\0" . $fields;
+            }
+            return "\0" . str_repeat("\xaa", 16) . pack('PCPP', $type->isNamedGtid() ? 7 : 0, 2, 0, 1)
+                . str_repeat("\0", 7) . "\xfc" . pack('v', $length);
+        };
+        $actual = 38 + strlen($head(0)) + strlen($payload);
+        foreach ([0, -1, 1] as $delta) {
+            $this->position = $this->initial->position;
+            $group = [$this->nextEvent($type, $head($actual + $delta)),
+                $this->nextEvent(EventType::TRANSACTION_PAYLOAD, $payload)];
+            foreach ([fn() => $this->verify($group, $this->initial->position),
+                fn() => $this->verify($group, $this->position),
+                fn() => iterator_to_array((new SchemaDecoder($this->initial))->transactions($group))] as $run) {
+                try {
+                    $run();
+                    self::assertSame(0, $delta);
+                } catch (BinlogException $error) {
+                    self::assertNotSame(0, $delta);
+                    self::assertStringContainsString('物理长度', $error->getMessage());
+                }
+            }
+        }
+    }
+
+    #[TestWith(['BEGIN', false])]
+    #[TestWith(['BEGIN;COMMIT;BEGIN', false])]
+    #[TestWith(['BEGIN;ROLLBACK;COMMIT', false])]
+    #[TestWith(['BEGIN;XID;COMMIT', false])]
+    #[TestWith(['BEGIN;COMMIT', true])]
+    #[TestWith(['BEGIN;ROLLBACK', true])]
+    public function testPayloadTerminalQueryAcrossScanModes(string $sequence, bool $valid): void
+    {
+        $body = '';
+        foreach (explode(';', $sequence) as $sql) {
+            $body .= $sql === 'XID' ? self::event(EventType::XID, pack('P', 1), 0)->raw : $this->query($sql)->raw;
+        }
+        $this->position = $this->initial->position;
+        $group = $this->group($body);
+        foreach ([fn() => $this->verify($group, $this->initial->position),
+            fn() => $this->verify($group, $this->position), fn() => $this->consume($group)] as $run) {
+            try {
+                $run();
+                self::assertTrue($valid);
+            } catch (BinlogException $error) {
+                self::assertFalse($valid);
+                self::assertStringContainsString('事务边界', $error->getMessage());
+                self::assertSame([], $this->writes());
+            }
+        }
+    }
+
+    public function testOptionalSizeAndEmptyFinalBlock(): void
+    {
+        $plain = $this->plain();
+        $size = strlen($plain);
+        $bodies = [255 => $plain];
+        if (ZstdFrame::available()) {
+            // 单段帧，原样数据块之后单独跟一个零字节的最后块。
+            $bodies[0] = "\x28\xb5\x2f\xfd\x20" . chr($size) . substr(pack('V', $size << 3), 0, 3)
+                . $plain . "\1\0\0";
+        }
+        foreach ($bodies as $algorithm => $body) {
+            foreach ([null, $size, 0, $size - 1, $size + 1] as $declared) {
+                $last = [];
+                try {
+                    foreach (TransactionPayload::expand($this->group($body, $algorithm, $declared)) as $event) {
+                        $last[] = $event->payloadLast;
+                    }
+                    self::assertContains($declared, [null, $size]);
+                    self::assertSame([null, false, true], $last);
+                } catch (BinlogException $error) {
+                    self::assertStringContainsString('展开长度', $error->getMessage());
+                    self::assertNotContains($declared, [null, $size]);
+                    self::assertNotContains(true, $last);
+                }
+            }
+        }
+    }
+
     public function testIncrementalFramesOrMissingExtension(): void
     {
         if (!ZstdFrame::available()) {
@@ -89,6 +192,9 @@ final class TransactionPayloadTest extends SubscriptionTestCase
         self::assertCount(4, $list);
         self::assertTrue($list[3]->payloadLast);
         self::assertSame(str_repeat('A', 450000), $list[1]->data->sql);
+        $unknown = iterator_to_array(TransactionPayload::expand($this->group($compressed, 0)), false);
+        self::assertSame($list[1]->raw, $unknown[1]->raw);
+        self::assertTrue($unknown[3]->payloadLast);
         foreach ([substr($compressed, 0, -1), $compressed . 'x', str_repeat("\0", 20)] as $broken) {
             try {
                 iterator_to_array(TransactionPayload::expand($this->group($broken, 0, strlen($body))), false);
@@ -124,6 +230,88 @@ final class TransactionPayloadTest extends SubscriptionTestCase
             $this->session = SubscriptionSession::fromConfig($config);
             $this->consume($events);
             self::assertSame([$this->position], $this->writes());
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSingleEventLimitAcrossConsumers(bool $anonymous): void
+    {
+        $body = $this->plain();
+        $size = strlen($body) - 27; // BEGIN 比 XID 长。两者分别计量。
+        $this->position = $this->initial->position;
+        $events = $this->group($body, anonymous: $anonymous);
+        $config = new Config(['maxInnerEventBytes' => $size - 1]);
+        $limits = TransactionLimits::fromConfig($config);
+        $schema = new SchemaDecoder($this->initial);
+        $runs = [
+            fn() => iterator_to_array($schema->decode($events, $limits)),
+            fn() => SchemaVerifier::verifySchema($this->initial, [], self::FILE,
+                $this->initial->position, $events, $limits),
+        ];
+        foreach ([ConsumptionMode::SUBSCRIBE, ConsumptionMode::SEEK] as $mode) {
+            $session = SubscriptionSession::fromConfig($config, mode: $mode);
+            $runs[] = fn() => $session->run($this->initial, $events, $this->store, static fn() => self::fail());
+        }
+        foreach ($runs as $run) {
+            try {
+                $run();
+                self::fail('应拒绝超限内部事件');
+            } catch (TransactionLimitException $error) {
+                self::assertSame('maxInnerEventBytes', $error->limitName);
+                self::assertSame(self::FILE, $error->binlogFile);
+                self::assertSame($this->initial->position, $error->startPosition);
+                self::assertSame($anonymous ? null : $events[0]->data->identifier(), $error->gtid);
+                self::assertSame($size - 1, $error->limit);
+                self::assertSame($size, $error->actual);
+                self::assertSame([], $this->writes());
+            }
+        }
+        $config->setMaxInnerEventBytes($size);
+        $this->session = SubscriptionSession::fromConfig($config);
+        $this->consume($events);
+        self::assertSame([$this->position], $this->writes());
+    }
+
+    public function testInnerLimitRequiresOnlyHeaderAndFollowsRotation(): void
+    {
+        $size = 512 * 1024 * 1024;
+        $header = pack('VCVVVv', 123, EventType::WRITE_ROWS->value, 1, $size, 0, 0);
+        $limits = TransactionLimits::fromConfig(new Config(['maxInnerEventBytes' => 1024]));
+        $events = [$this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2'), ...$this->group($header)];
+        try {
+            iterator_to_array(TransactionPayload::expand($events, file: self::FILE, limits: $limits));
+            self::fail('只有头时也应先检查限额');
+        } catch (TransactionLimitException $error) {
+            self::assertSame($size, $error->actual);
+            self::assertSame('log.2', $error->binlogFile);
+        }
+    }
+
+    public function testCrossBlockHeaderAndLimitApplyBeforeBodyDecoding(): void
+    {
+        // 第二个头跨越 128 KiB 边界，单事件限额不能用累计展开量代替。
+        $size = 131072 - 7;
+        $first = self::event(EventType::ROWS_QUERY, "\0" . str_repeat('a', $size - 20), 0)->raw;
+        $second = self::event(EventType::ROWS_QUERY, "\0" . str_repeat('b', $size - 19), 0)->raw;
+        $plain = $first . $second . $this->plain();
+        $bodies = [255 => $plain];
+        if (ZstdFrame::available()) {
+            $bodies[0] = zstd_compress($plain);
+        }
+        foreach ($bodies as $algorithm => $body) {
+            $events = $this->group($body, $algorithm);
+            foreach ([$size, $size + 1] as $limit) {
+                $limits = TransactionLimits::fromConfig(new Config(['maxInnerEventBytes' => $limit]));
+                try {
+                    $list = iterator_to_array(TransactionPayload::expand($events, file: self::FILE, limits: $limits));
+                    self::assertSame($size + 1, $limit);
+                    self::assertTrue($list[4]->payloadLast);
+                } catch (TransactionLimitException $error) {
+                    self::assertSame($size, $limit);
+                    self::assertSame($size + 1, $error->actual);
+                }
+            }
         }
     }
 

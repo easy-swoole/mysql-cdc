@@ -253,7 +253,7 @@ flowchart TD
 
 - 一次 subscribe 占用一次实例标记和文件锁。每次尝试独立创建复制连接、SubscriptionSession、历史跟踪、结构映射、事务组装和 CheckpointTracker。断线时先关闭本轮连接及 SQLite 句柄，回调等待期间继续持锁。stop 在决策前后检查，不强行打断协程等待。没有后台重连任务。
 - [TransportFailure](src/Protocol/TransportFailure.php) 负责驱动异常分类。[SubscriptionRetry](src/Runtime/SubscriptionRetry.php) 只在启动访问源库及复制流取包范围内登记可重试故障。启动包装保留 BootstrapException 和 mysqli 前因。底层通用异常只识别已知传输错误和明确的服务端断连。mysqli 的 PacketStream 可能用通用异常和错误码 0 表示连接关闭，因此按驱动生成的 I/O 操作前缀识别，升级驱动时需复测。对端发送合法 EOF 时，常驻复制流抛出 `ReplicationEndedException`，有限扫描允许在目标处正常结束，未到目标即结束按历史不连续处理。未知响应直接报错。认证、证书、协议、解码、历史、存储和用户回调失败不重试。网络中断不执行尾部刷新。
-- CONNECT 对应连接和握手。INITIALIZE 包括字典查询、源和位点检查与正式复制会话建立。起始格式描述交还订阅层后进入 SUBSCRIBE。失败次数只在随后首次收到物理事件或正常心跳时清零。起始控制包和仅建立 TCP 都不表示恢复成功。
+- CONNECT 对应连接和握手。INITIALIZE 包括字典查询、源和位点检查与正式复制会话建立。起始格式描述交还订阅层后进入 SUBSCRIBE。同源失败次数只在随后首次收到物理进展或正常心跳时清零。换源时按[首组处理规则](#handoff-payload)清零。起始控制包和仅建立 TCP 都不表示恢复成功。
 - 读取到已有快照时立即固定后续模式为 RESUME，首次 AUTO 发布快照后也固定为 RESUME。每轮重新读取 SQLite，保持原 serverId，同源时核对位点后从持久化的 C 重新请求。GTID 模式按[切换准入](#gtid-handoff)处理不同 UUID。若断点丢失按 NOT_FOUND 停止。未完成首次建点时仍使用原启动模式。`events()` 和 `rows()` 不参加重连。
 
 <a id="runtime-design"></a>
@@ -935,7 +935,7 @@ flowchart LR
 |---|---|---|
 | HEADER | 格式描述、轮转 | 仅需物理边界的有限扫描 |
 | GTID | 另取普通、匿名和带标签的 GTID，按需读取 PREVIOUS_GTIDS 原始集合 | 定位、发布前复核、[集合重建](#gtid-baseline) |
-| SCHEMA | 另取 QUERY | 采集窗口、结构适用性 |
+| SCHEMA | 格式描述、轮转、普通、匿名及带标签的 GTID 组头和 QUERY，跳过行值 | 采集窗口、结构适用性 |
 | FULL | 全部已支持事件 | 实时订阅、C 至 B 的候选演进 |
 
 ```mermaid
@@ -1323,9 +1323,31 @@ flowchart TD
 
 1. SubscriptionSchema 只向 TableFilter 询问表名选择，行映射沿用当前语句的表 ID 缓存。过滤发生在库范围判断之后、创建 RowDecoder 之前。只读和消费入口从相同配置构建规则。
 2. Seek 负责在同源已确认位置和固定日志上限之间演进。GTID 先定位再复核。文件跳转已知目标起点，沿原流读至组头，复用组长度和组尾验证，匿名头不构造虚假标识。目标组只读边界，不执行它的 DDL。只有前缀完整、目标有效才发布工作库。位置相同直接返回。
-3. 原始读取与指标保留外层事件。历史连续性检查之后才展开载荷。依据 [MySQL 载荷头](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/codecs/binary.cpp) 读取长度编码字段。扩展只返回解压数据，按 [RFC 8878](https://datatracker.ietf.org/doc/html/rfc8878) 逐块输入 ZSTD 帧，检查最后一块、校验尾、帧长及展开总量。按内部事件长度切包，内部不重复扣除 CRC。只有终态可结束载荷，校验通过才向组装器提交末事件。定位和集合扫描按外层长度认定组尾，采集窗口检查内部 QUERY。协议解压与匿名事件缓存各自独立。
+3. 原始读取与指标保留外层事件。历史连续性检查之后才展开载荷。依据 [MySQL 载荷头](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/codecs/binary.cpp) 读取长度编码字段。扩展只返回解压数据，按 [RFC 8878](https://datatracker.ietf.org/doc/html/rfc8878) 逐块输入 ZSTD 帧，检查最后一块、校验尾、帧长及可选的展开总量。按内部事件长度切包，内部不重复扣除 CRC。只有终态可结束载荷，校验通过才向组装器提交末事件。定位和集合扫描按外层长度认定组尾，采集窗口检查内部 QUERY。协议解压与匿名事件缓存各自独立。
 4. [PARTIAL_UPDATE_ROWS](https://github.com/mysql/mysql-server/blob/8.4/sql/rpl_record.cc) 按 UPDATE 读取两侧列位图。每行后镜像先读选项和按全表 JSON 列排序的差异位图，再读 NULL 位图。保留 JSON 容器类型和标量文本，在历史文档上逐条应用 [Json_diff_vector](https://github.com/mysql/mysql-server/blob/8.4/sql-common/json_diff.cc) 路径操作，禁止经 PHP 浮点转换定点数。普通 JSON 不需要构造可变树。
 5. 兼容性套件通过现有公开 API 和独立写入连接检验真实日志。用标记事务界定停止位置，回调返回后重开 SQLite 核对结构。不在运行时识别工具、不改写工具 SQL、不新增测试专用业务接口。
+
+<a id="handoff-payload"></a>
+
+### 换源和压缩事务的处理边界
+
+**第一批，换源进度。** [MySQL 发送端](https://github.com/mysql/mysql-server/blob/8.4/sql/rpl_binlog_sender.cc#L575-L635) 跳过已覆盖组时也可能发送心跳。SubscriptionRetry 在真实输入流上记录心跳和物理统计，沿用 S231 的计量口径。GtidHandoff 负责验证换源前缀。交回连续流时显式进入 SUBSCRIBE，避免按事件类型推断换源是否完成。断线只由传输层异常触发。订阅层成功处理第一个完整组后重置失败次数与选源轮次，包含空组和获准跳过的 XA 终态。这个时点独立于 SQLite 的批量提交，不增加写入。见 [S260 至 S262](RFC.md#handoff-payload)。
+
+```mermaid
+flowchart TD
+    A[候选复制流] --> B[INITIALIZE 校验前缀]
+    B -->|轮转、文件头或心跳| B
+    B -->|首个未覆盖 GTID| C[SUBSCRIBE 处理首组]
+    C -->|组未完成| C
+    B -->|断线| D[保留本轮访问记录并累计失败]
+    C -->|断线| D
+    C -->|成功处理| E[重置失败次数和选源轮次]
+    E --> F[继续按原策略消费并确认]
+```
+
+**第二批，载荷校验。** SCHEMA 和 FULL 共用组头解码及 TransactionPayload。组头有 transactionLength 时核对组头到外层载荷末尾的物理跨度。载荷字段 1 对应载荷体字节数，字段 3 是[可选的展开长度](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/codecs/binary.cpp#L66-L75)。存在时逐块扣减并在结尾核对，缺失时仍按实际流结束判断最后一个事件。前瞻一个非空块，跳过空输出并等帧尾检查通过。共用内部事件类型、QUERY 控制语句和组尾检查。完整事务组装仍负责 XA 分支匹配、DDL 和行语义，采集扫描无需构造业务事务。见 [S263 至 S265](RFC.md#handoff-payload)。
+
+**第三批，资源与兼容性。** 读齐内部事件头的 19 字节即检查单事件长度，在继续拼接和解码前执行 maxInnerEventBytes。保留原有物理限额、文件阈值和业务事件数口径。数组 INSERT 依 [MySQL 数组路径规则](https://github.com/mysql/mysql-server/blob/8.4/sql-common/json_path.h#L103-L106) 将越界位置落在头部或尾部，替换、删除及路径遍历要求目标存在。按连接自身 VERSION() 在 8.0.26 切换复制变量名称。复制会话在同一次查询中核对 UUID、版本及全局校验算法，再设置对应的校验算法和心跳周期，无额外查询。见 [S266 至 S269](RFC.md#handoff-payload)。
 
 <a id="lifecycle"></a>
 

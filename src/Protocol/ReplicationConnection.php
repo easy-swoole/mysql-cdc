@@ -17,6 +17,7 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
+use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\Mysqli\Protocol\Authenticator;
 use EasySwoole\Mysqli\Protocol\Deadline;
 use EasySwoole\Mysqli\Protocol\PacketStream;
@@ -69,16 +70,18 @@ final class ReplicationConnection
         $timeout = $this->config->getTimeout();
         try {
             TransportFailure::connect($this->transport, $this->connect(...));
+            [$checksum, $version] = $this->verifySource($uuid);
+            $prefix = ServerVersion::usesSourceTerminology($version) ? 'source' : 'master';
             // 心跳周期使用纳秒，读取超时按每个完整报文分别计算。
             $heartbeat = (int) (min($timeout / 2, $maxHeartbeat) * 1_000_000_000);
-            $sql = "SET @master_binlog_checksum = @@global.binlog_checksum, @master_heartbeat_period = {$heartbeat}";
+            $sql = "SET @{$prefix}_binlog_checksum = '{$checksum->name}', @{$prefix}_heartbeat_period = {$heartbeat}";
             $this->send("\x03" . $sql);
             $ok = $this->read();
             if (($ok[0] ?? '') !== "\0") {
                 throw new RuntimeException('复制会话初始化失败');
             }
             ResultDecoder::parseOk($ok);
-            $decoder = new EventDecoder($this->verifySource($uuid));
+            $decoder = new EventDecoder($checksum);
 
             // 握手及身份查询可能让出协程。停止后不再发起复制请求。
             if ($this->stopping !== null && ($this->stopping)()) {
@@ -133,25 +136,29 @@ final class ReplicationConnection
         $auth->authenticateWithOptions($handshake, $deadline, $tls, $name);
     }
 
-    /** 防止代理将复制会话分配到与元数据查询不同的实例。 */
-    private function verifySource(string $uuid): Checksum
+    /** @return array{Checksum,string} 复制连接独立核对 UUID 和版本，设置与解码器一致的校验算法。 */
+    private function verifySource(string $uuid): array
     {
-        $this->send("\x03SELECT @@server_uuid AS uuid, @master_binlog_checksum AS checksum");
-        if ($this->read() !== "\x02") {
+        $this->send("\x03SELECT @@server_uuid AS uuid, @@GLOBAL.binlog_checksum AS checksum, VERSION() AS version");
+        if ($this->read() !== "\x03") {
             throw new RuntimeException('复制连接未返回源库标识');
         }
-        $columns = [ResultDecoder::parseColumn($this->read()), ResultDecoder::parseColumn($this->read())];
+        $columns = [];
+        for ($i = 0; $i < 3; ++$i) {
+            $columns[] = ResultDecoder::parseColumn($this->read());
+        }
         $this->expectEof();
         $row = ResultDecoder::parseTextRow($this->read(), $columns);
         $this->expectEof();
         if ($row['uuid'] !== $uuid) {
             throw new RuntimeException('复制连接与断点所属 MySQL 实例不一致');
         }
-        return match ($row['checksum']) {
+        $checksum = match ($row['checksum']) {
             'CRC32' => Checksum::CRC32,
             'NONE' => Checksum::NONE,
             default => throw new RuntimeException('不支持的源端 Binlog 校验算法'),
         };
+        return [$checksum, $row['version']];
     }
 
     private function expectEof(): void

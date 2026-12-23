@@ -15,18 +15,23 @@ use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\CheckpointProgress;
+use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
+use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 
 final class GtidRecoveryTest extends SubscriptionTestCase
@@ -259,6 +264,94 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         self::assertSame($this->position, $new->position);
     }
 
+    #[TestWith(['prefix'])]
+    #[TestWith(['partial'])]
+    #[TestWith(['complete'])]
+    public function testHandoffProgressIsIndependentOfReceivedBytes(string $stage): void
+    {
+        $old = $this->start('a', self::A . ':1-100');
+        $this->store->initialize($old, true);
+        $config = new Config(['host' => 'a', 'port' => 3306, 'standby' => [
+            ['host' => 'b', 'port' => 3306], ['host' => 'c', 'port' => 3306],
+        ]]);
+        $sources = new SubscriptionSources();
+        $sources->select($config, $old);
+        $monitor = new SubscriptionMonitor();
+        $retry = new SubscriptionRetry($monitor, new TransportFailure($monitor->connecting(...)), $sources);
+        $monitor->failedAttempt();
+        $monitor->failedAttempt();
+        $this->position = 4;
+        $rotate = self::event(EventType::ROTATE, pack('P', 4) . 'log.2', 0, 32);
+        $raw = hex2bin(trim(file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex')[13]));
+        $format = $this->nextEvent(EventType::FORMAT_DESCRIPTION, substr($raw, Event::HEADER_LENGTH, -5)
+            . str_repeat("\0", 5));
+        $previous = $this->header(self::A . ':1-5');
+        $heartbeat = self::event(EventType::HEARTBEAT, 'log.2', $this->position);
+        $real = $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.3');
+        $this->position = 900;
+        $events = [$rotate, $format, $previous, $heartbeat, $real, $format];
+        if ($stage !== 'prefix') {
+            array_push($events, $this->gtid(101), $this->query('BEGIN'));
+            if ($stage === 'complete') {
+                $events[] = $this->query('COMMIT');
+            }
+        }
+        foreach (['b', 'c'] as $index => $uuid) {
+            self::assertTrue($sources->next());
+            $sources->select($config, $old);
+            self::assertSame($uuid, $config->getHost());
+            $session = new SubscriptionSession(batchSize: 3, monitor: $monitor);
+            $input = (static function () use ($events) {
+                yield from $events;
+                throw new ReplicationEndedException();
+            })();
+            try {
+                [$position, $stream] = GtidHandoff::open($uuid, GtidSet::parse($old->gtidSet),
+                    $retry->watch($input, handoff: true), $session->history, $session->isStopping(...));
+                $retry->subscribed();
+                $snapshot = StartupSnapshot::from($old)->withPosition($position, $config->address());
+                $session->run($snapshot, $stream, $this->store, static fn() => self::fail(),
+                    durable: $old, onFirstGroup: $retry->progress(...));
+                self::fail();
+            } catch (ReplicationEndedException $error) {
+                $state = $monitor->snapshot();
+                self::assertNotNull($state->getLastHeartbeatTime());
+                self::assertSame((count($events) - 3) * ($index + 1), $state->getReceivedEvents());
+                $retry->decide($error, $session->isStopping(...), static function ($event) use ($stage, $index) {
+                    self::assertSame($stage === 'prefix' ? DisconnectPhase::INITIALIZE : DisconnectPhase::SUBSCRIBE,
+                        $event->getPhase());
+                    self::assertSame($stage === 'complete' ? 1 : 3 + $index, $event->getAttempts());
+                    return true;
+                });
+                $monitor->retrying();
+                self::assertEquals($old, $this->store->load());
+            }
+        }
+        self::assertSame($stage === 'complete', $sources->next());
+    }
+
+    #[TestWith(['prepare'])]
+    #[TestWith(['missing'])]
+    #[TestWith(['filtered'])]
+    public function testFirstGroupProgressIncludesNonDeliveredGroups(string $kind): void
+    {
+        $xa = "X'61',X'',1";
+        $events = match ($kind) {
+            'prepare' => [$this->query("XA START $xa"), $this->query("XA END $xa"),
+                $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')],
+            'missing' => [$this->query("XA COMMIT $xa")],
+            'filtered' => [$this->query('BEGIN'), ...$this->insert('t', 1, 'other'), $this->query('COMMIT')],
+        };
+        $events[] = $this->query();
+        $progress = 0;
+        $this->session->run($this->initial, $events, $this->store, static fn() => self::fail(),
+            static fn() => true, onFirstGroup: static function () use (&$progress): void {
+                ++$progress;
+            });
+        self::assertSame(1, $progress);
+        self::assertSame($this->position, $this->store->load()->position);
+    }
+
     public function testHandoffOnlyPermitsAnInitialGapAndAcknowledgesViewAtCommit(): void
     {
         $old = $this->start('a', self::A . ':1-100');
@@ -276,10 +369,12 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $deliver = function (array $body) use ($old, $rotate, $format, $previous, $address): void {
             $monitor = new SubscriptionMonitor();
             $session = new SubscriptionSession(monitor: $monitor);
-            $retry = new SubscriptionRetry($monitor, new TransportFailure($monitor->connecting(...)));
+            $retry = new SubscriptionRetry($monitor, new TransportFailure($monitor->connecting(...)),
+                new SubscriptionSources());
             $stream = $retry->watch([$rotate, $format, $previous, ...$body], handoff: true);
             [$position, $events] = GtidHandoff::open('b', GtidSet::parse($old->gtidSet), $stream,
                 $session->history, $session->isStopping(...));
+            $retry->subscribed();
             self::assertSame(900, $position->position);
             $snapshot = StartupSnapshot::from($old)->withPosition($position, $address);
             $session->run($snapshot, $events, $this->store, static fn() => self::fail('视图变更不能交付'),

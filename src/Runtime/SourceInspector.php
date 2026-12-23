@@ -133,7 +133,9 @@ final class SourceInspector
             throw new BootstrapException('压缩事务需要支持增量解压的 ext-zstd');
         }
         if ($config->isGtidMode()) {
-            $mode = $connection->query('SELECT @@GLOBAL.gtid_mode AS mode, @@GLOBAL.log_slave_updates AS log_updates')[0];
+            $updates = ServerVersion::usesSourceTerminology($source['version'])
+                ? 'log_replica_updates' : 'log_slave_updates';
+            $mode = $connection->query("SELECT @@GLOBAL.gtid_mode AS mode, @@GLOBAL.{$updates} AS log_updates")[0];
             if ($mode['mode'] !== 'ON' || !(int) $mode['log_updates']) {
                 throw new BootstrapException('GTID 模式要求 gtid_mode=ON 并记录上游事务');
             }

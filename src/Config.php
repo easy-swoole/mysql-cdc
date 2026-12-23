@@ -41,6 +41,9 @@ class Config extends MysqliConfig
     protected int $maxTransactionEvents = 0;
     protected int $maxTransactionBytes = 0;
 
+    /** TRANSACTION_PAYLOAD 内每个事件的字节上限，含事件头。 */
+    protected int $maxInnerEventBytes = 0;
+
     /** 允许订阅交付缺少部分列的行镜像。 */
     protected bool $allowPartialRowImages = false;
 
@@ -211,6 +214,16 @@ class Config extends MysqliConfig
         $this->maxTransactionBytes = self::limit('maxTransactionBytes', $bytes);
     }
 
+    public function getMaxInnerEventBytes(): int
+    {
+        return $this->maxInnerEventBytes;
+    }
+
+    public function setMaxInnerEventBytes(int $bytes): void
+    {
+        $this->maxInnerEventBytes = self::limit('maxInnerEventBytes', $bytes);
+    }
+
     private static function limit(string $name, int $value): int
     {
         if ($value < 0) {
@@ -265,7 +278,7 @@ class Config extends MysqliConfig
                 self::patterns($data[$key]);
             }
         }
-        foreach (['maxTransactionEvents', 'maxTransactionBytes'] as $key) {
+        foreach (['maxTransactionEvents', 'maxTransactionBytes', 'maxInnerEventBytes'] as $key) {
             if (array_key_exists($key, $data)) {
                 self::limit($key, $data[$key]);
             }

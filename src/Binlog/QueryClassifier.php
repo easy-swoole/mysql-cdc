@@ -25,12 +25,9 @@ final class QueryClassifier
         };
     }
 
-    public static function classify(Query $query, ?int $version): QueryKind|XaCommand|DdlStatementInterface
+    /** 载荷边界只需识别事务控制，不提前解析 DDL。输入已去除两端空白和分号。 */
+    public static function control(string $sql): QueryKind|XaCommand|null
     {
-        if ($query->errorCode !== 0) {
-            throw new SchemaException("QUERY 带有源端错误码 {$query->errorCode}");
-        }
-        $sql = trim($query->sql, " \t\r\n;");
         // 最长的普通控制语句是 ROLLBACK，避免将整条 DDL 转为大写。
         $control = strlen($sql) <= 8 ? self::transactionControl(strtoupper($sql)) : null;
         if ($control !== null) {
@@ -41,6 +38,19 @@ final class QueryClassifier
         }
         if (preg_match('/^(?:SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK(?:\s+WORK)?\s+TO(?:\s+SAVEPOINT)?)\s+\S/i', $sql)) {
             return QueryKind::SAVEPOINT;
+        }
+        return null;
+    }
+
+    public static function classify(Query $query, ?int $version): QueryKind|XaCommand|DdlStatementInterface
+    {
+        if ($query->errorCode !== 0) {
+            throw new SchemaException("QUERY 带有源端错误码 {$query->errorCode}");
+        }
+        $sql = trim($query->sql, " \t\r\n;");
+        $control = self::control($sql);
+        if ($control !== null) {
+            return $control;
         }
         $s = Lexer::scan($query->sql, $version, self::mode($query->sqlMode), allowCompound: true);
         if ($s->isWord('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'LOAD', 'WITH', 'CALL')) {

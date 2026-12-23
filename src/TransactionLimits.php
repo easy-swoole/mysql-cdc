@@ -11,15 +11,17 @@ use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 /** @internal 实时组装和恢复待决 XA 使用相同阈值。 */
 final class TransactionLimits
 {
-    private function __construct(private readonly int $events, private readonly int $bytes)
-    {
+    private function __construct(
+        private readonly int $events, private readonly int $bytes, private readonly int $innerBytes,
+    ) {
     }
 
     public static function fromConfig(Config $config): ?self
     {
         $events = $config->getMaxTransactionEvents();
         $bytes = $config->getMaxTransactionBytes();
-        return $events || $bytes ? new self($events, $bytes) : null;
+        $innerBytes = $config->getMaxInnerEventBytes();
+        return $events || $bytes || $innerBytes ? new self($events, $bytes, $innerBytes) : null;
     }
 
     /** 每个物理事件检查一次。无组头的 QUERY 本身也是一个可能的起点。 */
@@ -36,6 +38,15 @@ final class TransactionLimits
             $gtid = $event->type->isNamedGtid() ? $event->data->identifier() : null;
         }
         $this->checkBytes($file, $start, $gtid, $event->nextPosition);
+    }
+
+    public function checkInnerEvent(string $file, BinlogEvent $head, int $size): void
+    {
+        if ($this->innerBytes && $size > $this->innerBytes) {
+            $gtid = $head->type->isNamedGtid() ? $head->data->identifier() : null;
+            throw new TransactionLimitException($file, $head->startPosition(), $gtid,
+                'maxInnerEventBytes', $this->innerBytes, $size);
+        }
     }
 
     public function checkBytes(string $file, int $start, ?string $gtid, int $end): void

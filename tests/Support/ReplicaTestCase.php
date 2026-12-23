@@ -58,15 +58,19 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
         self::read($socket);
         self::send($socket, 2, self::OK);
         $metadata = $stream === null || isset($stream['executed']);
-        self::assertStringStartsWith($metadata ? "\x03SET NAMES" : "\x03SET @master_", self::read($socket));
-        self::send($socket, 1, self::OK);
+        $version = $stream['version'] ?? '8.4.0';
+        $legacy = $version === '8.0.25';
         if ($metadata) {
+            self::assertStringStartsWith("\x03SET NAMES", self::read($socket));
+            self::send($socket, 1, self::OK);
             self::assertStringStartsWith("\x03SELECT VERSION()", self::read($socket));
-            self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'version' => '8.4.0', 'db_name' => 'test',
+            self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'version' => $version, 'db_name' => 'test',
                 'source_id' => '1', 'enabled' => '1', 'log_format' => 'ROW',
                 'row_image' => 'FULL', 'lower_case_table_names' => '0', 'row_options' => '', 'compression' => '0']);
             if ($stream !== null) {
-                self::assertStringStartsWith("\x03SELECT @@GLOBAL.gtid_mode", self::read($socket));
+                $updates = $legacy ? 'log_slave_updates' : 'log_replica_updates';
+                self::assertSame("\x03SELECT @@GLOBAL.gtid_mode AS mode, @@GLOBAL.{$updates} AS log_updates",
+                    self::read($socket));
                 self::sendRow($socket, ['mode' => 'ON', 'log_updates' => '1']);
                 self::assertStringStartsWith("\x03SELECT @@GLOBAL.gtid_executed", self::read($socket));
                 if (isset($stream['duringCheck'])) {
@@ -82,7 +86,11 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
             return;
         }
         self::assertStringStartsWith("\x03SELECT @@server_uuid", self::read($socket));
-        self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'checksum' => 'NONE']);
+        self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'checksum' => 'NONE', 'version' => $version]);
+        $prefix = $legacy ? 'master' : 'source';
+        self::assertMatchesRegularExpression("/^\x03SET @{$prefix}_binlog_checksum = 'NONE', @{$prefix}_heartbeat_period = [1-9][0-9]*$/D",
+            self::read($socket));
+        self::send($socket, 1, self::OK);
         [$start, $id, $events] = $stream;
         $command = self::read($socket);
         if (isset($stream['command'])) {

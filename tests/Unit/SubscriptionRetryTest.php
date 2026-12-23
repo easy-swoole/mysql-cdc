@@ -19,6 +19,7 @@ use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
@@ -43,7 +44,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         parent::setUp();
         $this->monitor = new SubscriptionMonitor();
         $this->transport = new TransportFailure($this->monitor->connecting(...));
-        $this->retry = new SubscriptionRetry($this->monitor, $this->transport);
+        $this->retry = new SubscriptionRetry($this->monitor, $this->transport, new SubscriptionSources());
     }
 
     public function testReceivedCountersExcludeHandshakeHeartbeatsAndSyntheticRotations(): void

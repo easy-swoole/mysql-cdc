@@ -70,6 +70,7 @@ final class SubscriptionSession
     public function run(
         Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa = null,
         ?Checkpoint $durable = null, ?array $address = null, ?SeekTarget $target = null,
+        ?callable $onFirstGroup = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
@@ -85,7 +86,7 @@ final class SubscriptionSession
         $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->filter);
         $assembler = new TransactionAssembler($checkpoint->serverUuid, $this->limits, $this->buffer,
             $this->mode === ConsumptionMode::SUBSCRIBE);
-        $payload = new TransactionPayload();
+        $payload = new TransactionPayload($checkpoint->file, $this->limits);
         foreach ($stream as $boundary => $physical) {
             if ($this->stopping) {
                 break;
@@ -121,6 +122,10 @@ final class SubscriptionSession
             }
             $this->consume($tx, $tracker, $store, $callback, $onMissingXa);
             unset($tx);
+            if ($onFirstGroup !== null) {
+                $onFirstGroup();
+                $onFirstGroup = null;
+            }
             if ($this->stopping) {
                 break;
             }

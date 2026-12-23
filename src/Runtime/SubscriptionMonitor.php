@@ -103,6 +103,10 @@ final class SubscriptionMonitor
         } else {
             $this->eventTime = time();
         }
+    }
+
+    public function resetAttempts(): void
+    {
         $this->attempts = 0;
     }
 
