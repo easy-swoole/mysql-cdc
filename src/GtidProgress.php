@@ -14,21 +14,15 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 /** @internal 当前流已处理的完整组。只有提交时才序列化，断线后随会话丢弃。 */
 final class GtidProgress
 {
-    public readonly GtidSet $set;
     private ?GtidIdentifier $current = null;
     private ?int $end = null;
 
-    /** @param array{host:string,port:int} $address */
-    public function __construct(
-        public readonly string $uuid,
-        public readonly array $address,
-        string $set,
-    ) {
-        $this->set = GtidSet::parse($set);
+    public function __construct(private readonly GtidSet $set)
+    {
     }
 
     /** 收到组头即拒绝匿名或重复组，只有完整且未覆盖的组才允许交付。 */
-    public function observe(Event|Transaction $item): ?GtidIdentifier
+    public function observe(Event|Transaction $item): void
     {
         if ($item instanceof Transaction) {
             $id = $this->current;
@@ -36,8 +30,7 @@ final class GtidProgress
                 || ($this->end !== null && $this->end !== $item->getEndPosition())) {
                 throw new CheckpointException(CheckpointError::HISTORY_MISMATCH, 'GTID 与实际事务边界不一致');
             }
-            $this->current = $this->end = null;
-            return $id;
+            return;
         }
         if ($item->type === EventType::PREVIOUS_GTIDS) {
             $missing = PreviousGtids::read($item)->subtract($this->set);
@@ -55,12 +48,17 @@ final class GtidProgress
             $length = $item->data->transactionLength();
             $this->end = $length === null ? null : $item->startPosition() + $length;
         }
-        return null;
     }
 
-    public static function from(Checkpoint $checkpoint, ?array $address = null): ?self
+    /** 只在已验证的完整事务成功交付或获准跳过后计入集合。 */
+    public function confirm(): void
     {
-        return $checkpoint->gtidSet === null ? null : new self(
-            $checkpoint->serverUuid, $address ?? $checkpoint->sourceAddress, $checkpoint->gtidSet);
+        $this->set->add($this->current);
+        $this->current = $this->end = null;
+    }
+
+    public function encode(): string
+    {
+        return (string) $this->set;
     }
 }

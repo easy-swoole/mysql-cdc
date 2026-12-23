@@ -21,15 +21,11 @@ final class SubscriptionRetry
     /** @var WeakMap<Throwable, bool> 并发工作连接按异常对象归因，不共享当前阶段标志。 */
     private WeakMap $connectFailures;
     private ?DisconnectEvent $failure = null;
-    public readonly SubscriptionSources $sources;
-    /** 仅当前尝试需要跨 UUID 自动定位时设置。 */
-    public ?string $targetUuid = null;
 
     public function __construct(
-        private StartupMode $mode, private readonly SubscriptionMonitor $monitor = new SubscriptionMonitor(),
+        private readonly SubscriptionMonitor $monitor,
     ) {
         $this->connectFailures = new WeakMap();
-        $this->sources = new SubscriptionSources();
     }
 
     public static function connect(?self $retry, callable $connect, bool $worker = false): void
@@ -53,34 +49,21 @@ final class SubscriptionRetry
         }
     }
 
-    public function mode(): StartupMode
-    {
-        return $this->mode;
-    }
-
-    public function checkpointSeen(Checkpoint $checkpoint): void
-    {
-        $this->mode = StartupMode::RESUME;
-        $this->monitor->durable = new BinlogPosition($checkpoint->file, $checkpoint->position,
-            $checkpoint->gtidSet !== null ? $checkpoint->serverUuid : null);
-    }
-
     /** @param iterable<Event> $events 正式复制流，起始模拟轮转和格式描述不重置失败次数。 */
-    public function watch(iterable $events): Generator
+    public function watch(iterable $events, bool $handoff = false, ?callable $progress = null): Generator
     {
         $phase = DisconnectPhase::INITIALIZE;
         try {
             foreach ($events as $event) {
                 if ($phase === DisconnectPhase::SUBSCRIBE) {
-                    if ($event->type->isHeartbeat()) {
-                        $this->monitor->heartbeatTime = time();
-                        $this->monitor->attempts = 0;
-                        $this->sources->progress();
-                    } elseif ($event->nextPosition > 0 && $event->type !== EventType::FORMAT_DESCRIPTION
-                        && !($this->targetUuid !== null && $event->type === EventType::PREVIOUS_GTIDS)) {
-                        $this->sources->progress();
-                        $this->monitor->eventTime = time();
-                        $this->monitor->attempts = 0;
+                    $heartbeat = $event->type->isHeartbeat();
+                    $physical = $event->nextPosition > 0 && $event->type !== EventType::FORMAT_DESCRIPTION
+                        && !($handoff && $event->type === EventType::PREVIOUS_GTIDS);
+                    if ($heartbeat || $physical) {
+                        $this->monitor->received($heartbeat);
+                        if ($progress !== null) {
+                            $progress();
+                        }
                     }
                 } elseif ($event->type === EventType::FORMAT_DESCRIPTION) {
                     $phase = DisconnectPhase::SUBSCRIBE;
@@ -141,32 +124,25 @@ final class SubscriptionRetry
             ? $phase : null;
     }
 
-    public function retry(Throwable $error, SubscriptionSession $session, callable $onDisconnect): bool
+    public function decide(Throwable $error, callable $stopping, callable $onDisconnect): ?ReconnectAction
     {
         $event = $this->failure;
         $this->failure = null;
         if ($event === null || $event->getException() !== $error) {
             throw $error;
         }
-        if ($session->isStopping()) {
-            return false;
+        if ($stopping()) {
+            return null;
         }
         $this->monitor->disconnected();
         $answer = $onDisconnect($event);
-        if ($session->isStopping()) {
-            return false;
+        if ($stopping()) {
+            return null;
         }
-        if ($answer === ReconnectAction::NEXT) {
-            if (!$this->sources->next()) {
-                throw $error;
-            }
-        } elseif ($answer === true || $answer === ReconnectAction::RETRY) {
-            $this->sources->retry();
-        } else {
-            throw $error;
-        }
-        ++$this->monitor->reconnects;
-        $this->monitor->status = SubscriptionStatus::INITIALIZING;
-        return true;
+        return match ($answer) {
+            ReconnectAction::NEXT => ReconnectAction::NEXT,
+            true, ReconnectAction::RETRY => ReconnectAction::RETRY,
+            default => throw $error,
+        };
     }
 }

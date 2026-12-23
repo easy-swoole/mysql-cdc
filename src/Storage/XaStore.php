@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Storage;
 
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
@@ -105,18 +106,19 @@ final class XaStore
 
     public static function restore(
         PDO $db, Transaction $end, bool $staging = false, ?TransactionLimits $limits = null,
-        BufferOptions $buffer = new BufferOptions(),
+        BufferOptions $buffer = new BufferOptions(), bool $allowPartialRowImages = false,
     ): Transaction {
         $xid = $end->getXaId();
-        $sql = 'SELECT *, 0 AS inherited FROM main.cdc_xa_transaction WHERE xid = :xid';
-        if ($staging) {
-            $sql .= ' UNION ALL SELECT *, 1 FROM inherited_xa WHERE xid = :xid';
-        }
-        $select = $db->prepare($sql);
-        $select->execute(['xid' => $xid]);
+        $select = $db->prepare('SELECT * FROM main.cdc_xa_transaction WHERE xid = ?');
+        $select->execute([$xid]);
         $record = $select->fetch(PDO::FETCH_ASSOC);
         $select->closeCursor();
-        if ($record === false) {
+        $source = 'main';
+        if (!$record && $staging) {
+            $record = SeekWorkspace::inherited($db, $xid);
+            $source = 'original';
+        }
+        if (!$record) {
             throw new CheckpointException(CheckpointError::XA_NOT_FOUND,
                 "缺少 XA PREPARE {$xid}，可能早于订阅起点或待决记录已丢失");
         }
@@ -128,13 +130,13 @@ final class XaStore
         $limits?->checkBytes($file, $start, $gtid, $record['binlog_position']);
         $limits?->checkEvents($file, $start, $gtid, $info['event_count']);
         // 旧 XID 结束后可以在工作库重用。块的来源必须和本次命中的头一致。
-        $source = $record['inherited'] ? 'original' : 'main';
         $read = $db->prepare("SELECT sequence, payload FROM {$source}.cdc_xa_chunk WHERE xid = ? ORDER BY sequence");
         $read->execute([$xid]);
         $hash = self::digest($xid, $gtid, $file, $start, $record['binlog_position']);
         $bytes = self::HEADER_SIZE;
         $sequence = $count = 0;
         $events = new EventBuffer($buffer);
+        $partial = null;
         while ($row = $read->fetch(PDO::FETCH_ASSOC)) {
             if ($row['sequence'] !== $sequence++ || $sequence > $info['chunk_count']) {
                 throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块序号不连续：{$xid}");
@@ -146,9 +148,19 @@ final class XaStore
             } catch (\Throwable $error) {
                 throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块解码失败：{$xid}", $error);
             }
-            foreach ($decoded as $event) {
-                $events->append($event);
-                ++$count;
+            // 镜像策略可能在 PREPARE 后改变。先记录首个缺列位置，整段校验失败优先报告损坏。
+            if (!$allowPartialRowImages && $partial === null) {
+                foreach ($decoded as $event) {
+                    if ($event->hasPartialImage()) {
+                        $partial = "{$event->getDatabase()}.{$event->getTable()}";
+                        break;
+                    }
+                }
+                unset($event);
+            }
+            $count += count($decoded);
+            if ($partial === null) {
+                $events->appendDecodedBlock($row['payload'], $decoded);
             }
             unset($decoded);
         }
@@ -157,6 +169,9 @@ final class XaStore
             || !hash_equals(substr($header, -32), hash_final($hash, true))) {
             throw new CheckpointException(CheckpointError::INVALID_XA, "XA 准备段校验失败：{$xid}");
         }
+        if ($partial !== null) {
+            throw new BinlogException("{$end->getBinlogFile()}:{$end->getEndPosition()} {$partial} 行镜像不完整");
+        }
         return $end->withPreparedEvents($events->finish(), $gtid);
     }
 
@@ -164,11 +179,7 @@ final class XaStore
     {
         $delete = $db->prepare('DELETE FROM cdc_xa_transaction WHERE xid = ?');
         $delete->execute([$xid]);
-        if ($delete->rowCount() === 0 && $staging) {
-            $delete = $db->prepare('INSERT INTO removed SELECT xid FROM inherited_xa WHERE xid = ?');
-            $delete->execute([$xid]);
-        }
-        if ($delete->rowCount() !== 1) {
+        if ($delete->rowCount() !== 1 && !($staging && SeekWorkspace::markRemoved($db, $xid))) {
             throw new CheckpointException(CheckpointError::XA_NOT_FOUND, "缺少 XA PREPARE {$xid}");
         }
     }

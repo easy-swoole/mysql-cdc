@@ -34,6 +34,7 @@ final class ReplicationConnection
         private readonly Config $config,
         public DecodeMode $mode = DecodeMode::FULL,
         private readonly ?SubscriptionRetry $retry = null,
+        private readonly ?\Closure $stopping = null,
     ) {
         $this->stream = new PacketStream();
     }
@@ -80,6 +81,10 @@ final class ReplicationConnection
             ResultDecoder::parseOk($ok);
             $decoder = new EventDecoder($this->verifySource($uuid));
 
+            // 握手及身份查询可能让出协程。停止后不再发起复制请求。
+            if ($this->stopping !== null && ($this->stopping)()) {
+                return;
+            }
             $this->send($set === null
                 ? self::dumpCommand($file, $start, $serverId)
                 : self::gtidCommand($set, $serverId));

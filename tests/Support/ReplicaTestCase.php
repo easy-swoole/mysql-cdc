@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Support;
 
-use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Config;
 use Swoole\Coroutine;
@@ -49,30 +50,47 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
         self::send($socket, 1, ...$columns);
     }
 
-    private function respond(Socket $socket, ?array $stream): void
+    protected function respond(Socket $socket, ?array $stream): void
     {
         $hello = "\x0a8.4.0\0" . pack('V', 1) . "12345678\0" . pack('vCvvC', 0xa205, 45, 2, 8, 21)
             . str_repeat("\0", 10) . "abcdefghijkl\0mysql_native_password\0";
         self::send($socket, 0, $hello);
         self::read($socket);
         self::send($socket, 2, self::OK);
-        self::assertStringStartsWith($stream === null ? "\x03SET NAMES" : "\x03SET @master_", self::read($socket));
+        $metadata = $stream === null || isset($stream['executed']);
+        self::assertStringStartsWith($metadata ? "\x03SET NAMES" : "\x03SET @master_", self::read($socket));
         self::send($socket, 1, self::OK);
-        if ($stream === null) {
+        if ($metadata) {
             self::assertStringStartsWith("\x03SELECT VERSION()", self::read($socket));
-            self::sendRow($socket, ['uuid' => 'source', 'source_id' => '1', 'enabled' => '1', 'log_format' => 'ROW',
+            self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'version' => '8.4.0', 'source_id' => '1', 'enabled' => '1', 'log_format' => 'ROW',
                 'row_image' => 'FULL', 'lower_case_table_names' => '0', 'row_options' => '', 'compression' => '0']);
+            if ($stream !== null) {
+                self::assertStringStartsWith("\x03SELECT @@GLOBAL.gtid_mode", self::read($socket));
+                self::sendRow($socket, ['mode' => 'ON', 'log_updates' => '1']);
+                self::assertStringStartsWith("\x03SELECT @@GLOBAL.gtid_executed", self::read($socket));
+                if (isset($stream['duringCheck'])) {
+                    $stream['duringCheck']();
+                }
+                self::sendRow($socket, ['executed' => $stream['executed'], 'purged' => '']);
+                if ($stream['executed'] === '') {
+                    return;
+                }
+            }
             self::assertSame("\x03SHOW BINARY LOGS", self::read($socket));
             self::sendRow($socket, ['Log_name' => self::FILE, 'File_size' => (string) $this->position]);
             return;
         }
         self::assertStringStartsWith("\x03SELECT @@server_uuid", self::read($socket));
-        self::sendRow($socket, ['uuid' => 'source', 'checksum' => 'NONE']);
+        self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'checksum' => 'NONE']);
         [$start, $id, $events] = $stream;
         $command = self::read($socket);
-        self::assertSame("\x12", $command[0]);
-        self::assertSame([$start, (int) ($id === 0), $id], array_values(unpack('Vpos/vflags/Vid', $command, 1)));
-        self::assertSame(self::FILE, substr($command, 11));
+        if (isset($stream['command'])) {
+            self::assertSame($stream['command'], $command);
+        } else {
+            self::assertSame("\x12", $command[0]);
+            self::assertSame([$start, (int) ($id === 0), $id], array_values(unpack('Vpos/vflags/Vid', $command, 1)));
+            self::assertSame(self::FILE, substr($command, 11));
+        }
 
         $fault = $stream[3] ?? null;
         if ($fault === 'purge' || $fault === 'oversize') {
@@ -107,12 +125,13 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
     {
         parent::setUp();
         $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
-        $this->store->advancePosition('source', self::FILE, $this->position, self::FILE, self::START, null);
+        $this->store->advance(new BinlogPosition(self::FILE, $this->position, 'source'),
+            new CheckpointProgress(new BinlogPosition(self::FILE, self::START, 'source'), null));
         $this->store->close();
         $this->position = self::START;
     }
 
-    /** @param list<null|array{int, int, list<Event>, 3?:string}> $script 元数据连接或期望的起点、serverId、响应事件及故障。 */
+    /** @param list<null|array> $script 元数据连接或期望的起点、serverId、响应事件及故障。 */
     protected function withSource(array $script, callable $test): void
     {
         $failure = null;

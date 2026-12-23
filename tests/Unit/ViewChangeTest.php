@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Bootstrap;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -33,7 +33,7 @@ final class ViewChangeTest extends SubscriptionTestCase
     public function testCompleteViewAndEmptyConfirmation(bool $beforeWindow): void
     {
         $events = $this->group(['G', 'BEGIN', 'V', 'COMMIT']);
-        Bootstrap::verifySchema($this->initial, [], self::FILE,
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE,
             $beforeWindow ? $this->position : $this->initial->position, $events);
         self::assertEquals($this->initial, $this->store->load());
         $this->consume($events);
@@ -52,13 +52,13 @@ final class ViewChangeTest extends SubscriptionTestCase
     public function testRejectUnprovenGroup(array $types): void
     {
         $this->expectException(BootstrapException::class);
-        Bootstrap::verifySchema($this->initial, [], self::FILE, $this->position, $this->group($types));
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $this->position, $this->group($types));
     }
 
     public function testCannotSpanSnapshotBoundary(): void
     {
         $events = $this->group(['G', 'BEGIN', 'V', 'COMMIT']);
         $this->expectException(BootstrapException::class);
-        Bootstrap::verifySchema($this->initial, [], self::FILE, $events[2]->nextPosition, $events);
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $events[2]->nextPosition, $events);
     }
 }

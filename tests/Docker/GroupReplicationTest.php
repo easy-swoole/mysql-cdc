@@ -8,7 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\GtidSet;
-use EasySwoole\MysqlCdc\Bootstrap;
+use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\SchemaSnapshotReader;
@@ -97,7 +97,7 @@ final class GroupReplicationTest extends MySqlTestCase
                         $types = array_column($events, 'type');
                         $views = count(array_keys($types, EventType::VIEW_CHANGE, true));
                         try {
-                            Bootstrap::verifySchema($start, [], $start->file, $start->position, $events);
+                            SchemaVerifier::verifySchema($start, [], $start->file, $start->position, $events);
                         } catch (BootstrapException $error) {
                             if ($case !== 'ddl') {
                                 throw $error;

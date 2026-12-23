@@ -33,6 +33,33 @@ final class EventBuffer
         }
     }
 
+    /** @param list<Event> $events 已验证的 XA 块。超出内存预算时保留块边界，避免重新编码。 */
+    public function appendDecodedBlock(string $block, array $events): void
+    {
+        $this->count += count($events);
+        if ($this->file === null) {
+            $last = $this->pending ? $this->pending[array_key_last($this->pending)]->getSql() : null;
+            foreach ($events as $event) {
+                $this->bytes += EventCodec::estimate($event, $last);
+                if ($this->bytes > $this->options->bytes) {
+                    $this->file = new EventFile($this->options);
+                    if ($this->pending) {
+                        $this->file->append($this->pending);
+                        $this->pending = [];
+                    }
+                    $this->bytes = 0;
+                    break;
+                }
+                $last = $event->getSql();
+            }
+        }
+        if ($this->file !== null) {
+            $this->file->appendBlock($block);
+        } else {
+            array_push($this->pending, ...$events);
+        }
+    }
+
     public function finish(): EventCollection
     {
         if ($this->file !== null) {

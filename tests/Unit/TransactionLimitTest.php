@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 use EasySwoole\MysqlCdc\SubscriptionSession;
@@ -131,7 +132,7 @@ final class TransactionLimitTest extends SubscriptionTestCase
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
         try {
-            $stage->stage($base, $this->store->path);
+            $stage->stage(StartupSnapshot::from($base), $this->store->path);
             self::limited(2)->run($base, [$this->query('CREATE TABLE u (id INT)'),
                 $this->query("XA COMMIT {$xa}")], $stage, null);
             self::fail();

@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
@@ -99,7 +101,8 @@ final class CheckpointStoreTest extends TestCase
         $columns = $db->query('PRAGMA table_info(cdc_checkpoint)')->fetchAll(PDO::FETCH_COLUMN, 1);
         self::assertNotContains('history_digest', $columns);
         $store = new CheckpointStore($this->path);
-        $store->advancePosition('source', 'binlog.000031', 550, 'binlog.000031', 943718400, 123);
+        $store->advance(new BinlogPosition('binlog.000031', 550, 'source'),
+            new CheckpointProgress(new BinlogPosition('binlog.000031', 943718400, 'source'), 123));
         $store->close();
         $checkpoint = $store->load();
         self::assertSame(943718400, $checkpoint->position);
@@ -172,7 +175,8 @@ final class CheckpointStoreTest extends TestCase
         $store = new CheckpointStore($this->path);
         $prepare = new Transaction(null, null, 1, 'source', 'binlog.000031', 550, 600, 123, [], [],
             XaPhase::PREPARE, "X'61',X'',1");
-        $store->advance($prepare, 'binlog.000031', 550, 0);
+        $store->advance(new BinlogPosition('binlog.000031', 550, $prepare->getServerUuid()),
+            CheckpointProgress::fromTransaction($prepare), $prepare);
         $before = $store->load();
         $pending = $store->pendingXa();
         self::assertCount(1, $pending);

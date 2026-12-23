@@ -4,9 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-use EasySwoole\MysqlCdc\Binlog\GtidSet;
-use EasySwoole\MysqlCdc\Exception\CheckpointException;
-
 /** @internal 单次订阅的候选列表。只选择地址，不建立或持有连接。 */
 final class SubscriptionSources
 {
@@ -52,18 +49,5 @@ final class SubscriptionSources
     {
         $this->visited = 1;
         $this->selecting = false;
-    }
-
-    /** 先判定必要日志是否已清理，再检查节点是否包含已确认历史。 */
-    public static function verify(string $address, GtidSet $covered, GtidSet $executed, GtidSet $purged): void
-    {
-        $lost = $purged->subtract($covered);
-        if (!$lost->isEmpty()) {
-            throw new CheckpointException(CheckpointError::BINLOG_PURGED, "{$address} 已清理必要 GTID：{$lost}");
-        }
-        $missing = $covered->subtract($executed);
-        if (!$missing->isEmpty()) {
-            throw new CheckpointException(CheckpointError::GTID_MISSING, "{$address} 缺少已确认 GTID：{$missing}");
-        }
     }
 }

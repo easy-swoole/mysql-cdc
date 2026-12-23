@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Workload;
 
 use Closure;
-use EasySwoole\MysqlCdc\Bootstrap;
+use EasySwoole\MysqlCdc\SourceInspector;
 use EasySwoole\MysqlCdc\SchemaSnapshotReader;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
@@ -71,7 +71,7 @@ final class SnapshotTest extends MySqlTestCase
             $worker = new Connection(clone $this->config);
             try {
                 $worker->connect();
-                Bootstrap::checkWorkerSource($identity, self::setupSession($worker));
+                SourceInspector::checkWorkerSource($identity, self::setupSession($worker));
                 $run($query($worker));
             } finally {
                 $worker->close();

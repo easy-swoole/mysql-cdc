@@ -1,0 +1,98 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc;
+
+use Closure;
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
+use EasySwoole\MysqlCdc\Binlog\GtidBaseline;
+use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\GtidLocator;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\Mysqli\Protocol\Connection;
+
+/** @internal 在同一实例固定起点，采集结构、验证窗口并重建起始集合。 */
+final class SnapshotBuilder
+{
+    private const SNAPSHOT_SESSION = "SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''";
+
+    public static function capture(
+        Connection $connection, array $source, Config $config, ?SubscriptionRetry $retry = null,
+        ?GtidIdentifier $afterGtid = null, bool $schemaOnly = false,
+    ): Checkpoint {
+        $lowerCaseTableNames = (int) $source['lower_case_table_names'];
+        $scanner = new BinlogScanner($config, $source['uuid'], $retry);
+        $version = ServerVersion::number($source['version'])
+            ?? throw new BootstrapException("无法识别源版本：{$source['version']}");
+        $sql = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
+        // 专用采集连接使用固定引号和转义规则，避免受源库默认 SQL_MODE 影响。
+        $connection->query(self::SNAPSHOT_SESSION);
+        $baseline = $config->isGtidMode() && !$schemaOnly ? new GtidBaseline() : null;
+        if ($afterGtid !== null) {
+            $logs = $connection->query('SHOW BINARY LOGS');
+            $locator = new GtidLocator($scanner, $logs);
+            $boundary = $locator->locate($afterGtid, baseline: $baseline);
+        }
+        // 记录采集前的起点。结束时只允许同一文件内可验证的普通行事务和独立视图变更。
+        $before = SourceInspector::position($connection, $sql);
+        [$tables, $metadata] = self::dictionary($connection, $source, $config, $retry, $version);
+        [$file, $position] = $before;
+        [$lastFile, $end] = SourceInspector::position($connection, $sql);
+        if ($lastFile !== $file || $end < $position) {
+            throw new BootstrapException('采集表结构期间 binlog 发生轮转或回退，请重新初始化');
+        }
+        if ($afterGtid !== null) {
+            $checkpoint = new Checkpoint(
+                $source['uuid'], $source['db_name'], $boundary->file, $boundary->end, $tables, $metadata,
+                $lowerCaseTableNames, lastGtid: (string) $afterGtid,
+                gtidSet: $baseline?->value(), sourceAddress: $baseline ? $config->address() : null,
+            );
+            // 查找上限 H 不变，E 至 P1 只用最新清单判断相邻文件和旧文件最终长度。
+            $current = SourceInspector::checkPosition($connection, $checkpoint);
+            SchemaVerifier::verifyReset($current, $scanner, $checkpoint, $logs[array_key_last($logs)], $file, $position, $end);
+            return $checkpoint;
+        }
+        $checkpoint = new Checkpoint($source['uuid'], $source['db_name'], $file, $position,
+            $tables, $metadata, $lowerCaseTableNames);
+        if ($position < $end) {
+            $events = $scanner->range($checkpoint, $file, $end, DecodeMode::SCHEMA);
+            SchemaVerifier::verifySchema($checkpoint, [], $file, $position, $events);
+        }
+        if ($baseline === null) {
+            return $checkpoint;
+        }
+        // 只累计到 P0。窗口内写入留给正式流。
+        $baseline->scan($scanner->file($file, $position, new BinlogHistory()), $file, $position);
+        return new Checkpoint($source['uuid'], $source['db_name'], $file, $position,
+            $tables, $metadata, $lowerCaseTableNames, gtidSet: $baseline->value(), sourceAddress: $config->address());
+    }
+
+    private static function dictionary(
+        Connection $connection, array $source, Config $config, ?SubscriptionRetry $retry, int $version,
+    ): array {
+        if ($config->isCheckCascadingForeignKeys()) {
+            $cascade = $connection->query("SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
+                WHERE CONSTRAINT_SCHEMA = DATABASE() AND (UPDATE_RULE IN ('CASCADE','SET NULL')
+                    OR DELETE_RULE IN ('CASCADE','SET NULL')) LIMIT 1");
+            if ($cascade) {
+                throw new BootstrapException("级联外键可能缺少行事件：{$cascade[0]['TABLE_NAME']}.{$cascade[0]['CONSTRAINT_NAME']}");
+            }
+        }
+        $reader = new SchemaSnapshotReader($connection->query(...),
+            static function (Closure $read) use ($config, $source, $retry): void {
+                $worker = new Connection(clone $config);
+                try {
+                    SubscriptionRetry::connect($retry, $worker->connect(...), worker: true);
+                    SourceInspector::checkWorkerSource($source, SourceInspector::source($worker, $config));
+                    $worker->query(self::SNAPSHOT_SESSION);
+                    $read($worker->query(...));
+                } finally {
+                    $worker->close();
+                }
+            });
+        return $reader->read($version);
+    }
+}

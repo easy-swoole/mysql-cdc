@@ -9,7 +9,9 @@ use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\SubscriptionSession;
@@ -249,7 +251,8 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         $run($retry);
         $confirmed = $this->position;
         try {
-            $this->store->advancePosition('source', self::FILE, $ddl, 'log.2', 4, null);
+            $this->store->advance(new BinlogPosition(self::FILE, $ddl, 'source'),
+                new CheckpointProgress(new BinlogPosition('log.2', 4, 'source'), null));
             self::fail('旧位点不能覆盖已确认的位点');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);

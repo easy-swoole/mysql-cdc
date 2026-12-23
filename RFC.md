@@ -631,8 +631,8 @@ flowchart LR
 | 观察到的错误 | 先核对什么 | 定位入口 |
 |---|---|---|
 | `SubscriptionLockedException` | 同一路径是否已有活跃订阅或未释放的生成器。不要删除锁文件 | [SubscriptionLock](src/Storage/SubscriptionLock.php) |
-| `BootstrapException` | 账号权限、全局变量、采集窗口、结构适用性和外键检查 | [Bootstrap](src/Bootstrap.php) |
-| `NOT_FOUND`、`SERVER_CHANGED`、`DATABASE_CHANGED`、`CASE_MODE_CHANGED` | 文件路径、源 UUID、库名及 lower_case_table_names | [启动校验](src/Bootstrap.php) |
+| `BootstrapException` | 账号权限、全局变量、采集窗口、结构适用性和外键检查 | [SnapshotBuilder](src/SnapshotBuilder.php)、[SchemaVerifier](src/SchemaVerifier.php) |
+| `NOT_FOUND`、`SERVER_CHANGED`、`DATABASE_CHANGED`、`CASE_MODE_CHANGED` | 文件路径、源 UUID、库名及 lower_case_table_names | [启动模式](src/Bootstrap.php)、[源端核对](src/SourceInspector.php) |
 | `BINLOG_PURGED`、`INVALID_POSITION`、`HISTORY_MISMATCH` | 日志清单、文件长度、上次确认位置、首个物理事件边界和轮转证据。写入时位置冲突也可能报 INVALID_POSITION | [BinlogHistory](src/Binlog/BinlogHistory.php) |
 | `INVALID_SCHEMA`、`STORAGE_ERROR` | 断点版本、表数量、SQLite 可读写性、磁盘余量和 WAL | [CheckpointStore](src/Storage/CheckpointStore.php) |
 | `BinlogException` | 首个失败事件的文件、位置、类型、列序和位图，先检查此前的 DDL | [SchemaDecoder](src/Binlog/SchemaDecoder.php)、[Layout](src/Binlog/Field/Layout.php) |
@@ -689,6 +689,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S198 至 S209](#refactor-cases) | [四批重构验证](#refactor-results) | 沿用 v9、公开 API 和原确认时机 |
 | [S192 至 S197](#subscription-callback-cases) | [链式回调和授权隔离通过](#v9-results) | 回调变更只影响下一次显式订阅 |
 | [S186 至 S191](#special-event-cases)、[V06](#special-event-workload) | [双版本三节点实测](#v9-results)及异常组回放 | 未采到的事务上下文继续拒绝 |
 | [S163 至 S185](#failover-cases)、V10 | [集合、恢复、两节点换源验证](#v9-results) | 三候选故障组合、强杀矩阵及大文件成本待专项验证 |
@@ -709,7 +710,7 @@ flowchart LR
 | S08 | 32 个 XA 分支，24 提交、8 回滚，穿插 4 笔普通事务及 1 笔结束标记，每 4 次回调恢复一次 | 共 37 次回调，29 笔 COMMITTED、8 笔 ROLLED_BACK，顺序与结束段一致。仅应用 29 笔提交后主键集合与源表一致，待决数为 0 | [XaTest](tests/Integration/XaTest.php) → XaStore、事务组装 |
 | S09 | 1 个 SQLite 路径下并发启动，强杀持锁进程后再启动 | 拒绝第二消费者，允许只读查询，进程退出后可接管 | [StartupTest](tests/Integration/StartupTest.php) → SubscriptionLock |
 | S10 | 1,001 个空事务，另测心跳和半笔事务中断 | 批次写入 1,000 和 1,001 的边界。中断只确认此前完整事务 | [SubscriptionSessionTest](tests/Unit/SubscriptionSessionTest.php) → SubscriptionSession |
-| S11 | 1 个 ON DELETE CASCADE 子表，开启检查后 `reset()` | 拒绝采集并保留旧断点 | [HistoryTest](tests/Integration/HistoryTest.php) → Bootstrap |
+| S11 | 1 个 ON DELETE CASCADE 子表，开启检查后 `reset()` | 拒绝采集并保留旧断点 | [HistoryTest](tests/Integration/HistoryTest.php) → SnapshotBuilder |
 | S12 | 预写 100 笔 × 100 行，每行 128 字节载荷。第 50 笔后改序并轮转，回放到第 5,000 行停订再恢复 | 100 笔 DML、1 笔 DDL。id 连续 1 至 10,000，a=id，b=-id，列序从 id,a,b,v 变为 id,b,a,v。两次重载断点均一致 | [ReplayTest](tests/Workload/ReplayTest.php) → 复制流、结构、SQLite |
 | S13 | 1 笔 MINIMAL XA UPDATE 写入 NULL，穿插 1 笔 INSERT。准备和恢复结束段时分别切换严格模式，提交与回滚各一轮 | 严格模式两次拒绝，待决数分别保持 0 和 1。放行后先收到 id=2，再收到 before={id:1}、after={v:null}，待决清零 | [XaTest](tests/Integration/XaTest.php) 的 testPartialXaImagesAreCheckedAtPrepareAndAfterRestart → SubscriptionSession、XaStore |
 
@@ -1860,9 +1861,85 @@ A 上重建到一半发生读取超时，首次 AUTO 的 `onDisconnect` 收到 I
 
 C 之后的 G1 是缺失准备段的独立终态，G2 为普通事务。订阅的缺失回调 A 返回 true。调用 `seekToGtid($g2)` 仍报 `XA_NOT_FOUND`，C 不变，三个订阅回调均未调用。显式传入跳转回调 B 并核准后只调用 B 一次，发布 G2 前的位置。再次订阅，G2 交付后遇到另一个缺失终态 G3，只有 A 作出决策。另测跳转期间发生传输中断，原异常直接上抛，订阅断线回调调用次数为 0。
 
+<a id="refactor-cases"></a>
+
+### 启动、换源和原子确认 · S198 至 S209
+
+对照 [内部职责](design.md#refactoring)。不增加配置开关，不迁移断点。涉及发布失败的样本重新读取正式 SQLite，核对位置、表结构及待决分支。
+
+#### S198　第一批 · 换源复用结构
+
+A 的断点含 5,000 张表，B 首个未覆盖组从 900 开始。候选和 A 的同名表、列对象应相同。在 B 的工作副本将 t1.n 改名为 amount，A 以及另一份重放仍得到 n。切换位置不重新解码 5,000 份表定义。
+
+#### S199　集合只解析一次
+
+D 包含 1 万个互不相邻区间和一个标签。一次断点加载只解析一次本地 D，候选准入和复制请求复用该集合。修改工作集合补齐一个空洞，快照及再次编码的请求仍有该空洞。断线后重新加载，不跨尝试复用未落盘进度。
+
+#### S200　旧位置校验与批量开销
+
+A/1:500 切至 B/1:900，前三笔的组尾分别为 1000、1100、1200。批量 3，前两笔未到期时写入次数为 0，第三笔提交一次。旧位置或旧 UUID 不匹配时回滚整次写入。另按 S173、S175 验证首次回调和首次写入失败后仍保留 A。
+
+#### S201　第二批 · 启动入口隔离
+
+AUTO 无断点采集 P0，有断点按 RESUME。RESUME 缺断点在连接前报 NOT_FOUND。同源恢复只发以 C 为起点的复制请求，独立 initialize 不发复制请求。不同 UUID 的管理入口报 SERVER_CHANGED，只有订阅允许进入候选准入。
+
+#### S202　采集窗口和重置范围
+
+指定目标结束位置 E，E 至 P0 有外库 DDL 可继续，改订阅表则停止。P0 至 P1 出现相同外库 DDL 仍须拒绝。窗口内的独立视图组沿用 S186 至 S191。重建集合只计到 E。
+
+#### S203　结构刷新保留进度
+
+C 在旧文件，源端已轮转。syncSchema 只换表定义，保留 UUID、地址、文件、位置、时间戳、最近 GTID、集合及待决 XA。采集连接身份不一致时不得发布。
+
+#### S204　第三批 · 选源期间停止
+
+A 断开后 NEXT，在检查 B 期间调用 stop。即使 B 落后，也不连接 C。B 合格但尚未拉流时同样停止，不发送复制请求。回调正常停止仍按 S125、S126 处理。
+
+#### S205　候选与重试边界
+
+A 断开、B 落后、C 合格。只在 C 拉流，原 Config 仍指向 A。RETRY 不授权跳过落后节点，NEXT 耗尽后不循环。回调注册在切换与重试期间保持不变。
+
+#### S206　轮转及起始跳跃
+
+按 S177 省略已覆盖的前段，首组前只允许有依据的轮转。重复真实轮转、错配模拟轮转和首组内 1 字节缺口均拒绝。普通恢复始终从 C 严格连续，沿用 S109、S110。
+
+#### S207　第四批 · 同一事务发布
+
+DDL、XA 准备和终态分别在位点写入前注入 SQLite 失败。结构、分支头、事件块和进度均回滚。仅有 DML 时不重写表结构，延续 S111 至 S120 的批次策略。
+
+#### S208　跳转失败和同名 XID
+
+工作库结束继承的 X 后再准备同名 X。发布中途失败，正式库仍为旧 X、旧列和旧位点。成功时仅有新 X，对应目标前的列和 D。临时库清理沿用 S91 至 S100。
+
+#### S209　大型 XA 只在恢复解码时检查镜像
+
+将缓存阈值降到 1 字节，准备多块 XA。恢复时每块仅解码一次即可判断镜像完整性，进入回调前不为镜像检查重读临时文件。严格模式拒绝旧的部分镜像。若后续块同时损坏，优先报告 INVALID_XA。两种失败均不交付、不删除准备记录。
+
+另用三个各含一行的事件块，恢复阈值设为 512 字节。第一块先留在内存，第二块触发写文件。检查首块重新编码后还原的事件与原事件相等，第二、三块与 SQLite 中的原始字节相同。正向读取 id 为 1、2、3，反向从 3 开始。
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="refactor-results"></a>
+
+### 四批重构验证
+
+PHP 8.5.11、PHPUnit 10.5.67，沿用 v9。每个 MySQL 版本的集成测试分两次执行，先运行两节点换源和受限账号用例，再单独运行其余 1,673 项。下表按版本合计。
+
+| 套件 | 通过项数 | 断言数 |
+|---|---:|---:|
+| 单元测试 | 2,938 | 16,709 |
+| MySQL 8.0.46 集成测试 | 1,675 | 49,149 |
+| MySQL 8.4.13 集成测试 | 1,675 | 49,152 |
+| [Docker 断线及强杀恢复](tests/Docker/RecoveryTest.php) | 4 | 206 |
+
+- S198 至 S200。[换源回放](tests/Unit/GtidRecoveryTest.php)以 5,000 张表和 10,000 个离散区间验证对象复用与工作副本隔离。3 笔一批只写一次。同文件同偏移、旧 UUID 错误时，整笔 DDL 回滚。
+- S201 至 S203。[同源恢复](tests/Unit/DirectResumeTest.php)、[窗口验证](tests/Unit/BinlogScannerTest.php)和[结构刷新](tests/Unit/SeekTest.php)分别检查起点、外库 DDL 所在区间和历史 XA 列名。两版 MySQL 均通过[受限账号建点及主备接续](tests/Integration/GtidFailoverTest.php)。
+- S204 至 S206。[本机回环协议测试](tests/Unit/SubscriptionRunnerTest.php)验证在 B 的资格查询期间停止不会联系 C，继续时只有合格的 C 收到复制请求。[轮转验证](tests/Unit/GtidRecoveryTest.php)拒绝重复真实轮转和错配模拟轮转。三候选顺序使用模拟报文，真实主备测试使用两个节点。
+- S207 至 S209。[工作库发布](tests/Unit/SeekTest.php)和[分块恢复](tests/Unit/XaChunkTest.php)验证失败回滚、同名 XID 重用、部分镜像与损坏块的报错顺序，以及中途从内存转入文件的事件内容和顺序。
+
+本轮未重跑三节点组复制和大规模负载测试。表数量和区间数量来自构造样本，不代表吞吐量测试结果。
 
 <a id="v9-results"></a>
 

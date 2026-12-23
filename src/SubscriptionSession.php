@@ -8,7 +8,6 @@ use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
-use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -62,7 +61,7 @@ final class SubscriptionSession
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
-        $tracker = new CheckpointTracker($checkpoint, $store, $this->batchSize, $this->intervalMs, $durable, $address);
+        $tracker = new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs, $durable, $address);
         if ($this->stopping) {
             return $tracker;
         }
@@ -77,7 +76,7 @@ final class SubscriptionSession
             if ($this->stopping) {
                 break;
             }
-            $id = $tracker->progress?->observe($item);
+            $tracker->observe($item);
             if ($history->file !== $tracker->file()) {
                 if ($history->headerEnd === null) {
                     // 尚未确认新文件头，只能刷新已冻结的旧文件边界。
@@ -95,7 +94,7 @@ final class SubscriptionSession
                 $this->monitor->status = SubscriptionStatus::PROCESSING;
             }
             $delivered = $this->deliver($item, $store, $callback, $onMissingXa);
-            $tracker->record($delivered ?? $item, $delivered === null, $id);
+            $tracker->record($delivered ?? $item, $delivered === null);
             if ($this->monitor !== null) {
                 $this->monitor->transactionTime = time();
                 $this->monitor->status = SubscriptionStatus::SUBSCRIBING;
@@ -115,22 +114,13 @@ final class SubscriptionSession
     ): ?Transaction {
         if ($tx->xaPhase?->usesPreparedBranch()) {
             try {
-                $tx = $store->restoreXa($tx, $this->limits, $this->buffer);
+                $tx = $store->restoreXa($tx, $this->limits, $this->buffer, $this->allowPartialRowImages);
             } catch (CheckpointException $error) {
                 if ($error->reason !== CheckpointError::XA_NOT_FOUND || $onMissingXa === null || $onMissingXa($tx) !== true) {
                     throw $error;
                 }
                 // 仅明确放弃的缺失结束段不执行 forget。有效的零行准备段仍必须删除。
                 return null;
-            }
-            // 准备段可能在允许部分镜像时写入，恢复时以当前配置为准。
-            if (!$this->allowPartialRowImages) {
-                foreach ($tx->getEvents() as $event) {
-                    if ($event->hasPartialImage()) {
-                        throw new BinlogException("{$tx->getBinlogFile()}:{$tx->getEndPosition()} "
-                            . "{$event->getDatabase()}.{$event->getTable()} 行镜像不完整");
-                    }
-                }
             }
         }
         if ($callback !== null && $tx->xaPhase !== XaPhase::PREPARE && $tx->hasEvents()) {

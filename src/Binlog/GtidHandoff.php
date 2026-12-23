@@ -4,27 +4,24 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
-use EasySwoole\MysqlCdc\Checkpoint;
-use EasySwoole\MysqlCdc\StartupSnapshot;
-use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use Generator;
 
 /** @internal 自动定位可省略文件开头已覆盖的事务。首个新 GTID 起恢复严格连续性检查。 */
 final class GtidHandoff
 {
+    /** @return null|array{BinlogPosition,Generator} 停止时没有候选位置。 */
     public static function open(
-        Checkpoint $old, string $uuid, GtidSet $covered, Generator $events,
-        SubscriptionSession $session, array $address,
-    ): Generator {
+        string $uuid, GtidSet $covered, Generator $events, BinlogHistory $history, callable $stopping,
+    ): ?array {
         $file = null;
         $format = null;
         $floor = 4;
         $next = null;
-        $files = array_column($session->history->files(), 'Log_name');
         $previous = false;
         foreach ($events as $event) {
-            if ($session->isStopping()) {
-                return;
+            if ($stopping()) {
+                return null;
             }
             $type = $event->type;
             if ($type->isHeartbeat()) {
@@ -36,16 +33,10 @@ final class GtidHandoff
                     throw BinlogHistory::mismatch($target, 4);
                 }
                 if ($file !== null) {
-                    $index = array_search($file, $files, true);
-                    $adjacent = $index !== false && ($files[$index + 1] ?? null) === $target;
-                    if (!$format || ($next !== null && $next !== $target)
-                        || ($next === null && !$adjacent && ($event->nextPosition === 0 || ($event->flags & 0x20)))) {
+                    if (!$format) {
                         throw BinlogHistory::mismatch($target, 4);
                     }
-                    if ($event->nextPosition !== 0 && $event->startPosition() < $floor) {
-                        throw BinlogHistory::mismatch($file, $floor);
-                    }
-                    if ($event->nextPosition !== 0 && !($event->flags & 0x20)) {
+                    if ($history->verifyRotation($event, $file, $floor, $next, prefix: true)) {
                         $next = $target;
                         continue;
                     }
@@ -82,12 +73,10 @@ final class GtidHandoff
                 || $covered->contains(GtidIdentifier::parse($event->data->identifier()))) {
                 throw BinlogHistory::mismatch($file, $floor);
             }
-            $start = new Checkpoint($uuid, $old->database, $file, $event->startPosition(), $old->tables,
-                $old->schemaMetadata, $old->lowerCaseTableNames, $old->createdAt, $old->updatedAt,
-                $old->eventTimestamp, $old->lastGtid, $old->gtidSet, $address);
-            yield [new StartupSnapshot($start), self::remaining($format, $events), $old];
-            return;
+            $position = new BinlogPosition($file, $event->startPosition(), $uuid);
+            return [$position, self::remaining($format, $events)];
         }
+        return null;
     }
 
     /** 格式描述只提供版本，随后交还当前 GTID 及其后的完整流。 */

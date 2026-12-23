@@ -11,10 +11,13 @@ use EasySwoole\MysqlCdc\Binlog\GtidHandoff;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\GtidSet;
 use EasySwoole\MysqlCdc\Binlog\PreviousGtids;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -37,6 +40,54 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $body .= pack('CPP', 2, 0, 1) . str_repeat("\0", 7) . chr($length);
         }
         return $this->nextEvent($n ? EventType::GTID : EventType::ANONYMOUS_GTID, $body);
+    }
+
+    /** S198、S199。表定义对象共享，库表映射和集合增量各自隔离。 */
+    public function testHandoffReusesFiveThousandTablesAndIsolatesTenThousandIntervals(): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
+        $one = $this->store->load();
+        $names = array_map(static fn(int $i) => "t$i", range(1, 5000));
+        $metadata = $one->schemaMetadata;
+        $metadata['tables'] = array_fill_keys($names, $metadata['tables']['t']);
+        $text = self::A . ':' . implode(':', range(1, 19999, 2)) . ',' . self::A . ':blue:1-2';
+        $snapshot = StartupSnapshot::from(new Checkpoint('a', 'test', 'old', 500,
+            array_fill_keys($names, $one->tables['t']), $metadata, 0,
+            gtidSet: $text, sourceAddress: ['host' => 'a', 'port' => 3306]));
+        $next = $snapshot->withPosition(new BinlogPosition('new', 900, 'b'),
+            ['host' => 'b', 'port' => 3306]);
+        $old = $snapshot->repository();
+        $work = $next->repository();
+        $tables = $work->tables('test');
+        self::assertCount(5000, $tables);
+        self::assertSame($old->tables('test'), $tables);
+        $work->apply('test', 'ALTER TABLE t1 RENAME COLUMN n TO amount');
+        self::assertSame(['amount'], $work->getTable('test', 't1')->getColumnNames());
+        self::assertSame(['n'], $old->getTable('test', 't1')->getColumnNames());
+        self::assertSame(['n'], $next->repository()->getTable('test', 't1')->getColumnNames());
+        $set = $next->gtidSet();
+        $before = PreviousGtids::encode($set);
+        $set->add(GtidIdentifier::parse(self::A . ':2'));
+        self::assertNotSame($text, (string) $set);
+        self::assertSame($text, (string) $snapshot->gtidSet());
+        self::assertSame($before, PreviousGtids::encode($next->gtidSet()));
+    }
+
+    public function testRefreshAfterRotationPreservesTheOriginalProgress(): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
+        $table = $this->store->load();
+        $old = new Checkpoint('a', 'test', 'old', 500, [], $this->initial->schemaMetadata, 0,
+            eventTimestamp: 123, lastGtid: self::A . ':3', gtidSet: self::A . ':1-3',
+            sourceAddress: ['host' => 'a', 'port' => 3306]);
+        $this->store->initialize($old, true);
+        $fresh = new Checkpoint('a', 'test', 'new', 900, $table->tables, $table->schemaMetadata, 0);
+        $this->store->refreshSchema($old, $fresh);
+        $this->store->close();
+        $saved = $this->store->load();
+        self::assertEquals(CheckpointProgress::from($old),
+            CheckpointProgress::from($saved));
+        self::assertSame($fresh->tables, $saved->tables);
     }
 
     public function testBaselineTracksExactTargetAndKeepsHoles(): void
@@ -103,6 +154,24 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         }
     }
 
+    /** S200。两节点可以有相同的文件名和偏移，不能省略 UUID 条件。 */
+    public function testStaleSourceCannotPublishAtTheSamePhysicalPosition(): void
+    {
+        $old = $this->start('a', '');
+        $this->store->initialize($old, true);
+        $candidate = $this->start('b', '');
+        self::assertSame([$old->file, $old->position], [$candidate->file, $candidate->position]);
+        try {
+            $this->session->run($candidate, [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
+                $this->store, null, durable: $candidate);
+            self::fail('过期的来源不能发布结构');
+        } catch (CheckpointException $e) {
+            self::assertSame(CheckpointError::INVALID_POSITION, $e->reason);
+        }
+        $this->store->close();
+        self::assertEquals($old, $this->store->load());
+    }
+
     public function testUnflushedBatchIsReplayedOnANewSource(): void
     {
         $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
@@ -135,11 +204,13 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $old = $this->store->load();
         self::assertSame(self::A . ':1-3', $old->gtidSet);
         self::assertSame('a', $old->serverUuid);
+        $this->trackPositions();
         $this->position = 900;
         $candidate = $this->start('b', $old->gtidSet, $old);
         (new SubscriptionSession(batchSize: 3))->run($candidate, $stream(4, 6), $this->store, $callback, durable: $old);
         $this->store->close();
         $new = $this->store->load();
+        self::assertSame([$this->position], $this->writes());
         self::assertSame([1, 2, 3, 4, 5, 4, 5, 6], $seen);
         self::assertSame(self::A . ':1-6', $new->gtidSet);
         self::assertSame('b', $new->serverUuid);
@@ -169,12 +240,12 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 yield $previous;
                 yield from $body;
             })();
-            foreach (GtidHandoff::open($old, 'b', GtidSet::parse($old->gtidSet), $stream, $session, $address)
-                as [$snapshot, $events, $durable]) {
-                self::assertSame(900, $snapshot->checkpoint->position);
-                $session->run($snapshot, $events, $this->store, static fn() => self::fail('视图变更不能交付'),
-                    durable: $durable);
-            }
+            [$position, $events] = GtidHandoff::open('b', GtidSet::parse($old->gtidSet), $stream,
+                $session->history, $session->isStopping(...));
+            self::assertSame(900, $position->position);
+            $snapshot = StartupSnapshot::from($old)->withPosition($position, $address);
+            $session->run($snapshot, $events, $this->store, static fn() => self::fail('视图变更不能交付'),
+                durable: $old);
         };
         $this->position = 900;
         $duplicate = $this->gtid(100);
@@ -191,6 +262,26 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         self::assertSame($commit->nextPosition, $this->store->load()->position);
         self::assertSame(self::A . ':1-101', $this->store->load()->gtidSet);
         self::assertSame('log.2', $this->store->load()->file);
+    }
+
+    public function testHandoffRejectsRepeatedAndMismatchedRotations(): void
+    {
+        $history = $this->session->history;
+        $history->rememberFiles([['Log_name' => 'log.1', 'File_size' => 500],
+            ['Log_name' => 'log.2', 'File_size' => 600]]);
+        $real = self::event(EventType::ROTATE, pack('P', 4) . 'log.2', 500);
+        $other = self::event(EventType::ROTATE, pack('P', 4) . 'log.3', 0, 32);
+        $fake = self::event(EventType::ROTATE, pack('P', 4) . 'log.2', 0, 32);
+        self::assertTrue($history->verifyRotation($real, 'log.1', 157, null, prefix: true));
+        self::assertFalse($history->verifyRotation($fake, 'log.1', 157, null, prefix: true));
+        foreach ([[$real, 'log.2'], [$other, 'log.2'], [$other, null]] as [$event, $expected]) {
+            try {
+                $history->verifyRotation($event, 'log.1', 157, $expected, prefix: true);
+                self::fail('轮转必须有明确的后继文件');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+            }
+        }
     }
 
     public function testStorageFailurePreservesOriginalAddressSetAndSchema(): void

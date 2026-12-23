@@ -11,6 +11,7 @@ use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\PreviousGtids;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 use EasySwoole\MysqlCdc\SubscriptionSession;
@@ -78,7 +79,7 @@ final class SeekTest extends SubscriptionTestCase
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
         try {
-            $stage->stage($base, $this->store->path);
+            $stage->stage(StartupSnapshot::from($base), $this->store->path);
             $db = new PDO('sqlite:' . $stage->path);
             $db->exec('CREATE TABLE updates (pos INTEGER);
                 CREATE TRIGGER track AFTER UPDATE ON cdc_checkpoint
@@ -126,7 +127,7 @@ final class SeekTest extends SubscriptionTestCase
         ], $this->store, null);
         $old = $this->store->load();
         $pending = $this->store->pendingXa();
-        $updated = $this->store->refreshSchema($old, $fresh);
+        $updated = $this->store->refreshSchema($old, $fresh)->checkpoint;
         $this->store->close();
         self::assertEquals($updated, $this->store->load());
         self::assertSame($old->position, $updated->position);
@@ -158,7 +159,7 @@ final class SeekTest extends SubscriptionTestCase
         $work = $lock->createWorkFile();
         $stage = new CheckpointStore($work);
         try {
-            $stage->stage($base, $this->store->path);
+            $stage->stage(StartupSnapshot::from($base), $this->store->path);
             self::assertSame([], $stage->pendingXa());
             (new SubscriptionSession())->run($base, [
                 $this->query("XA COMMIT X'61',X'',1"), ...$this->prepare('a', 3),
@@ -212,7 +213,7 @@ final class SeekTest extends SubscriptionTestCase
         $lock = new SubscriptionLock($path);
         $work = $lock->createWorkFile();
         $stage = new CheckpointStore($work);
-        $stage->stage($this->initial, $path);
+        $stage->stage(StartupSnapshot::from($this->initial), $path);
         (new SubscriptionSession())->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $stage, null);
         $published = $stage->load();
         $stage->close();

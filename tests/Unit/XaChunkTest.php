@@ -5,14 +5,22 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
-use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\Event;
+use EasySwoole\MysqlCdc\EventType as ChangeType;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
-use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\BufferOptions;
+use EasySwoole\MysqlCdc\Storage\EventBuffer;
+use EasySwoole\MysqlCdc\Storage\EventCodec;
+use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
+use EasySwoole\MysqlCdc\Storage\XaStore;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -123,17 +131,19 @@ final class XaChunkTest extends SubscriptionTestCase
         return $this->db->query('SELECT COUNT(*) FROM cdc_xa_chunk')->fetchColumn();
     }
 
-    #[TestWith(['COMMIT'])]
-    #[TestWith(['ROLLBACK'])]
-    public function testTerminalDeliveryOutlivesSqliteRecords(string $decision): void
+    #[TestWith(['COMMIT', 1])]
+    #[TestWith(['ROLLBACK', 1])]
+    #[TestWith(['COMMIT', 512])] // 首块留在内存，第二块触发落盘。
+    public function testTerminalDeliveryOutlivesSqliteRecords(string $decision, int $bytes): void
     {
         $start = $this->save();
+        $original = $this->db->query('SELECT payload FROM cdc_xa_chunk ORDER BY sequence')->fetchAll(PDO::FETCH_COLUMN);
         $pending = $this->store->pendingXa()[0];
         self::assertSame(3, $pending['event_count']);
         self::assertSame($this->db->query('SELECT length(payload) + (SELECT sum(length(payload))
             FROM cdc_xa_chunk) FROM cdc_xa_transaction')->fetchColumn(), $pending['payload_bytes']);
         $seen = [];
-        (new SubscriptionSession(buffer: new BufferOptions(1)))->run($start,
+        (new SubscriptionSession(buffer: new BufferOptions($bytes)))->run($start,
             [$this->query('XA ' . $decision . ' ' . self::XID)], $this->store,
             function (Transaction $tx) use (&$seen): void {
                 self::assertSame(3, $this->blocks());
@@ -143,6 +153,13 @@ final class XaChunkTest extends SubscriptionTestCase
         self::assertSame([], $this->store->pendingXa());
         self::assertCount(1, $seen);
         self::assertSame($decision === 'ROLLBACK', $seen[0]->isRolledBack());
+        $actual = iterator_to_array($seen[0]->getEvents()->blocks(), false);
+        self::assertCount(3, $actual);
+        if ($bytes === 512) {
+            // 首块从内存写出时重新分配表对象编号，核对还原的完整事件。
+            self::assertEquals(EventCodec::decode(array_shift($original)), EventCodec::decode(array_shift($actual)));
+        }
+        self::assertSame($original, $actual);
         $ids = [];
         foreach ($seen[0]->getEvents() as $event) {
             $ids[] = $event->getAfter()['id'];
@@ -171,6 +188,46 @@ final class XaChunkTest extends SubscriptionTestCase
         self::assertEquals($start, $this->store->load());
         self::assertSame($count, $this->blocks());
         self::assertCount(1, $this->store->pendingXa());
+    }
+
+    /** S209。首块为旧配置允许的缺列镜像，后续块仍须完整校验。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testPartialImageNeverMasksBrokenTail(bool $broken): void
+    {
+        $table = StartupSnapshot::from($this->base)->repository()->getTable('test', 't');
+        $buffer = new EventBuffer(new BufferOptions(1));
+        foreach ([[], ['id' => 2], ['id' => 3]] as $image) {
+            $buffer->append(Event::dml(ChangeType::INSERT, 'test', 't', $table, null, $image, 1, null));
+        }
+        XaStore::prepare($this->db, new Transaction(null, null, 1, 'source', self::FILE, 4, $this->position, 1,
+            $buffer->finish(), [], XaPhase::PREPARE, self::XID));
+        if ($broken) {
+            $this->db->exec("UPDATE cdc_xa_chunk SET payload = X'00' WHERE sequence=2");
+        }
+        $end = $this->query('XA COMMIT ' . self::XID);
+        $reject = static fn() => self::fail('不能交付或授权跳过');
+        try {
+            (new SubscriptionSession(buffer: new BufferOptions(1)))->run($this->base, [$end], $this->store, $reject, $reject);
+            self::fail('严格模式必须中止');
+        } catch (CheckpointException $error) {
+            self::assertTrue($broken);
+            self::assertSame(CheckpointError::INVALID_XA, $error->reason);
+        } catch (BinlogException $error) {
+            self::assertFalse($broken);
+            self::assertStringContainsString('test.t 行镜像不完整', $error->getMessage());
+        }
+        $this->store->close();
+        self::assertEquals($this->base, $this->store->load());
+        self::assertSame(3, $this->blocks());
+        if (!$broken) {
+            (new SubscriptionSession(allowPartialRowImages: true, buffer: new BufferOptions(1)))
+                ->run($this->base, [$end], $this->store, static function (Transaction $tx): void {
+                    self::assertSame([], $tx->getEvents()[0]->getAfter());
+                    self::assertSame(['id' => 3], $tx->getEvents()[2]->getAfter());
+                });
+            self::assertSame(0, $this->blocks());
+        }
     }
 
     public function testPrepareAndConfirmationAreAtomic(): void

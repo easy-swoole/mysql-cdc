@@ -31,14 +31,20 @@ final class EventFile
             }
         }
         foreach (EventCodec::blocks($events) as $block) {
-            $size = pack('P', strlen($block));
-            foreach ([$size, $block, $size] as $part) {
-                if (@fwrite($this->handle, $part) !== strlen($part)) {
-                    throw new TransactionBufferException('事务缓存写入不完整');
-                }
-            }
-            $this->length += strlen($block) + 16;
+            $this->appendBlock($block);
         }
+    }
+
+    /** XA 恢复已经验证并解码过块，直接保留原始载荷。 */
+    public function appendBlock(string $block): void
+    {
+        $size = pack('P', strlen($block));
+        foreach ([$size, $block, $size] as $part) {
+            if (@fwrite($this->handle, $part) !== strlen($part)) {
+                throw new TransactionBufferException('事务缓存写入不完整');
+            }
+        }
+        $this->length += strlen($block) + 16;
     }
 
     public function flush(): void

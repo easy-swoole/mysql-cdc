@@ -35,6 +35,35 @@ final class BinlogHistory
         }
     }
 
+    /** 起始自动定位允许省略已覆盖的前缀，此时只知道最后可见事件的下界。 */
+    public function verifyRotation(
+        Event $event, string $file, int $read, ?string $expected, bool $stopped = false, bool $prefix = false,
+    ): bool {
+        $target = $event->data->file;
+        $real = $event->nextPosition !== 0 && !($event->flags & 0x20);
+        if ($target === '' || $target === $file || $event->data->position !== 4
+            || ($expected !== null && $expected !== $target)) {
+            throw self::mismatch($target, 4);
+        }
+        if ($prefix && $event->nextPosition !== 0 && $event->startPosition() < $read) {
+            throw self::mismatch($file, $read);
+        }
+        if ($real) {
+            if ($expected !== null || $stopped) {
+                throw self::mismatch($file, $read);
+            }
+            if (!$prefix) {
+                self::checkPosition($event, $file, $read);
+            }
+        } elseif (!$stopped && $expected === null) {
+            [$size, $next] = $this->successors[$file] ?? [null, null];
+            if ($target !== $next || ($prefix ? $size < $read : $size !== $read)) {
+                throw self::mismatch($target, 4);
+            }
+        }
+        return $real;
+    }
+
     private static function checkPosition(Event $event, string $file, int $position): void
     {
         $start = $event->startPosition();
@@ -76,23 +105,10 @@ final class BinlogHistory
             }
             if ($event->type === EventType::ROTATE) {
                 $next = $event->data->file;
-                $real = $event->nextPosition !== 0 && !($event->flags & 0x20);
-                if ($real) {
-                    self::checkPosition($event, $this->file, $read);
-                    if ($target !== null || $stopped) {
-                        throw self::mismatch($this->file, $read);
-                    }
-                }
-                if ($target !== null && $next !== $target->file) {
-                    throw self::mismatch($next, 4);
-                }
                 if ($next !== $this->file) {
-                    $adjacent = ($this->successors[$this->file] ?? null) === [$read, $next];
-                    if ((!$real && !$stopped && !$adjacent && $target === null) || $event->data->position !== 4) {
-                        throw self::mismatch($next, 4);
-                    }
+                    $this->verifyRotation($event, $this->file, $read, $target?->file, $stopped);
                     $target = $event->data;
-                } elseif ($real || !$initial || $event->data->position !== $read) {
+                } elseif ($target !== null || !$initial || $event->nextPosition !== 0 || $event->data->position !== $read) {
                     throw self::mismatch($this->file, $read);
                 }
             } elseif ($event->type === EventType::FORMAT_DESCRIPTION) {

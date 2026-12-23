@@ -8,8 +8,9 @@ use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Bootstrap;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\DisconnectPhase;
@@ -17,9 +18,10 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\StartupMode;
-use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\Tests\Support\ReplicaTestCase;
+use EasySwoole\MysqlCdc\Transaction;
 use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -38,7 +40,7 @@ final class DirectResumeTest extends ReplicaTestCase
             $start = $cdc->initialize(StartupMode::RESUME);
             $scanner = new BinlogScanner($config, 'source');
             self::assertSame([], iterator_to_array($scanner->range($start, self::FILE, self::START, DecodeMode::SCHEMA)));
-            Bootstrap::verifySchema($start, [], self::FILE, self::START,
+            SchemaVerifier::verifySchema($start, [], self::FILE, self::START,
                 $scanner->range($start, self::FILE, $end, DecodeMode::SCHEMA));
             self::assertSame(EventType::ROTATE, $cdc->events()->current()->type);
             self::assertSame(['id' => 1], $cdc->rows(StartupMode::RESUME)->current()->after);
@@ -120,7 +122,8 @@ final class DirectResumeTest extends ReplicaTestCase
         $this->position = 126;
         $set = $this->nextEvent(EventType::PREVIOUS_GTIDS, pack('P', 0));
         $start = $this->position;
-        $this->store->advancePosition('source', self::FILE, self::START, self::FILE, $start, null);
+        $this->store->advance(new BinlogPosition(self::FILE, self::START, 'source'),
+            new CheckpointProgress(new BinlogPosition(self::FILE, $start, 'source'), null));
         $this->store->close();
         $ddl = $this->query('ALTER TABLE t RENAME COLUMN id TO amount');
         $body = "\0" . str_repeat("\xaa", 16) . pack('PCPP', 105, 2, 0, 1) . str_repeat("\0", 7);

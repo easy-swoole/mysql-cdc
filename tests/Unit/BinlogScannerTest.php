@@ -15,13 +15,12 @@ use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\GtidLocator;
 use EasySwoole\MysqlCdc\Binlog\GtidProbe;
-use EasySwoole\MysqlCdc\Checkpoint;
-use EasySwoole\MysqlCdc\Bootstrap;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\Mysqli\Exception\ProtocolException;
 use InvalidArgumentException;
@@ -278,20 +277,28 @@ final class BinlogScannerTest extends SubscriptionTestCase
         }
     }
 
+    public function testForeignDdlAllowedOnlyBeforeSnapshotWindow(): void
+    {
+        $ddl = $this->query('ALTER TABLE other.t ADD n INT');
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $ddl->nextPosition, [$ddl]);
+        $this->expectException(BootstrapException::class);
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $this->initial->position, [$ddl]);
+    }
+
     public function testSchemaWindowDistinguishesEarlierXaAndConcurrentXa(): void
     {
         $xa = $this->query("XA COMMIT X'61',X'',1");
         $begin = $this->query('BEGIN');
-        Bootstrap::verifySchema($this->initial, [], self::FILE, $xa->nextPosition, [$xa, $begin]);
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $xa->nextPosition, [$xa, $begin]);
         $this->expectException(BootstrapException::class);
-        Bootstrap::verifySchema($this->initial, [], self::FILE, $this->initial->position, [$xa, $begin]);
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $this->initial->position, [$xa, $begin]);
     }
 
     public function testUnknownQueryHasSourcePositionAndCause(): void
     {
         $bad = $this->query('DELETE FROM t');
         try {
-            Bootstrap::verifySchema($this->initial, [], self::FILE, $bad->nextPosition, [$bad]);
+            SchemaVerifier::verifySchema($this->initial, [], self::FILE, $bad->nextPosition, [$bad]);
             self::fail();
         } catch (BootstrapException $error) {
             self::assertStringContainsString(self::FILE . ':' . $bad->nextPosition, $error->getMessage());

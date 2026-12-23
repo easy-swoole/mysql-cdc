@@ -6,15 +6,15 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
-use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
-use EasySwoole\MysqlCdc\Bootstrap;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -120,7 +120,7 @@ final class ContinuityTest extends SubscriptionTestCase
             $this->expectException(BootstrapException::class);
         }
         $from = new Checkpoint('source', self::DATABASE, 'binlog.000003', $start, [], $this->initial->schemaMetadata, 0);
-        Bootstrap::verifySchema($from, [], $from->file, $start,
+        SchemaVerifier::verifySchema($from, [], $from->file, $start,
             BinlogScanner::bounded($stream, $from->file, $from->file, $this->position, $start));
         self::assertTrue($safe);
     }
@@ -156,9 +156,9 @@ final class ContinuityTest extends SubscriptionTestCase
         $events = array_slice($this->events, 12, 2);
         $old = ['Log_name' => self::FILE, 'File_size' => $this->initial->position];
         $next = ['Log_name' => 'binlog.000003', 'File_size' => $events[1]->nextPosition];
-        Bootstrap::verifySchema($this->initial, [$old, $next], $next['Log_name'], $next['File_size'], $events);
+        SchemaVerifier::verifySchema($this->initial, [$old, $next], $next['Log_name'], $next['File_size'], $events);
         try {
-            Bootstrap::verifySchema($this->initial, [$old], $next['Log_name'], $next['File_size'], $events);
+            SchemaVerifier::verifySchema($this->initial, [$old], $next['Log_name'], $next['File_size'], $events);
             self::fail('旧清单不能证明崩溃轮转的连续性');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);

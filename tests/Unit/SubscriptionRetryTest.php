@@ -15,7 +15,6 @@ use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
-use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\SubscriptionRetry;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
@@ -41,7 +40,17 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     {
         parent::setUp();
         $this->monitor = new SubscriptionMonitor();
-        $this->retry = new SubscriptionRetry(StartupMode::AUTO, $this->monitor);
+        $this->retry = new SubscriptionRetry($this->monitor);
+    }
+
+    private function retry(Throwable $error, callable $callback): bool
+    {
+        $action = $this->retry->decide($error, $this->session->isStopping(...), $callback);
+        if ($action === null) {
+            return false;
+        }
+        $this->monitor->retrying();
+        return true;
     }
 
     /** 在输入流内抛出，业务回调和解析器的异常不经过这里。 */
@@ -78,11 +87,11 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             return true;
         };
         $connect = $this->connectFailure(new MySqlException('MySQL connect failed: refused', 61));
-        $this->retry->retry($this->interrupt($connect), $this->session, $again);
-        $this->retry->retry($this->interrupt(new TimeoutException('MySQL query timed out')), $this->session, $again);
-        $this->retry->retry($this->interrupt(new ReplicationEndedException(), $prefix), $this->session, $again);
-        $this->retry->retry($this->interrupt(new MySqlException('MySQL replication failed: socket I/O failed'),
-            [...$prefix, $progress]), $this->session, $again);
+        $this->retry($this->interrupt($connect), $again);
+        $this->retry($this->interrupt(new TimeoutException('MySQL query timed out')), $again);
+        $this->retry($this->interrupt(new ReplicationEndedException(), $prefix), $again);
+        $this->retry($this->interrupt(new MySqlException('MySQL replication failed: socket I/O failed'),
+            [...$prefix, $progress]), $again);
         self::assertSame([[1, DisconnectPhase::CONNECT], [2, DisconnectPhase::INITIALIZE],
             [3, DisconnectPhase::SUBSCRIBE], [1, DisconnectPhase::SUBSCRIBE]], $seen);
     }
@@ -95,7 +104,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $fault = $this->interrupt(new TimeoutException('read'));
         $seen = null;
         try {
-            $this->retry->retry($fault, $this->session, static function (DisconnectEvent $event) use ($answer, &$seen) {
+            $this->retry($fault, static function (DisconnectEvent $event) use ($answer, &$seen) {
                 $seen = $event->getException();
                 return $answer;
             });
@@ -111,12 +120,12 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     public function testStopWinsAfterNormalReturn(bool $answer): void
     {
         $fault = $this->interrupt(new RuntimeException('shutdown', 1053));
-        self::assertFalse($this->retry->retry($fault, $this->session, function () use ($answer): bool {
+        self::assertFalse($this->retry($fault, function () use ($answer): bool {
             $this->session->stop();
             return $answer;
         }));
         $fault = $this->interrupt(new TimeoutException('read'));
-        self::assertFalse($this->retry->retry($fault, $this->session, static fn() => self::fail()));
+        self::assertFalse($this->retry($fault, static fn() => self::fail()));
     }
 
     public function testDecisionErrorWinsEvenAfterStop(): void
@@ -124,7 +133,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $decision = new RuntimeException('告警失败');
         $fault = $this->interrupt(new TimeoutException('read'));
         try {
-            $this->retry->retry($fault, $this->session, function () use ($decision): void {
+            $this->retry($fault, function () use ($decision): void {
                 $this->session->stop();
                 throw $decision;
             });
@@ -160,7 +169,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         foreach ([$worker, $main, $this->connectFailure(new MySqlException('full', 1040)),
             $this->connectFailure(new TimeoutException('deadline')), new MySqlException('shutdown', 1053),
             new MySqlException('killed', 3169)] as $fault) {
-            $this->retry->retry($this->interrupt($fault), $this->session, $again);
+            $this->retry($this->interrupt($fault), $again);
         }
         self::assertSame([...array_fill(0, 4, DisconnectPhase::CONNECT), DisconnectPhase::INITIALIZE,
             DisconnectPhase::INITIALIZE], $seen);
@@ -172,7 +181,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $format = (new EventDecoder(Checksum::CRC32))->decode(hex2bin($lines[13]));
         foreach ([1317, 3169] as $code) {
             $error = $this->interrupt(new RuntimeException('replication', $code), [$format]);
-            $this->retry->retry($error, $this->session, $again);
+            $this->retry($error, $again);
             self::assertSame(DisconnectPhase::SUBSCRIBE, end($seen));
         }
         $this->assertUnrecognized($this->interrupt(new RuntimeException('replication', 1040), [$format]));
@@ -188,7 +197,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             self::fail();
         } catch (RuntimeException $error) {
             self::assertSame($cause, $error);
-            $this->retry->retry($this->interrupt($error), $this->session, static function (DisconnectEvent $event): bool {
+            $this->retry($this->interrupt($error), static function (DisconnectEvent $event): bool {
                 self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
                 return true;
             });
@@ -212,7 +221,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     private function assertUnrecognized(Throwable $error): void
     {
         try {
-            $this->retry->retry($error, $this->session, static fn() => self::fail('禁止重连'));
+            $this->retry($error, static fn() => self::fail('禁止重连'));
             self::fail();
         } catch (Throwable $actual) {
             self::assertSame($error, $actual);
@@ -252,7 +261,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
                 static fn() => self::fail('半笔事务不能交付'));
             self::fail();
         } catch (TimeoutException $error) {
-            self::assertTrue($this->retry->retry($error, $this->session, static fn() => true));
+            self::assertTrue($this->retry($error, static fn() => true));
         }
         self::assertSame([$start->position], $this->writes());
         $rows = [];

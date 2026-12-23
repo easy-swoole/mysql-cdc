@@ -18,7 +18,9 @@ final class GtidSeek
         Config $config, CheckpointStore $store, SubscriptionLock $lock, GtidIdentifier $gtid, ?callable $onMissingXa,
     ): Checkpoint {
         $session = SubscriptionSession::fromConfig($config);
-        $snapshot = Bootstrap::initialize($config, $store, StartupMode::RESUME, $session->history);
+        $start = Bootstrap::initialize($config, $store, StartupMode::RESUME);
+        $session->history->rememberFiles($start->files);
+        $snapshot = $start->snapshot;
         $old = $snapshot->checkpoint;
         $scanner = new BinlogScanner($config, $old->serverUuid);
         $locator = new GtidLocator($scanner, $session->history->files());
@@ -30,16 +32,17 @@ final class GtidSeek
         $path = $lock->createWorkFile();
         $stage = new CheckpointStore($path);
         try {
-            $stage->stage($old, $store->path);
+            $stage->stage($snapshot, $store->path);
             $events = $scanner->range($old, $target->file, $target->end, DecodeMode::FULL, $target->start);
             $tracker = $session->run($snapshot, $target->before($events, $session->history), $stage, null, $onMissingXa);
             $candidate = $stage->load();
             $stage->close();
             // FORMAT_DESCRIPTION 和 PREVIOUS_GTIDS 也占用物理位置，最后一笔事务不一定紧邻目标。
+            $progress = $tracker->freeze($target->file, $target->start);
             $next = new Checkpoint($old->serverUuid, $old->database, $target->file, $target->start,
                 $candidate->tables, $candidate->schemaMetadata, $old->lowerCaseTableNames,
-                $old->createdAt, time(), $tracker->timestamp(), $tracker->lastGtid(),
-                $tracker->progress ? (string) $tracker->progress->set : null, $old->sourceAddress);
+                $old->createdAt, time(), $progress->timestamp, $progress->lastGtid,
+                $progress->gtidSet, $progress->sourceAddress);
             $store->publish($old, $next, $path);
             return $next;
         } finally {

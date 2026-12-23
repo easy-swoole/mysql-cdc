@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\SourceInspector;
 use EasySwoole\MysqlCdc\SubscriptionSources;
 use PHPUnit\Framework\TestCase;
 
@@ -70,8 +71,8 @@ final class GtidSetTest extends TestCase
         $b = self::B;
         $d = GtidSet::parse("$a:1-998");
         $p = GtidSet::parse("$a:1-500");
-        SubscriptionSources::verify('B', $d, $d, $p);
-        SubscriptionSources::verify('B', $d, GtidSet::parse("$a:1-1000"), $p);
+        SourceInspector::verify('B', $d, $d, $p);
+        SourceInspector::verify('B', $d, GtidSet::parse("$a:1-1000"), $p);
         foreach ([
             [$d, "$a:1-990", $p, CheckpointError::GTID_MISSING, "$a:991-998"],
             [$d, "$a:1-996:998-1100", $p, CheckpointError::GTID_MISSING, "$a:997"],
@@ -82,7 +83,7 @@ final class GtidSetTest extends TestCase
                 GtidSet::parse("$b:3"), CheckpointError::BINLOG_PURGED, "$b:3"],
         ] as [$covered, $executed, $purged, $reason, $missing]) {
             try {
-                SubscriptionSources::verify('host:3306', $covered, GtidSet::parse($executed), $purged);
+                SourceInspector::verify('host:3306', $covered, GtidSet::parse($executed), $purged);
                 self::fail('候选不满足接续条件');
             } catch (CheckpointException $e) {
                 self::assertSame($reason, $e->reason);

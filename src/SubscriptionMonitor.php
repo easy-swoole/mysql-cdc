@@ -16,6 +16,22 @@ final class SubscriptionMonitor
     public ?CheckpointTracker $tracker = null;
     public ?BinlogPosition $durable = null;
 
+    public function received(bool $heartbeat): void
+    {
+        if ($heartbeat) {
+            $this->heartbeatTime = time();
+        } else {
+            $this->eventTime = time();
+        }
+        $this->attempts = 0;
+    }
+
+    public function retrying(): void
+    {
+        ++$this->reconnects;
+        $this->status = SubscriptionStatus::INITIALIZING;
+    }
+
     public function disconnected(): void
     {
         $this->status = SubscriptionStatus::RECONNECTING;

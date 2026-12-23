@@ -5,11 +5,11 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use Closure;
-use EasySwoole\MysqlCdc\Bootstrap;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\SchemaSnapshotReader;
 use EasySwoole\MysqlCdc\ServerVersion;
+use EasySwoole\MysqlCdc\SourceInspector;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;
@@ -53,7 +53,7 @@ final class SchemaSnapshotReaderTest extends TestCase
             'lower_case_table_names' => 0];
         $this->expectException(BootstrapException::class);
         $this->expectExceptionMessage($field);
-        Bootstrap::checkWorkerSource($identity, [$field => 'different'] + $identity);
+        SourceInspector::checkWorkerSource($identity, [$field => 'different'] + $identity);
     }
 
     #[TestWith([31, false])]

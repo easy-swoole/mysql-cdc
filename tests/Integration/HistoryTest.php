@@ -11,7 +11,7 @@ use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
-use EasySwoole\MysqlCdc\Bootstrap;
+use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
@@ -410,7 +410,7 @@ final class HistoryTest extends MySqlTestCase
             $sql->query("UPDATE {$t} SET 金额=38 WHERE id=1");
             $end = (int) $sql->query($status)[0]['Position'];
             $scanner = new BinlogScanner($this->config, $initial->serverUuid);
-            $verify = static fn(int $limit) => Bootstrap::verifySchema($initial, [], $initial->file, $initial->position,
+            $verify = static fn(int $limit) => SchemaVerifier::verifySchema($initial, [], $initial->file, $initial->position,
                 $scanner->range($initial, $initial->file, $limit, DecodeMode::SCHEMA));
             $verify($end);
             $sql->query("ALTER TABLE {$t} ADD note TEXT");

@@ -1,0 +1,153 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\MysqlCdc;
+
+use EasySwoole\MysqlCdc\Binlog\GtidHandoff;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use Throwable;
+
+/** @internal 一次订阅持有同一把锁。每轮先关闭连接，再执行用户的重连决策。 */
+final class SubscriptionRunner
+{
+    private readonly SubscriptionMonitor $monitor;
+    private readonly SubscriptionRetry $retry;
+    private readonly SubscriptionSources $sources;
+    private SubscriptionSession $session;
+
+    public function __construct(
+        private readonly SubscriptionOptions $options,
+        private readonly CheckpointStore $store,
+        private StartupMode $mode,
+    ) {
+        $this->monitor = new SubscriptionMonitor();
+        $this->retry = new SubscriptionRetry($this->monitor);
+        $this->sources = new SubscriptionSources();
+    }
+
+    public function stop(): void
+    {
+        $this->session->stop();
+    }
+
+    public function state(): SubscriptionState
+    {
+        return $this->monitor->snapshot($this->session->isStopping());
+    }
+
+    public function run(): void
+    {
+        while (true) {
+            $this->session = SubscriptionSession::fromConfig($this->options->config, $this->monitor);
+            try {
+                try {
+                    $this->attempt();
+                } finally {
+                    $this->store->close();
+                }
+                return;
+            } catch (Throwable $error) {
+                if ($this->options->onDisconnect === null) {
+                    throw $error;
+                }
+                $action = $this->retry->decide($error, $this->session->isStopping(...), $this->options->onDisconnect);
+                if ($action === null) {
+                    return;
+                }
+                if ($action === ReconnectAction::NEXT) {
+                    if (!$this->sources->next()) {
+                        throw $error;
+                    }
+                } else {
+                    $this->sources->retry();
+                }
+                $this->monitor->retrying();
+                unset($error);
+            }
+        }
+    }
+
+    private function checkpointSeen(Checkpoint $checkpoint): void
+    {
+        // 看见或建立断点后，即使重连时文件丢失也不能退回首次 AUTO。
+        $this->mode = StartupMode::RESUME;
+        $this->monitor->durable = new BinlogPosition($checkpoint->file, $checkpoint->position,
+            $checkpoint->gtidSet !== null ? $checkpoint->serverUuid : null);
+    }
+
+    private function select(Config $config): ?StreamStart
+    {
+        $snapshot = Bootstrap::load($config, $this->store, $this->mode);
+        if ($snapshot) {
+            $this->checkpointSeen($snapshot->checkpoint);
+        }
+        while (!$this->session->isStopping()) {
+            if ($config->isGtidMode()) {
+                $this->sources->select($config, $snapshot?->checkpoint);
+            }
+            try {
+                $start = Bootstrap::open($config, $this->store, $snapshot, allowSwitch: true, retry: $this->retry);
+                if (!$snapshot) {
+                    $this->checkpointSeen($start->snapshot->checkpoint);
+                }
+                return $start;
+            } catch (CheckpointException $error) {
+                if ($error->reason !== CheckpointError::GTID_MISSING) {
+                    throw $error;
+                }
+                if ($this->session->isStopping()) {
+                    return null;
+                }
+                if (!$this->sources->next(true)) {
+                    throw $error;
+                }
+            }
+        }
+        return null;
+    }
+
+    private function attempt(): void
+    {
+        $config = clone $this->options->config;
+        try {
+            $start = $this->select($config);
+        } catch (Throwable $error) {
+            $this->retry->failed($error);
+        }
+        if ($start === null || $this->session->isStopping()) {
+            return;
+        }
+        $history = $this->session->history;
+        $history->rememberFiles($start->files);
+        $config->setDatabase('');
+        $stopping = $this->session->isStopping(...);
+        $connection = new ReplicationConnection($config, retry: $this->retry, stopping: $stopping);
+        try {
+            $snapshot = $start->snapshot;
+            $durable = $snapshot->checkpoint;
+            $id = $this->options->serverId;
+            $heartbeat = $config->subscriptionHeartbeat();
+            $progress = $this->sources->progress(...);
+            if ($start->changesSource()) {
+                $covered = $snapshot->gtidSet();
+                $stream = $connection->dump($start->sourceUuid, '', 4, $id, $heartbeat, $covered);
+                $handoff = GtidHandoff::open($start->sourceUuid, $covered, $this->retry->watch($stream, true, $progress),
+                    $history, $stopping);
+                if ($handoff === null) {
+                    return;
+                }
+                [$position, $events] = $handoff;
+                $snapshot = $snapshot->withPosition($position, $start->address);
+            } else {
+                $events = $this->retry->watch($connection->events($durable, $id, $heartbeat), progress: $progress);
+            }
+            $this->session->run($snapshot, $events, $this->store, $this->options->onTransaction,
+                $this->options->onMissingXa, $durable, $start->address);
+        } finally {
+            $connection->close();
+        }
+    }
+}

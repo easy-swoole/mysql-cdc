@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\EventReversalException;
 use EasySwoole\MysqlCdc\Exception\TransactionBufferException;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\EventFile;
@@ -131,7 +132,7 @@ final class EventBufferTest extends SubscriptionTestCase
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
         try {
-            $stage->stage($start, $this->store->path);
+            $stage->stage(StartupSnapshot::from($start), $this->store->path);
             $events = $this->input();
             $this->session(1, '/missing')->run($start, $events, $stage, null);
             self::assertEquals($start, $stage->load());

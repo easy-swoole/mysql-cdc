@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\Event as BinlogEvent;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 
 /** @internal 一次会话的完整事务边界。只保留标量和可选的 GTID 集合，不延长行镜像的生命周期。 */
@@ -14,32 +14,33 @@ final class CheckpointTracker
     private const EMPTY_INTERVAL_MS = 1000;
 
     private string $file;
-    private int $durable;
+    private BinlogPosition $durable;
     private int $processed;
     private ?int $timestamp;
     private ?string $lastGtid;
     private int $emptyCount = 0;
     private int $businessCount = 0;
     private int $deadline = 0;
-    private string $durableFile;
-    private string $uuid;
-    public readonly ?GtidProgress $progress;
+    private readonly string $uuid;
+    private readonly ?array $address;
+    private readonly ?GtidProgress $progress;
     private readonly int $caseMode;
 
     public function __construct(
-        Checkpoint $start,
+        StartupSnapshot $snapshot,
         private readonly CheckpointStore $store,
         private readonly int $batchSize,
         private readonly int $intervalMs,
         ?Checkpoint $durable = null, ?array $address = null,
     ) {
-        $this->progress = GtidProgress::from($start, $address);
-        $durable ??= $start;
-        $this->uuid = $durable->serverUuid;
-        $this->durableFile = $durable->file;
+        $start = $snapshot->checkpoint;
+        $set = $snapshot->gtidSet();
+        $this->progress = $set === null ? null : new GtidProgress($set);
+        $this->address = $set === null ? null : ($address ?? $start->sourceAddress);
+        $this->uuid = $start->serverUuid;
+        $this->durable = BinlogPosition::from($durable ?? $start);
         $this->caseMode = $start->lowerCaseTableNames;
         $this->file = $start->file;
-        $this->durable = $durable->position;
         $this->processed = $start->position;
         $this->timestamp = $start->eventTimestamp;
         $this->lastGtid = $start->lastGtid;
@@ -52,12 +53,12 @@ final class CheckpointTracker
 
     public function durablePosition(): BinlogPosition
     {
-        return new BinlogPosition($this->durableFile, $this->durable, $this->progress ? $this->uuid : null);
+        return $this->progress ? $this->durable : new BinlogPosition($this->durable->file, $this->durable->position);
     }
 
     public function processedPosition(): BinlogPosition
     {
-        return new BinlogPosition($this->file, $this->processed, $this->progress?->uuid);
+        return new BinlogPosition($this->file, $this->processed, $this->progress ? $this->uuid : null);
     }
 
     public function pendingCount(): int
@@ -65,9 +66,9 @@ final class CheckpointTracker
         return $this->businessCount + $this->emptyCount;
     }
 
-    public function lastGtid(): ?string
+    public function observe(BinlogEvent|Transaction $item): void
     {
-        return $this->lastGtid;
+        $this->progress?->observe($item);
     }
 
     public function timestamp(): ?int
@@ -76,11 +77,9 @@ final class CheckpointTracker
     }
 
     /** 已完成交付或无需交付。缺失 XA 只推进位置，绝不删除准备段。 */
-    public function record(Transaction $tx, bool $missingXa, ?GtidIdentifier $id): void
+    public function record(Transaction $tx, bool $missingXa): void
     {
-        if ($id !== null) {
-            $this->progress->set->add($id);
-        }
+        $this->progress?->confirm();
         $this->timestamp = $tx->getTimestamp();
         $this->lastGtid = $tx->getGtid();
         $this->processed = $tx->getEndPosition();
@@ -89,8 +88,7 @@ final class CheckpointTracker
             return;
         }
         if ($tx->isXa() || $tx->isDdl()) {
-            $this->store->advance($tx, $this->durableFile, $this->durable, $this->caseMode, $this->progress, $this->uuid);
-            $this->committed($this->file, $this->processed);
+            $this->savePosition($this->file, $this->processed, $tx);
             return;
         }
         // 跳转只发布验证过的目标边界，普通事务仅需保留末笔时间及标识。
@@ -134,18 +132,19 @@ final class CheckpointTracker
         $this->savePosition($file, $position);
     }
 
-    private function savePosition(string $file, int $position): void
+    public function freeze(string $file, int $position): CheckpointProgress
     {
-        $this->store->advancePosition($this->uuid, $this->durableFile, $this->durable, $file, $position,
-            $this->timestamp, $this->lastGtid, $this->progress);
-        $this->committed($file, $position);
+        return new CheckpointProgress(new BinlogPosition($file, $position, $this->uuid),
+            $this->timestamp, $this->lastGtid, $this->progress?->encode(), $this->address);
     }
 
-    private function committed(string $file, int $position): void
+    private function savePosition(string $file, int $position, ?Transaction $transaction = null): void
     {
-        $this->uuid = $this->progress?->uuid ?? $this->uuid;
-        $this->durableFile = $this->file = $file;
-        $this->durable = $this->processed = $position;
+        $next = $this->freeze($file, $position);
+        $this->store->advance($this->durable, $next, $transaction, $this->caseMode);
+        $this->durable = $next->position;
+        $this->file = $file;
+        $this->processed = $position;
         $this->businessCount = $this->emptyCount = 0;
         $this->deadline = 0;
     }
