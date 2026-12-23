@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\DdlScope;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
@@ -15,10 +16,12 @@ use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\GtidLocator;
 use EasySwoole\MysqlCdc\Binlog\GtidProbe;
+use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -194,8 +197,32 @@ final class BinlogScannerTest extends SubscriptionTestCase
         self::assertSame($first->nextPosition, $expected->start);
         self::assertSame($last->nextPosition, $expected->end);
         $history = new BinlogHistory();
-        $stream = $history->track($this->initial, $expected->before($events, $history));
+        $stream = $expected->before($history->byFile($this->initial, $events));
         self::assertSame([$first], iterator_to_array($stream, false));
+    }
+
+    /** S210。前一个文件有完全相同的偏移，不借助下游会话推进历史。 */
+    public function testSeekBoundaryUsesTheVerifiedFileAndStopsAtTargetEnd(): void
+    {
+        $format = (new EventDecoder(Checksum::CRC32))->decode(
+            hex2bin(trim(file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex')[13])));
+        $first = $this->nextEvent(EventType::IGNORABLE, str_repeat('a', 300 - $this->position - 19));
+        $rotate = $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2');
+        $this->position = $format->nextPosition;
+        $last = $this->nextEvent(EventType::IGNORABLE, str_repeat('b', 300 - $this->position - 19));
+        $head = $this->nextEvent(EventType::GTID, self::gtid(105, chr(150)));
+        $end = $this->query(str_pad('DROP TABLE test.target', 450 - $this->position - 37));
+        self::assertSame(450, $end->nextPosition);
+        $prefix = [$first, $rotate, $format, $last];
+        $raw = (static function () use ($prefix, $head, $end) {
+            yield from $prefix;
+            yield $head;
+            yield $end;
+            self::fail('不应预读目标组后的事件');
+        })();
+        $target = new GtidBoundary('log.2', 300, 450, GtidIdentifier::parse(self::UUID . ':105'));
+        $verified = (new BinlogHistory())->byFile($this->initial, $raw);
+        self::assertSame($prefix, iterator_to_array($target->before($verified), false));
     }
 
     public function testSecondReadUsesPhysicalBoundaryWithoutComparingPayload(): void
@@ -204,7 +231,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         $target = $this->locate($events, $this->position);
         $events[2] = self::event(EventType::XID, pack('P', 12), $this->position);
         $history = new BinlogHistory();
-        $prefix = $history->track($this->initial, $target->before($events, $history));
+        $prefix = $target->before($history->byFile($this->initial, $events));
         self::assertSame([$events[0]], iterator_to_array($prefix, false));
     }
 
@@ -230,7 +257,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         }
         $history = new BinlogHistory();
         try {
-            foreach ($history->track($this->initial, $target->before($events, $history)) as $event) {
+            foreach ($target->before($history->byFile($this->initial, $events)) as $event) {
                 self::assertSame($events[0], $event);
             }
             self::fail('不能接受被替换的目标');
@@ -275,6 +302,27 @@ final class BinlogScannerTest extends SubscriptionTestCase
                 self::assertStringContainsString('GTID', $error->getMessage());
             }
         }
+    }
+
+    /** S212。范围判断只依赖库名和大小写模式，不提供任何表定义。 */
+    public function testScopeUsesExplicitDatabaseAndFiltersMixedDrop(): void
+    {
+        $scope = new DdlScope(new SchemaContext('Other', true));
+        self::assertTrue($scope->affectsStructure($this->query('ALTER TABLE OTHER.t ADD n INT')->data, 80413));
+        self::assertFalse($scope->affectsStructure($this->query('ALTER TABLE t ADD n INT')->data, 80413));
+        $query = $this->query('DROP TABLE t, other.orders, third.x')->data;
+        $ddl = QueryClassifier::classify($query, 80413);
+        self::assertFalse($ddl->isSingleTable());
+        self::assertSame(['orders'], array_column($scope->filter($ddl, $query)->tables, 'name'));
+    }
+
+    #[TestWith(['RENAME TABLE t TO other.t'])]
+    #[TestWith(['CREATE TABLE t LIKE other.t'])]
+    #[TestWith(['ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE other.t'])]
+    public function testScopeRejectsCrossDatabaseDependencies(string $sql): void
+    {
+        $this->expectException(SchemaException::class);
+        (new DdlScope(new SchemaContext('test')))->affectsStructure($this->query($sql)->data, 80413);
     }
 
     public function testForeignDdlAllowedOnlyBeforeSnapshotWindow(): void

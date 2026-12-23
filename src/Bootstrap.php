@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc;
 
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\Mysqli\Protocol\Connection;
 
@@ -31,14 +32,14 @@ final class Bootstrap
 
     public static function open(
         Config $config, CheckpointStore $store, ?StartupSnapshot $snapshot,
-        bool $allowSwitch, ?SubscriptionRetry $retry = null,
+        bool $allowSwitch, ?TransportFailure $transport = null,
     ): StreamStart {
         if ($snapshot !== null) {
             return SourceInspector::inspect($config, false, static fn(Connection $db, array $source) =>
-                SourceInspector::resume($config, $db, $source, $snapshot, $allowSwitch), $retry);
+                SourceInspector::resume($config, $db, $source, $snapshot, $allowSwitch), $transport);
         }
         $checkpoint = SourceInspector::inspect($config, true, static fn(Connection $db, array $source, Config $client) =>
-            SnapshotBuilder::capture($db, $source, $client, $retry), $retry);
+            SnapshotBuilder::capture($db, $source, $client, $transport), $transport);
         return new StreamStart($store->initialize($checkpoint), $checkpoint->serverUuid, $config->address());
     }
 

@@ -11,11 +11,11 @@ use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
-use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\Tests\Support\FileProgress;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionStatus;
 use PDO;
@@ -85,7 +85,7 @@ final class XaTest extends TestCase
                 self::assertTrue($tx->isCommitted());
             }
             $store->advance(new BinlogPosition($old->file, $old->position, $tx->getServerUuid()),
-                CheckpointProgress::fromTransaction($tx), $tx);
+                FileProgress::fromTransaction($tx), $tx);
         }
         self::assertSame([null, null, XaPhase::PREPARE, XaPhase::ONE_PHASE, XaPhase::PREPARE, null], $phases);
         $store = new CheckpointStore($this->path);
@@ -101,7 +101,7 @@ final class XaTest extends TestCase
         self::assertSame($branch->getGtid(), $rollback->getPrepareGtid());
         self::assertEquals($branch->getEvents(), $rollback->getEvents());
         $store->advance(new BinlogPosition($checkpoint->file, $checkpoint->position, $rollback->getServerUuid()),
-            CheckpointProgress::fromTransaction($rollback), $rollback);
+            FileProgress::fromTransaction($rollback), $rollback);
         $restored = $store->restoreXa($commit);
         self::assertSame("X'00ab',X'cdff',456", $restored->getXaId());
         self::assertSame($events[35]->nextPosition - strlen($events[35]->raw), $restored->getStartPosition());
@@ -111,7 +111,7 @@ final class XaTest extends TestCase
         self::assertSame(['id' => 0, 'value' => "\x01\xff"], $restored->getEvents()[0]->getAfter());
         self::assertNull($restored->getEvents()[0]->getSql());
         $store->advance(new BinlogPosition($rollback->getBinlogFile(), $rollback->getEndPosition(), $restored->getServerUuid()),
-            CheckpointProgress::fromTransaction($restored), $restored);
+            FileProgress::fromTransaction($restored), $restored);
         $this->expectException(CheckpointException::class);
         $store->restoreXa($commit);
     }
@@ -159,7 +159,7 @@ final class XaTest extends TestCase
         $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
         $prepare = $transactions[2];
         $store->advance(new BinlogPosition($initial->file, $initial->position, $prepare->getServerUuid()),
-            CheckpointProgress::fromTransaction($prepare), $prepare);
+            FileProgress::fromTransaction($prepare), $prepare);
         $db = new PDO('sqlite:' . $this->path);
         $db->exec("UPDATE cdc_xa_transaction SET payload = X'11'");
         try {
@@ -172,7 +172,7 @@ final class XaTest extends TestCase
         $store->initialize($initial, true);
         self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
         $store->advance(new BinlogPosition($initial->file, $initial->position, $prepare->getServerUuid()),
-            CheckpointProgress::fromTransaction($prepare), $prepare);
+            FileProgress::fromTransaction($prepare), $prepare);
         $store->clear();
         self::assertSame([], $store->pendingXa());
         self::assertNull($store->load());
@@ -191,7 +191,7 @@ final class XaTest extends TestCase
         $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
         $prepare = $transactions[2];
         $store->advance(new BinlogPosition($initial->file, $initial->position, $prepare->getServerUuid()),
-            CheckpointProgress::fromTransaction($prepare), $prepare);
+            FileProgress::fromTransaction($prepare), $prepare);
         $db = new PDO('sqlite:' . $this->path);
         $block = $db->query('SELECT payload FROM cdc_xa_chunk')->fetchColumn();
         if ($corruptBody) {

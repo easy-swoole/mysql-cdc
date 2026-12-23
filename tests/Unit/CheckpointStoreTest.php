@@ -15,6 +15,7 @@ use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\Tests\Support\FileProgress;
 use EasySwoole\MysqlCdc\Tests\Support\OrdersSchema;
 use EasySwoole\MysqlCdc\Transaction;
 use InvalidArgumentException;
@@ -176,7 +177,7 @@ final class CheckpointStoreTest extends TestCase
         $prepare = new Transaction(null, null, 1, 'source', 'binlog.000031', 550, 600, 123, [], [],
             XaPhase::PREPARE, "X'61',X'',1");
         $store->advance(new BinlogPosition('binlog.000031', 550, $prepare->getServerUuid()),
-            CheckpointProgress::fromTransaction($prepare), $prepare);
+            FileProgress::fromTransaction($prepare), $prepare);
         $before = $store->load();
         $pending = $store->pendingXa();
         self::assertCount(1, $pending);

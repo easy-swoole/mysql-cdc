@@ -135,7 +135,8 @@ final class XaStore
         $hash = self::digest($xid, $gtid, $file, $start, $record['binlog_position']);
         $bytes = self::HEADER_SIZE;
         $sequence = $count = 0;
-        $events = new EventBuffer($buffer);
+        // 跳转没有业务接收方，逐块核验后即可释放，不创建交付集合或事件文件。
+        $events = $staging ? null : new EventBuffer($buffer);
         $partial = null;
         while ($row = $read->fetch(PDO::FETCH_ASSOC)) {
             if ($row['sequence'] !== $sequence++ || $sequence > $info['chunk_count']) {
@@ -160,7 +161,7 @@ final class XaStore
             }
             $count += count($decoded);
             if ($partial === null) {
-                $events->appendDecodedBlock($row['payload'], $decoded);
+                $events?->appendDecodedBlock($row['payload'], $decoded);
             }
             unset($decoded);
         }
@@ -172,7 +173,7 @@ final class XaStore
         if ($partial !== null) {
             throw new BinlogException("{$end->getBinlogFile()}:{$end->getEndPosition()} {$partial} 行镜像不完整");
         }
-        return $end->withPreparedEvents($events->finish(), $gtid);
+        return $events === null ? $end : $end->withPreparedEvents($events->finish(), $gtid);
     }
 
     public static function forget(PDO $db, string $xid, bool $staging = false): void

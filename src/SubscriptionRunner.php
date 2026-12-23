@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc;
 use EasySwoole\MysqlCdc\Binlog\GtidHandoff;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use Throwable;
 
@@ -14,6 +15,7 @@ use Throwable;
 final class SubscriptionRunner
 {
     private readonly SubscriptionMonitor $monitor;
+    private readonly TransportFailure $transport;
     private readonly SubscriptionRetry $retry;
     private readonly SubscriptionSources $sources;
     private SubscriptionSession $session;
@@ -24,7 +26,8 @@ final class SubscriptionRunner
         private StartupMode $mode,
     ) {
         $this->monitor = new SubscriptionMonitor();
-        $this->retry = new SubscriptionRetry($this->monitor);
+        $this->transport = new TransportFailure($this->monitor->connecting(...));
+        $this->retry = new SubscriptionRetry($this->monitor, $this->transport);
         $this->sources = new SubscriptionSources();
     }
 
@@ -74,8 +77,7 @@ final class SubscriptionRunner
     {
         // 看见或建立断点后，即使重连时文件丢失也不能退回首次 AUTO。
         $this->mode = StartupMode::RESUME;
-        $this->monitor->durable = new BinlogPosition($checkpoint->file, $checkpoint->position,
-            $checkpoint->gtidSet !== null ? $checkpoint->serverUuid : null);
+        $this->monitor->restored($checkpoint);
     }
 
     private function select(Config $config): ?StreamStart
@@ -89,7 +91,7 @@ final class SubscriptionRunner
                 $this->sources->select($config, $snapshot?->checkpoint);
             }
             try {
-                $start = Bootstrap::open($config, $this->store, $snapshot, allowSwitch: true, retry: $this->retry);
+                $start = Bootstrap::open($config, $this->store, $snapshot, allowSwitch: true, transport: $this->transport);
                 if (!$snapshot) {
                     $this->checkpointSeen($start->snapshot->checkpoint);
                 }
@@ -124,7 +126,7 @@ final class SubscriptionRunner
         $history->rememberFiles($start->files);
         $config->setDatabase('');
         $stopping = $this->session->isStopping(...);
-        $connection = new ReplicationConnection($config, retry: $this->retry, stopping: $stopping);
+        $connection = new ReplicationConnection($config, transport: $this->transport, stopping: $stopping);
         try {
             $snapshot = $start->snapshot;
             $durable = $snapshot->checkpoint;

@@ -16,6 +16,8 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\SubscriptionSession;
@@ -42,8 +44,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         return $this->nextEvent($n ? EventType::GTID : EventType::ANONYMOUS_GTID, $body);
     }
 
-    /** S198、S199。表定义对象共享，库表映射和集合增量各自隔离。 */
-    public function testHandoffReusesFiveThousandTablesAndIsolatesTenThousandIntervals(): void
+    private function largeCheckpoint(): Checkpoint
     {
         $this->session->run($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
         $one = $this->store->load();
@@ -51,9 +52,30 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $metadata = $one->schemaMetadata;
         $metadata['tables'] = array_fill_keys($names, $metadata['tables']['t']);
         $text = self::A . ':' . implode(':', range(1, 19999, 2)) . ',' . self::A . ':blue:1-2';
-        $snapshot = StartupSnapshot::from(new Checkpoint('a', 'test', 'old', 500,
+        return new Checkpoint('a', 'test', 'old', 500,
             array_fill_keys($names, $one->tables['t']), $metadata, 0,
-            gtidSet: $text, sourceAddress: ['host' => 'a', 'port' => 3306]));
+            gtidSet: $text, sourceAddress: ['host' => 'a', 'port' => 3306]);
+    }
+
+    /** S212。采集前的外库 DDL 可通过，相关 DDL 直接拒绝，不演进快照。 */
+    public function testResetRangeWithFiveThousandTables(): void
+    {
+        $from = $this->largeCheckpoint();
+        $this->position = $from->position;
+        $other = $this->query('ALTER TABLE other.t1 ADD n INT');
+        SchemaVerifier::verifySchema($from, [], $from->file, $this->position, [$other]);
+        $local = $this->query('ALTER TABLE t1 RENAME COLUMN n TO amount');
+        $this->expectException(BootstrapException::class);
+        $this->expectExceptionMessage('目标 GTID 之后存在相关 DDL');
+        SchemaVerifier::verifySchema($from, [], $from->file, $this->position, [$other, $local]);
+    }
+
+    /** S198、S199。表定义对象共享，库表映射和集合增量各自隔离。 */
+    public function testHandoffReusesFiveThousandTablesAndIsolatesTenThousandIntervals(): void
+    {
+        $checkpoint = $this->largeCheckpoint();
+        $text = $checkpoint->gtidSet;
+        $snapshot = StartupSnapshot::from($checkpoint);
         $next = $snapshot->withPosition(new BinlogPosition('new', 900, 'b'),
             ['host' => 'b', 'port' => 3306]);
         $old = $snapshot->repository();

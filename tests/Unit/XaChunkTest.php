@@ -17,6 +17,7 @@ use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\BufferOptions;
+use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\EventBuffer;
 use EasySwoole\MysqlCdc\Storage\EventCodec;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
@@ -190,10 +191,50 @@ final class XaChunkTest extends SubscriptionTestCase
         self::assertCount(1, $this->store->pendingXa());
     }
 
+    /** S215、S216。继承的准备段逐块校验，跳转终态没有事件文件。 */
+    #[TestWith(['COMMIT', false])]
+    #[TestWith(['ROLLBACK', false])]
+    #[TestWith(['COMMIT', true])]
+    public function testSeekValidatesWithoutEventFile(string $decision, bool $damaged): void
+    {
+        $start = $this->save();
+        if ($damaged) {
+            $this->db->exec('DELETE FROM cdc_xa_chunk WHERE sequence=1');
+        }
+        $lock = new SubscriptionLock($this->store->path);
+        $stage = new CheckpointStore($lock->createWorkFile());
+        try {
+            $stage->stage($this->store->path);
+            $end = $this->query('XA ' . $decision . ' ' . self::XID);
+            $session = new SubscriptionSession(buffer: new BufferOptions(1, $stage->path . '/missing'));
+            $tracker = $session->run($start, [$end], $stage, null, static fn() => self::fail('损坏不能跳过'));
+            self::assertFalse($damaged);
+            $next = $stage->stagedCheckpoint($start, $tracker->freeze(self::FILE, $this->position));
+            $stage->close();
+            self::assertSame(3, $this->blocks());
+            $this->store->publish($start, $next, $stage->path);
+            self::assertSame(0, $this->blocks());
+            self::assertSame([], $this->store->pendingXa());
+            self::assertEquals($next, $this->store->load());
+            self::assertSame($start->tables, $next->tables);
+        } catch (CheckpointException $error) {
+            self::assertTrue($damaged);
+            self::assertSame(CheckpointError::INVALID_XA, $error->reason);
+            self::assertEquals($start, $this->store->load());
+            self::assertCount(1, $this->store->pendingXa());
+        } finally {
+            $stage->close();
+            $lock->release();
+            unlink($this->store->path . '.lock');
+        }
+    }
+
     /** S209。首块为旧配置允许的缺列镜像，后续块仍须完整校验。 */
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function testPartialImageNeverMasksBrokenTail(bool $broken): void
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, true])]
+    public function testPartialImageNeverMasksBrokenTail(bool $broken, bool $seek): void
     {
         $table = StartupSnapshot::from($this->base)->repository()->getTable('test', 't');
         $buffer = new EventBuffer(new BufferOptions(1));
@@ -207,8 +248,14 @@ final class XaChunkTest extends SubscriptionTestCase
         }
         $end = $this->query('XA COMMIT ' . self::XID);
         $reject = static fn() => self::fail('不能交付或授权跳过');
+        $store = $this->store;
+        if ($seek) {
+            $lock = new SubscriptionLock($store->path);
+            $store = new CheckpointStore($lock->createWorkFile());
+            $store->stage($this->store->path);
+        }
         try {
-            (new SubscriptionSession(buffer: new BufferOptions(1)))->run($this->base, [$end], $this->store, $reject, $reject);
+            (new SubscriptionSession(buffer: new BufferOptions(1)))->run($this->base, [$end], $store, $seek ? null : $reject, $reject);
             self::fail('严格模式必须中止');
         } catch (CheckpointException $error) {
             self::assertTrue($broken);
@@ -216,6 +263,12 @@ final class XaChunkTest extends SubscriptionTestCase
         } catch (BinlogException $error) {
             self::assertFalse($broken);
             self::assertStringContainsString('test.t 行镜像不完整', $error->getMessage());
+        } finally {
+            if ($seek) {
+                $store->close();
+                $lock->release();
+                unlink($this->store->path . '.lock');
+            }
         }
         $this->store->close();
         self::assertEquals($this->base, $this->store->load());

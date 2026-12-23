@@ -10,12 +10,12 @@ use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
-use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\Tests\Support\FileProgress;
 use EasySwoole\MysqlCdc\TransactionStatus;
 use Generator;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -135,13 +135,13 @@ final class TransactionTest extends TestCase
                 $before = $store->load();
                 try {
                     $store->advance(new BinlogPosition($initial->file, 99, $tx->getServerUuid()),
-                        CheckpointProgress::fromTransaction($tx), $tx);
+                        FileProgress::fromTransaction($tx), $tx);
                     self::fail('旧消费者不应覆盖当前断点');
                 } catch (CheckpointException) {
                     self::assertEquals($before, $store->load());
                 }
                 $store->advance(new BinlogPosition($initial->file, $position, $tx->getServerUuid()),
-                    CheckpointProgress::fromTransaction($tx), $tx);
+                    FileProgress::fromTransaction($tx), $tx);
                 $position = $tx->getEndPosition();
             }
             self::assertCount(3, $tx->getEvents()[0]->getSchemaChanges());

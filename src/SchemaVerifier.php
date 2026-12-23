@@ -6,13 +6,14 @@ namespace EasySwoole\MysqlCdc;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
+use EasySwoole\MysqlCdc\Binlog\DdlScope;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
-use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
-use EasySwoole\MysqlCdc\Binlog\SubscriptionSchema;
 use EasySwoole\MysqlCdc\Binlog\ViewChangeGroup;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 
 /** @internal 共用连续性检查，分段判断历史结构适用性和采集窗口安全性。 */
@@ -42,7 +43,7 @@ final class SchemaVerifier
     ): void {
         $history = new BinlogHistory();
         $history->rememberFiles($logs);
-        $schema = null;
+        $scope = new DdlScope(new SchemaContext($from->database, $from->lowerCaseTableNames === 1));
         $version = null;
         $view = new ViewChangeGroup();
         $reached = $from->file === $file && $from->position === $position;
@@ -69,8 +70,7 @@ final class SchemaVerifier
                     continue;
                 }
                 if ($type === EventType::QUERY) {
-                    $schema ??= new SubscriptionSchema(StartupSnapshot::from($from));
-                    if ($schema->affectsStructure($event->data, $version)) {
+                    if ($scope->affectsStructure($event->data, $version)) {
                         throw new BootstrapException('目标 GTID 之后存在相关 DDL，当前表结构不适用于该位置');
                     }
                 } elseif (!$viewChange && !in_array($type, [

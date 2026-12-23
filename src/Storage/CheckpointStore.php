@@ -5,11 +5,11 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Storage;
 
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
-use EasySwoole\MysqlCdc\CheckpointProgress;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\StartupSnapshot;
@@ -74,16 +74,27 @@ final class CheckpointStore
         return $this->staging;
     }
 
-    /** 主库只作为旧准备段的查询来源。新准备段和删除标记只写到工作文件。 */
-    public function stage(StartupSnapshot $snapshot, string $source): void
+    /** 工作库仅复制起点记录，表结构和待决分支按需读取。 */
+    public function stage(string $source): void
     {
-        $this->create($snapshot->checkpoint, false);
+        $this->write(static function (PDO $db) use ($source): void {
+            XaStore::create($db);
+            SeekWorkspace::inherit($db, $source);
+        });
+        $this->staging = true;
+    }
+
+    /** 以复核后的 B 和内存进度为准。无结构变化时直接复用起点的表定义。 */
+    public function stagedCheckpoint(Checkpoint $old, CheckpointProgress $progress): Checkpoint
+    {
         try {
-            SeekWorkspace::inherit($this->writer, $source);
-            $this->staging = true;
+            $schema = self::hasTable($this->writer, 'cdc_schema') ? $this->load() : $old;
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }
+        return new Checkpoint($old->serverUuid, $old->database, $progress->position->file, $progress->position->position,
+            $schema->tables, $schema->schemaMetadata, $old->lowerCaseTableNames, $old->createdAt, time(),
+            $progress->timestamp, $progress->lastGtid, $progress->gtidSet, $progress->sourceAddress);
     }
 
     /** 只有正式文件参加写入。ATTACH 的工作库只用于 SELECT，WAL 无需跨库提交。 */
@@ -93,9 +104,10 @@ final class CheckpointStore
             $db = $this->writer ??= $this->open(false);
             SeekWorkspace::attachCandidate($db, $path);
             $this->write(function (PDO $db) use ($old, $next): void {
+                $header = SeekWorkspace::header($db);
                 $this->updatePosition($db, BinlogPosition::from($old), CheckpointProgress::from($next),
-                    SeekWorkspace::header($db), $next->updatedAt);
-                SeekWorkspace::merge($db);
+                    $header, $next->updatedAt);
+                SeekWorkspace::merge($db, $header !== null);
             });
         } catch (PDOException $error) {
             throw $this->storageError($error);
@@ -213,12 +225,6 @@ final class CheckpointStore
     public function initialize(Checkpoint $checkpoint, bool $replace = false): StartupSnapshot
     {
         $snapshot = self::validate($checkpoint);
-        $this->create($checkpoint, $replace);
-        return $snapshot;
-    }
-
-    private function create(Checkpoint $checkpoint, bool $replace): void
-    {
         $this->write(static function (PDO $db) use ($checkpoint, $replace): void {
             if ($replace) {
                 self::dropTables($db);
@@ -253,6 +259,7 @@ final class CheckpointStore
                 $checkpoint->sourceAddress['host'] ?? null, $checkpoint->sourceAddress['port'] ?? null,
             ]);
         });
+        return $snapshot;
     }
 
     /** 仅替换结构，保留断点事件时间、GTID 及待决载荷。 */
@@ -299,6 +306,9 @@ final class CheckpointStore
                 XaStore::prepare($db, $transaction);
             } elseif ($transaction->xaPhase?->usesPreparedBranch()) {
                 XaStore::forget($db, $transaction->getXaId(), $this->staging);
+            }
+            if ($this->staging && $transaction->isDdl() && !self::hasTable($db, 'cdc_schema')) {
+                SeekWorkspace::copySchema($db);
             }
             $metadata = SchemaStore::apply($db, $transaction->getDdlEvents(), $caseMode);
             $this->updatePosition($db, $previous, $next, $metadata);

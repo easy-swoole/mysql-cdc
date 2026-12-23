@@ -16,12 +16,6 @@ final class CheckpointProgress
     ) {
     }
 
-    public static function fromTransaction(Transaction $tx): self
-    {
-        return new self(new BinlogPosition($tx->getBinlogFile(), $tx->getEndPosition(), $tx->getServerUuid()),
-            $tx->getTimestamp(), $tx->getGtid());
-    }
-
     public static function from(Checkpoint $checkpoint): self
     {
         return new self(BinlogPosition::from($checkpoint), $checkpoint->eventTimestamp, $checkpoint->lastGtid,

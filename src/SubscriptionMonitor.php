@@ -7,14 +7,56 @@ namespace EasySwoole\MysqlCdc;
 /** @internal 订阅内共享。重连保留本地活动时间和计数，断开时释放本轮跟踪器。 */
 final class SubscriptionMonitor
 {
-    public SubscriptionStatus $status = SubscriptionStatus::INITIALIZING;
-    public ?int $heartbeatTime = null;
-    public ?int $eventTime = null;
-    public ?int $transactionTime = null;
-    public int $reconnects = 0;
-    public int $attempts = 0;
-    public ?CheckpointTracker $tracker = null;
-    public ?BinlogPosition $durable = null;
+    private SubscriptionStatus $status = SubscriptionStatus::INITIALIZING;
+    private ?int $heartbeatTime = null;
+    private ?int $eventTime = null;
+    private ?int $transactionTime = null;
+    private int $reconnects = 0;
+    private int $attempts = 0;
+    private ?CheckpointTracker $tracker = null;
+    private ?BinlogPosition $durable = null;
+
+    public function connecting(callable $connect): void
+    {
+        $this->status = SubscriptionStatus::CONNECTING;
+        try {
+            $connect();
+        } finally {
+            $this->status = SubscriptionStatus::INITIALIZING;
+        }
+    }
+
+    public function restored(Checkpoint $checkpoint): void
+    {
+        $this->durable = new BinlogPosition($checkpoint->file, $checkpoint->position,
+            $checkpoint->gtidSet !== null ? $checkpoint->serverUuid : null);
+    }
+
+    public function track(CheckpointTracker $tracker): void
+    {
+        $this->tracker = $tracker;
+    }
+
+    public function subscribing(): void
+    {
+        $this->status = SubscriptionStatus::SUBSCRIBING;
+    }
+
+    public function processing(): void
+    {
+        $this->status = SubscriptionStatus::PROCESSING;
+    }
+
+    public function processed(): void
+    {
+        $this->transactionTime = time();
+        $this->subscribing();
+    }
+
+    public function failedAttempt(): int
+    {
+        return ++$this->attempts;
+    }
 
     public function received(bool $heartbeat): void
     {

@@ -32,17 +32,13 @@ final class GtidSeek
         $path = $lock->createWorkFile();
         $stage = new CheckpointStore($path);
         try {
-            $stage->stage($snapshot, $store->path);
+            $stage->stage($store->path);
             $events = $scanner->range($old, $target->file, $target->end, DecodeMode::FULL, $target->start);
-            $tracker = $session->run($snapshot, $target->before($events, $session->history), $stage, null, $onMissingXa);
-            $candidate = $stage->load();
-            $stage->close();
+            $tracker = $session->run($snapshot, $events, $stage, null, $onMissingXa, target: $target);
             // FORMAT_DESCRIPTION 和 PREVIOUS_GTIDS 也占用物理位置，最后一笔事务不一定紧邻目标。
             $progress = $tracker->freeze($target->file, $target->start);
-            $next = new Checkpoint($old->serverUuid, $old->database, $target->file, $target->start,
-                $candidate->tables, $candidate->schemaMetadata, $old->lowerCaseTableNames,
-                $old->createdAt, time(), $progress->timestamp, $progress->lastGtid,
-                $progress->gtidSet, $progress->sourceAddress);
+            $next = $stage->stagedCheckpoint($old, $progress);
+            $stage->close();
             $store->publish($old, $next, $path);
             return $next;
         } finally {

@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc;
 use EasySwoole\MysqlCdc\Binlog\GtidSet;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use EasySwoole\Mysqli\Protocol\Connection;
@@ -15,7 +16,7 @@ use EasySwoole\Mysqli\Protocol\Connection;
 final class SourceInspector
 {
     public static function inspect(
-        Config $config, bool $selectDatabase, callable $operation, ?SubscriptionRetry $retry = null,
+        Config $config, bool $selectDatabase, callable $operation, ?TransportFailure $transport = null,
     ): Checkpoint|StreamStart {
         if ($config->getDatabase() === '') {
             throw new \InvalidArgumentException('请指定订阅的 database');
@@ -28,7 +29,7 @@ final class SourceInspector
         }
         $connection = new Connection($client);
         try {
-            SubscriptionRetry::connect($retry, $connection->connect(...));
+            TransportFailure::connect($transport, $connection->connect(...));
             $source = self::source($connection, $client);
             if ($config->getServerId() === (int) $source['source_id']) {
                 throw new \InvalidArgumentException('复制客户端 serverId 不能与源库相同');

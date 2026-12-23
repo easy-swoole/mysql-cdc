@@ -14,10 +14,18 @@ final class SeekWorkspace
     public static function inherit(PDO $db, string $source): void
     {
         $db->prepare('ATTACH DATABASE ? AS original')->execute([$source]);
+        $db->exec('CREATE TABLE cdc_checkpoint AS SELECT * FROM original.cdc_checkpoint');
         $db->exec('CREATE TABLE removed (xid TEXT PRIMARY KEY NOT NULL)');
         $db->exec('CREATE TEMP VIEW inherited_xa AS
         SELECT * FROM original.cdc_xa_transaction AS x
         WHERE NOT EXISTS (SELECT 1 FROM main.removed WHERE xid = x.xid)');
+    }
+
+    /** 首条相关 DDL 与复制在同一事务内，失败时连建表一起撤回。 */
+    public static function copySchema(PDO $db): void
+    {
+        SchemaStore::create($db);
+        $db->exec('INSERT INTO main.cdc_schema SELECT * FROM original.cdc_schema ORDER BY rowid');
     }
 
     public static function checkPrepare(PDO $db, string $xid): void
@@ -49,16 +57,22 @@ final class SeekWorkspace
         $db->prepare('ATTACH DATABASE ? AS candidate')->execute([$path]);
     }
 
-    public static function header(PDO $db): string
+    /** 没有结构表表示未改动。已建表但零行表示已删空，仍需发布。 */
+    public static function header(PDO $db): ?string
     {
+        if (!$db->query("SELECT 1 FROM candidate.sqlite_master WHERE type = 'table' AND name = 'cdc_schema'")->fetchColumn()) {
+            return null;
+        }
         return $db->query('SELECT schema_json FROM candidate.cdc_checkpoint WHERE id = 1')->fetchColumn();
     }
 
     /** 只在正式库的旧位置校验通过后，在同一事务内合并结构和待决分支。 */
-    public static function merge(PDO $db): void
+    public static function merge(PDO $db, bool $replaceSchema): void
     {
-        $db->exec('DELETE FROM main.cdc_schema');
-        $db->exec('INSERT INTO main.cdc_schema SELECT * FROM candidate.cdc_schema ORDER BY rowid');
+        if ($replaceSchema) {
+            $db->exec('DELETE FROM main.cdc_schema');
+            $db->exec('INSERT INTO main.cdc_schema SELECT * FROM candidate.cdc_schema ORDER BY rowid');
+        }
         $db->exec('DELETE FROM main.cdc_xa_transaction WHERE xid IN (SELECT xid FROM candidate.removed)');
         $db->exec('INSERT INTO main.cdc_xa_transaction SELECT * FROM candidate.cdc_xa_transaction ORDER BY rowid');
         $db->exec('INSERT INTO main.cdc_xa_chunk SELECT * FROM candidate.cdc_xa_chunk');

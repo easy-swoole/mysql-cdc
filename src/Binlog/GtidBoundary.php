@@ -47,39 +47,31 @@ final class GtidBoundary
 
     /**
      * 只向订阅层交出 B 之前的事件。复核目标标识、长度和完整边界，不提前应用目标组。
-     * @param iterable<Event> $events
+     * @param iterable<string,Event> $events 由 BinlogHistory 验证的连续事件，键为所属文件。
      */
-    public function before(iterable $events, BinlogHistory $history): \Generator
+    public function before(iterable $events): \Generator
     {
-        $position = null;
-        foreach ($events as $event) {
+        $atStart = $inTarget = false;
+        foreach ($events as $file => $event) {
             if ($event->type->isHeartbeat()) {
                 continue;
             }
-            if ($position === null) {
-                if ($history->file !== $this->file || $event->nextPosition <= $this->start) {
+            if (!$inTarget) {
+                if (!$atStart && ($file !== $this->file || $event->nextPosition <= $this->start)) {
+                    $atStart = $file === $this->file && $event->nextPosition === $this->start;
                     yield $event;
-                    // 上层验证完该事件后才可进入目标组。
-                    if ($history->file === $this->file && $event->nextPosition === $this->start) {
-                        $position = $this->start;
-                    }
                     continue;
                 }
-                throw BinlogHistory::mismatch($this->file, $this->start);
-            }
-            if ($event->startPosition() !== $position || $event->nextPosition > $this->end) {
-                throw BinlogHistory::mismatch($this->file, $position);
-            }
-            if ($position === $this->start) {
-                if (!in_array($event->type, [EventType::GTID, EventType::GTID_TAGGED], true)
+                if ($file !== $this->file || $event->startPosition() !== $this->start
+                    || !in_array($event->type, [EventType::GTID, EventType::GTID_TAGGED], true)
                     || !$this->gtid->matches($event->data)
                     || $event->data->transactionLength() !== $this->end - $this->start) {
-                    throw BinlogHistory::mismatch($this->file, $position);
+                    throw BinlogHistory::mismatch($this->file, $this->start);
                 }
+                $inTarget = true;
             } elseif ($this->isEnd($event)) {
                 return;
             }
-            $position = $event->nextPosition;
         }
         throw BinlogHistory::mismatch($this->file, $this->end);
     }

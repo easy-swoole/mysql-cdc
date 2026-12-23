@@ -9,7 +9,7 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
-use EasySwoole\MysqlCdc\SubscriptionRetry;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use Generator;
 
 /** @internal 只读有限区间。正常 EOF 必须发生在终点之后，连接异常原样传播。 */
@@ -18,7 +18,7 @@ final class BinlogScanner
     private readonly Config $config;
 
     public function __construct(
-        Config $config, private readonly string $uuid, private readonly ?SubscriptionRetry $retry = null,
+        Config $config, private readonly string $uuid, private readonly ?TransportFailure $transport = null,
     ) {
         $this->config = clone $config;
         $this->config->setDatabase('');
@@ -27,7 +27,7 @@ final class BinlogScanner
     /** GTID 定位需要从位置 4 读取文件头。 */
     public function file(string $file, int $limit, BinlogHistory $history): Generator
     {
-        $connection = new ReplicationConnection($this->config, DecodeMode::GTID, $this->retry);
+        $connection = new ReplicationConnection($this->config, DecodeMode::GTID, $this->transport);
         try {
             $events = $connection->dump($this->uuid, $file, 4, 0, 1);
             yield from $history->trackFrom($file, 4,
@@ -44,7 +44,7 @@ final class BinlogScanner
         if ($from->file === $file && $from->position === $end) {
             return;
         }
-        $connection = new ReplicationConnection($this->config, $mode, $this->retry);
+        $connection = new ReplicationConnection($this->config, $mode, $this->transport);
         try {
             $events = $connection->events($from, 0, 1);
             $range = self::bounded($events, $from->file, $file, $end, $from->position, $this->config->getTimeout());

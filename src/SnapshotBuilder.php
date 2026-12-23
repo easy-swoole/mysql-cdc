@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Binlog\GtidBaseline;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\GtidLocator;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\Mysqli\Protocol\Connection;
 
 /** @internal 在同一实例固定起点，采集结构、验证窗口并重建起始集合。 */
@@ -20,11 +21,11 @@ final class SnapshotBuilder
     private const SNAPSHOT_SESSION = "SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''";
 
     public static function capture(
-        Connection $connection, array $source, Config $config, ?SubscriptionRetry $retry = null,
+        Connection $connection, array $source, Config $config, ?TransportFailure $transport = null,
         ?GtidIdentifier $afterGtid = null, bool $schemaOnly = false,
     ): Checkpoint {
         $lowerCaseTableNames = (int) $source['lower_case_table_names'];
-        $scanner = new BinlogScanner($config, $source['uuid'], $retry);
+        $scanner = new BinlogScanner($config, $source['uuid'], $transport);
         $version = ServerVersion::number($source['version'])
             ?? throw new BootstrapException("无法识别源版本：{$source['version']}");
         $sql = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
@@ -38,7 +39,7 @@ final class SnapshotBuilder
         }
         // 记录采集前的起点。结束时只允许同一文件内可验证的普通行事务和独立视图变更。
         $before = SourceInspector::position($connection, $sql);
-        [$tables, $metadata] = self::dictionary($connection, $source, $config, $retry, $version);
+        [$tables, $metadata] = self::dictionary($connection, $source, $config, $transport, $version);
         [$file, $position] = $before;
         [$lastFile, $end] = SourceInspector::position($connection, $sql);
         if ($lastFile !== $file || $end < $position) {
@@ -71,7 +72,7 @@ final class SnapshotBuilder
     }
 
     private static function dictionary(
-        Connection $connection, array $source, Config $config, ?SubscriptionRetry $retry, int $version,
+        Connection $connection, array $source, Config $config, ?TransportFailure $transport, int $version,
     ): array {
         if ($config->isCheckCascadingForeignKeys()) {
             $cascade = $connection->query("SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
@@ -82,10 +83,10 @@ final class SnapshotBuilder
             }
         }
         $reader = new SchemaSnapshotReader($connection->query(...),
-            static function (Closure $read) use ($config, $source, $retry): void {
+            static function (Closure $read) use ($config, $source, $transport): void {
                 $worker = new Connection(clone $config);
                 try {
-                    SubscriptionRetry::connect($retry, $worker->connect(...), worker: true);
+                    TransportFailure::connect($transport, $worker->connect(...), worker: true);
                     SourceInspector::checkWorkerSource($source, SourceInspector::source($worker, $config));
                     $worker->query(self::SNAPSHOT_SESSION);
                     $read($worker->query(...));

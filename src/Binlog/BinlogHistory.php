@@ -85,6 +85,14 @@ final class BinlogHistory
         return $this->trackFrom($checkpoint->file, $checkpoint->position, $events);
     }
 
+    /** @return Generator<string,Event> 跳转按事件所属文件判断边界，轮转本身仍属于旧文件。 */
+    public function byFile(Checkpoint $from, iterable $events): Generator
+    {
+        foreach ($this->track($from, $events) as $event) {
+            yield $this->file => $event;
+        }
+    }
+
     /** 从请求位置检查物理事件，独立于表结构和事务交付。 */
     public function trackFrom(string $file, int $read, iterable $events): Generator
     {

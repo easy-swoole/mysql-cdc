@@ -9,9 +9,9 @@ use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\PreviousGtids;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 use EasySwoole\MysqlCdc\SubscriptionSession;
@@ -72,6 +72,106 @@ final class SeekTest extends SubscriptionTestCase
             $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . $name)];
     }
 
+    private function rejectSchemaWrites(): void
+    {
+        $db = new PDO('sqlite:' . $this->store->path);
+        foreach (['INSERT', 'DELETE', 'UPDATE'] as $action) {
+            $db->exec("CREATE TRIGGER reject_{$action} BEFORE {$action} ON cdc_schema
+                BEGIN SELECT RAISE(ABORT,'不应改写正式表结构'); END");
+        }
+    }
+
+    /** S213。没有 DDL 时既不创建工作结构表，又能独立发布最后完整进度。 */
+    public function testPublishDmlWithoutCopyingSchema(): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $table = $this->store->load();
+        $uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+        $base = new Checkpoint('source', 'test', self::FILE, $table->position, $table->tables, $table->schemaMetadata,
+            0, gtidSet: $uuid . ':1', sourceAddress: ['host' => 'a', 'port' => 3306]);
+        $this->store->initialize($base, true);
+        $this->rejectSchemaWrites();
+        $lock = new SubscriptionLock($this->store->path);
+        $stage = new CheckpointStore($lock->createWorkFile());
+        try {
+            $stage->stage($this->store->path);
+            $events = (function () {
+                $sid = "\0" . str_repeat("\xaa", 16);
+                for ($i = 1; $i <= 1001; ++$i) {
+                    yield $this->nextEvent(EventType::GTID, $sid . pack('P', $i + 1));
+                    yield $this->query('BEGIN');
+                    yield from $this->insert('t', $i);
+                    yield $this->query('COMMIT');
+                }
+                yield $this->nextEvent(EventType::GTID, $sid . pack('P', 1003));
+                yield $this->query('ALTER TABLE other.t ADD n INT');
+            })();
+            $tracker = $this->session->run($base, $events, $stage, null);
+            $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
+            $stage->close();
+            $db = new PDO('sqlite:' . $stage->path);
+            self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema'")->fetchColumn());
+            $this->store->publish($base, $next, $stage->path);
+            $this->store->close();
+            self::assertEquals($next, $this->store->load());
+            self::assertSame($base->tables, $next->tables);
+            self::assertSame($base->schemaMetadata, $next->schemaMetadata);
+            self::assertSame(123, $next->eventTimestamp);
+            self::assertSame($uuid . ':1003', $next->lastGtid);
+            self::assertSame($uuid . ':1-1003', $next->gtidSet);
+            self::assertSame($this->position, $next->position);
+        } finally {
+            unset($db);
+            $stage->close();
+            $lock->release();
+        }
+    }
+
+    /** S214。首次 DDL 失败时建表也回滚，删空和未改动两种结果不可混淆。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testMaterializeOnlyOnFirstDdl(bool $drop): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $base = $this->store->load();
+        $lock = new SubscriptionLock($this->store->path);
+        $stage = new CheckpointStore($lock->createWorkFile());
+        try {
+            $stage->stage($this->store->path);
+            $db = new PDO('sqlite:' . $stage->path);
+            $prepared = $this->session->run($base, $this->prepare('a', 1), $stage, null);
+            $start = $stage->stagedCheckpoint($base, $prepared->freeze(self::FILE, $this->position));
+            self::assertSame($base->tables, $start->tables);
+            $db->exec("CREATE TRIGGER abort_first BEFORE UPDATE ON cdc_checkpoint
+                BEGIN SELECT RAISE(ABORT,'拒绝首次结构写入'); END");
+            $events = [$this->query('ALTER TABLE t RENAME COLUMN id TO n'), $this->query('ALTER TABLE t ADD amount INT')];
+            if ($drop) {
+                $events[] = $this->query('DROP TABLE t');
+            }
+            try {
+                $this->session->run($start, $events, $stage, null);
+                self::fail('必须回滚首次结构写入');
+            } catch (CheckpointException $e) {
+                self::assertSame(CheckpointError::STORAGE_ERROR, $e->reason);
+            }
+            self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema'")->fetchColumn());
+            self::assertEquals($base, $this->store->load());
+            self::assertSame([], $this->store->pendingXa());
+            $db->exec('DROP TRIGGER abort_first');
+            $tracker = $this->session->run($start, $events, $stage, null);
+            $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
+            $stage->close();
+            $this->store->publish($base, $next, $stage->path);
+            self::assertEquals($next, $this->store->load());
+            self::assertSame($drop ? [] : ['n', 'amount'], array_column($next->tables['t'] ?? [], 'COLUMN_NAME'));
+            self::assertCount(1, $this->store->pendingXa());
+        } finally {
+            unset($db);
+            $stage->close();
+            $lock->release();
+        }
+    }
+
     public function testWorkFileSkipsOrdinaryProgressButKeepsLastTimestamp(): void
     {
         $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
@@ -79,7 +179,7 @@ final class SeekTest extends SubscriptionTestCase
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
         try {
-            $stage->stage(StartupSnapshot::from($base), $this->store->path);
+            $stage->stage($this->store->path);
             $db = new PDO('sqlite:' . $stage->path);
             $db->exec('CREATE TABLE updates (pos INTEGER);
                 CREATE TRIGGER track AFTER UPDATE ON cdc_checkpoint
@@ -159,7 +259,7 @@ final class SeekTest extends SubscriptionTestCase
         $work = $lock->createWorkFile();
         $stage = new CheckpointStore($work);
         try {
-            $stage->stage(StartupSnapshot::from($base), $this->store->path);
+            $stage->stage($this->store->path);
             self::assertSame([], $stage->pendingXa());
             (new SubscriptionSession())->run($base, [
                 $this->query("XA COMMIT X'61',X'',1"), ...$this->prepare('a', 3),
@@ -213,7 +313,7 @@ final class SeekTest extends SubscriptionTestCase
         $lock = new SubscriptionLock($path);
         $work = $lock->createWorkFile();
         $stage = new CheckpointStore($work);
-        $stage->stage(StartupSnapshot::from($this->initial), $path);
+        $stage->stage($path);
         (new SubscriptionSession())->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $stage, null);
         $published = $stage->load();
         $stage->close();

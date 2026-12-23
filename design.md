@@ -67,11 +67,12 @@ flowchart TD
 | ReplicationConnection、EventDecoder | 前者管理复制报文，后者按文件校验并解码物理事件 |
 | BinlogHistory | 维护文件、已读位置、轮转证据，向三个入口提供连续事件 |
 | QueryClassifier、DdlParser | 分类器识别控制、XA、运维和对象类别。解析器只处理结构语法 |
-| SubscriptionSchema、SchemaRepository | 前者判断订阅范围和原语句归属。后者原子演进表结构并返回有序变化 |
+| DdlScope、SubscriptionSchema、SchemaRepository | 依次负责范围裁剪、原语句归属与订阅检查、结构演进与有序变化 |
 | SchemaDecoder | 按源版本和语句维护表映射，解码具名行 |
 | TransactionAssembler | 按事务阶段组装有序事件，同时记录 DDL 引用 |
 | SubscriptionSession | 管理本轮停止请求、交付与缺失 XA 决策 |
-| SubscriptionRetry | 仅登记源端传输错误，更新连续失败次数并调用断线决策 |
+| TransportFailure、SubscriptionRetry | 前者识别源端传输错误和阶段，后者登记故障并调用断线决策 |
+| SubscriptionMonitor | 维护连接和处理阶段、活动时间、重连次数与对外可见的进度快照 |
 | CheckpointTracker | 管理处理进度、已落盘位置、确认批次与刷新时机 |
 | CheckpointStore | 统一提交本地事务。SchemaStore、XaStore 和 SeekWorkspace 使用同一连接处理结构、待决分支和跳转 |
 
@@ -248,7 +249,7 @@ flowchart TD
 ```
 
 - 一次 subscribe 占用一次实例标记和文件锁。每次尝试独立创建复制连接、SubscriptionSession、历史跟踪、结构映射、事务组装和 CheckpointTracker。断线时先关闭本轮连接及 SQLite 句柄，回调等待期间继续持锁。stop 在决策前后检查，不强行打断协程等待。没有后台重连任务。
-- [SubscriptionRetry](src/SubscriptionRetry.php) 只在启动访问源库及复制流取包范围内识别传输异常。启动包装保留 BootstrapException 和 mysqli 前因。底层通用异常只识别已知传输错误和明确的服务端断连。mysqli 的 PacketStream 可能用通用异常和错误码 0 表示连接关闭，因此按驱动生成的 I/O 操作前缀识别，升级驱动时需复测。对端发送合法 EOF 时，常驻复制流抛出 `ReplicationEndedException`，有限扫描允许在目标处正常结束，未到目标即结束按历史不连续处理。未知响应直接报错。认证、证书、协议、解码、历史、存储和用户回调失败不重试。网络中断不执行尾部刷新。
+- [TransportFailure](src/Protocol/TransportFailure.php) 负责驱动异常分类。[SubscriptionRetry](src/SubscriptionRetry.php) 只在启动访问源库及复制流取包范围内登记可重试故障。启动包装保留 BootstrapException 和 mysqli 前因。底层通用异常只识别已知传输错误和明确的服务端断连。mysqli 的 PacketStream 可能用通用异常和错误码 0 表示连接关闭，因此按驱动生成的 I/O 操作前缀识别，升级驱动时需复测。对端发送合法 EOF 时，常驻复制流抛出 `ReplicationEndedException`，有限扫描允许在目标处正常结束，未到目标即结束按历史不连续处理。未知响应直接报错。认证、证书、协议、解码、历史、存储和用户回调失败不重试。网络中断不执行尾部刷新。
 - CONNECT 对应连接和握手。INITIALIZE 包括字典查询、源和位点检查与正式复制会话建立。起始格式描述交还订阅层后进入 SUBSCRIBE。失败次数只在随后首次收到物理事件或正常心跳时清零。起始控制包和仅建立 TCP 都不表示恢复成功。
 - 读取到已有快照时立即固定后续模式为 RESUME，首次 AUTO 发布快照后也固定为 RESUME。每轮重新读取 SQLite，保持原 serverId，同源时核对位点后从持久化的 C 重新请求。GTID 模式按[切换准入](#gtid-handoff)处理不同 UUID。若断点丢失按 NOT_FOUND 停止。未完成首次建点时仍使用原启动模式。`events()` 和 `rows()` 不参加重连。
 
@@ -358,7 +359,7 @@ flowchart TD
     G -->|不一致| X
 ```
 
-[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 按实际对象名判定订阅范围。限定库名优先于 QUERY 默认库。确定属于外库的操作可以过滤。跨订阅边界迁表、从外库 LIKE 复制未知结构、涉及本库的非 ASCII DDL 缺少 UTF-8 写入上下文时停止。
+[DdlScope](src/Binlog/DdlScope.php) 按实际对象名判定订阅范围。限定库名优先于 QUERY 默认库。确定属于外库的操作可以过滤。跨订阅边界迁表、从外库 LIKE 复制未知结构、涉及本库的非 ASCII DDL 缺少 UTF-8 写入上下文时停止。
 
 [DdlParser](src/Schema/Parser/DdlParser.php) 负责语法，[SchemaRepository](src/Schema/SchemaRepository.php) 在执行每一步操作时记录前后定义。整条成功后一次发布新映射，并按操作顺序返回 `SchemaChange` 列表。连续改名按当时的名称取表。订阅层在过滤之前记录原语句归属，再用返回的变化和库默认排序规则构建事件。分区交换的双方校验仍由订阅层负责。[SchemaDecoder](src/Binlog/SchemaDecoder.php) 把当前表定义绑定到语句使用的 table_id。语句结束及轮转时清除映射，已演进的结构继续保留。独立 DDL 在 QUERY 结束时交付，事务内的 `CREATE TABLE ... SELECT` 等到事务结束才一起确认。
 
@@ -463,7 +464,7 @@ FULL 中的 ENUM、SET 成员按列字符集解释。对 latin1 等需要转码�
 
 `Event::$databaseCollation` 用于本地持久化，按内部属性处理。库级操作仍应交付原始 SQL。CDC 在处理数据库选项时只演进影响后续表定义的默认值，识别 ENCRYPTION 不代表需要保存加密配置。判断省略库名时要结合后续选项语法，保留实际名为 `encryption` 的库。省略库名的日志形式见 [S33](RFC.md#database-options)，两版本的 DEFAULT 写法均保留原文。
 
-[PartitionParser](src/Schema/Parser/PartitionParser.php) 保存分区名和交换表名。[SubscriptionSchema](src/Binlog/SubscriptionSchema.php) 分别按 QUERY 默认库补全两端库名，判定订阅范围。双方都在订阅库内时，必须能从该事件对应的历史结构中取得两张表。单独使用 SchemaRepository 演进列定义时，交换不改变列结构，无需加载另一张表。
+[PartitionParser](src/Schema/Parser/PartitionParser.php) 保存分区名和交换表名。[DdlScope](src/Binlog/DdlScope.php) 分别按 QUERY 默认库补全两端库名，判定订阅范围。双方都在订阅库内时，必须能从该事件对应的历史结构中取得两张表。单独使用 SchemaRepository 演进列定义时，交换不改变列结构，无需加载另一张表。
 
 分区标识符去掉 SQL 引号后保留大小写，`lower_case_table_names=1` 只折叠库表名。结构未变时无需重写表定义。交换前后的具体行值和事件字段见 [RFC 分区示例](RFC.md#ddl-examples)。
 
@@ -630,7 +631,7 @@ $cdc->setOnTransaction(static function (Transaction $tx) use ($sync): void {
 | `cdc_xa_transaction` | 每个待决分支一行，准备段 GTID、文件和起止位置、版本头、计数和摘要 | 两阶段 PREPARE 插入，结束段确认时删除 |
 | `cdc_xa_chunk` | 按 xid、sequence 定位，存放含校验摘要的二进制事件块 | 与分支头和位点同事务写入或删除 |
 
-SQLite 的普通位点 UPDATE 只在当前写连接内复用。带结构头的更新单独准备，两者都检查原 UUID、文件和位点，写事务失败或关闭连接时释放缓存语句。XA 恢复逐块校验并构建独立集合。回调前结束 SQLite 读取，不能依赖回调后的分支记录继续遍历。
+SQLite 的普通位点 UPDATE 只在当前写连接内复用。带结构头的更新单独准备，两者都检查原 UUID、文件和位点，写事务失败或关闭连接时释放缓存语句。XA 恢复逐块校验。订阅构建独立集合，跳转时校验后直接释放该块。回调前结束 SQLite 读取，不能依赖回调后的分支记录继续遍历。
 
 表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点使用 v9，不迁移旧格式。XA 载荷保持 v3。各块内复用结构与来源 SQL，按表提取浮点列名。仅将镜像中存在且非 NULL 的浮点值用 `pack('e')` 保存，恢复时按相同列名读取 8 字节小端 DOUBLE。由此消除 PHP 序列化浮点文本造成的舍入，同时保持 BLOB、普通字符串、NULL 和缺列原样。开发阶段只实现当前格式的读写。版本字段用于防止误读，遇到不匹配的记录就停止，不切换到旧解码逻辑，也不自动迁移或重置。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
 
@@ -688,7 +689,8 @@ flowchart TD
     J --> K
     K -->|PREPARE| L[分支头和有序块随断点提交]
     L -->|独立终态| M[逐块恢复并验证完整分支]
-    M --> N[非空事务同步回调一次]
+    M -->|订阅| N[非空事务同步回调一次]
+    M -->|跳转| W[只处理工作库分支及进度]
     K -->|普通非空| N
     N --> O[按确认策略落盘]
 ```
@@ -879,7 +881,7 @@ flowchart TD
 
 - 普通 DML 不投递。DDL、库级状态、外键检查、表名归属与正常消费相同。未支持的 DDL 中止操作。
 - PREPARE 保存历史载荷。独立结束段必须有完整准备记录，校验后只从候选状态移除。`seekToGtid()` 对缺失记录复用第一阶段的判定规则，只取本次显式传入的 `$onMissingXa`。省略时即使实例已注册订阅决策也报 `XA_NOT_FOUND`。仅布尔 true 允许继续，损坏始终停止。所有决策只影响候选状态，失败重试可能再次询问。目标恰为结束段时，应保留它将使用的准备记录。
-- 选择独立临时 SQLite 保存演进状态，避免全部待决 XA 同时加载到 PHP。扫描期间不占用正式库写事务。最终以原断点为条件，在正式库同一写事务中替换位置、结构与待决集。临时库只作工作副本，不通过重命名覆盖运行中的 WAL 数据库，也不作为恢复来源。
+- 选择独立临时 SQLite 保存演进状态，避免全部待决 XA 同时加载到 PHP。扫描期间不占用正式库写事务。最终以原断点为条件，在正式库同一写事务中更新位置、按需替换结构并合并待决分支。跳转工作库的按需初始化见[第 11.2 节](#seek-cost)。临时库只作工作副本，不通过重命名覆盖运行中的 WAL 数据库，也不作为恢复来源。
 
 目标就是下一组时无需提前消费。若 GTID 位于 C 以前或在 H 以内找不到，返回定位失败，不回退、不转为最新起点。验证见 [S73 至 S75](RFC.md#phase3-cases)。
 
@@ -942,7 +944,8 @@ flowchart TD
     R --> D["EventDecoder 按模式解码"]
     S --> H["BinlogHistory 核对位置和轮转"]
     H --> P["SchemaVerifier 判断结构适用性和采集窗口"]
-    H --> T["SubscriptionSession 演进 C 至 B"]
+    H --> B["GtidBoundary 截取 B 之前的前缀并复核目标至 E"]
+    B --> T["SubscriptionSession 演进 C 至 B"]
     T --> W["CheckpointStore 工作库增量与原子发布"]
     P --> W
 ```
@@ -967,7 +970,7 @@ flowchart TD
     L --> M["发布 E、当前结构及空待决集"]
 ```
 
-GtidLocator 在查找阶段允许用文件头缩小范围。命中后必须在本文件内完成，排除 STOP、轮转、另一 GTID 和错误终点。支持的物理组尾类型为 QUERY、XID、XA_PREPARE。XID、XA_PREPARE 提前出现也必须停止。QUERY 可能是组内 DDL，仍以声明长度为准，不要求解析目标 DDL。未提供长度、目标超出 H 或确实未找到报 INVALID_POSITION。损坏的长度编码报 BinlogException，保留驱动异常作为前因。遇到无法判断的历史 QUERY，由 Bootstrap 将 SchemaException 转为附文件和下一位置的 BootstrapException。
+GtidLocator 在查找阶段允许用文件头缩小范围。命中后必须在本文件内完成，排除 STOP、轮转、另一 GTID 和错误终点。支持的物理组尾类型为 QUERY、XID、XA_PREPARE。XID、XA_PREPARE 提前出现也必须停止。QUERY 可能是组内 DDL，仍以声明长度为准，不要求解析目标 DDL。未提供长度、目标超出 H 或确实未找到报 INVALID_POSITION。损坏的长度编码报 BinlogException，保留驱动异常作为前因。遇到无法判断的历史 QUERY，由 SchemaVerifier 将 SchemaException 转为附文件和下一位置的 BootstrapException。
 
 重置时 E 至 P0 的结构检查与 P0 至 P1 的采集窗口使用不同规则。从 E 直接开始一次有界扫描，必须准确经过 P0 才能切换窗口规则。P1 只作验证，发布时仍用 E。禁止将 H 随新清单向后移动。跳转时，目标之前的确认只写工作库。发布后即使清理失败也不能把已提交的状态报告为失败。锁保留未清理文件的登记，下一次获取锁重试，旧登记未清除时拒绝登记新文件，始终释放锁。
 
@@ -1183,5 +1186,40 @@ flowchart TD
 
 1. **进度和快照。** BinlogPosition 描述物理边界。[CheckpointProgress](src/CheckpointProgress.php) 在确认时冻结新位置、结束时间、最近 GTID、集合文本及地址。SQLite 始终用旧 UUID、文件和位置作更新条件。[StartupSnapshot](src/StartupSnapshot.php) 保存已验证的库表映射和已解析集合。切换起始坐标复用两者，结构演进及 GTID 增量各自使用写时复制的工作对象。GtidProgress 在回调前验证事务边界，在交付成功、无需交付或明确授权跳过后才将该组计入工作集合。任何未确认状态都不回写启动快照。
 2. **启动。** SourceInspector 负责元数据查询和准入，SchemaVerifier 只验证事件和范围。SnapshotBuilder 复用 SchemaSnapshotReader，先验证窗口，再建立起始集合。[Bootstrap](src/Bootstrap.php) 分开处理已有断点、建点、重置与同步结构。拉流入口用 [StreamStart](src/StreamStart.php) 区分断点来源和当前节点。管理操作和只读流不选择候选。
-3. **订阅。** 一次 subscribe 固定配置和注册，SubscriptionRunner 在各次尝试之间保留监控、选源和重试状态。收到停止请求后不再开始下一轮。SubscriptionRetry 识别源端故障并取得决策。SubscriptionSources 只维护地址顺序。候选检查结束、连接下一节点及正式拉流前都观察停止状态。每次尝试有独立的历史和组装状态。GtidHandoff 只需日志历史和停止判定，与常规恢复共用轮转和文件相邻关系判断。只有自动定位的已覆盖前段允许跳跃。
+3. **订阅。** 一次 subscribe 固定配置和注册，SubscriptionRunner 在各次尝试之间保留监控、选源和重试状态。收到停止请求后不再开始下一轮。协议适配层识别传输故障，SubscriptionRetry 取得重连决策。SubscriptionSources 只维护地址顺序。候选检查结束、连接下一节点及正式拉流前都观察停止状态。每次尝试有独立的历史和组装状态。GtidHandoff 只需日志历史和停止判定，与常规恢复共用轮转和文件相邻关系判断。只有自动定位的已覆盖前段允许跳跃。
 4. **存储。** CheckpointStore 独占正式 SQLite 事务。[SchemaStore](src/Storage/SchemaStore.php) 管理表定义、库元数据及增量变化。[SeekWorkspace](src/Storage/SeekWorkspace.php) 管理 ATTACH、继承和合并，正式库在一次事务中核对旧位置并发布。XaStore 在解码块时记录首个不完整镜像，先完成整段校验再报告镜像错误。超过缓存阈值时，先写出此前留在内存的事件，再直接复制触发溢出的块和后续已校验块。回调开始时不持有 SQLite 写事务，事件集合脱离数据库仍能正反向遍历。
+
+<a id="seek-cost"></a>
+
+## 11. 跳转路径与订阅状态的职责
+
+[验收 S210 至 S218](RFC.md#seek-cost-cases)。保持公开 API、正式 SQLite v9、单订阅锁及事务确认时机。
+
+### 11.1 第一批 · 单向读取与 DDL 范围
+
+```mermaid
+flowchart TD
+    A["BinlogScanner 截止于 E"] --> H["BinlogHistory 验证位置和轮转，提供文件归属"]
+    H --> B{"GtidBoundary 已到目标 B？"}
+    B -->|否| D["SchemaDecoder 演进前缀"]
+    D --> T["SubscriptionSession 处理完整事务"]
+    B -->|是| V["复核目标 GTID、长度及组尾 E"]
+    V -->|成功| P["发布 B 和目标之前的状态"]
+    V -->|失败| X["放弃工作库"]
+```
+
+定位仍按原有规则执行。第二条流由历史层先校验，再按文件和位置截取前缀。目标组由同一历史流核对物理连续性，边界对象只复核组身份、长度和终点。前缀迭代完毕才可发布。心跳不能充当物理边界。普通订阅与只读流保持原有迭代行为。
+
+[DdlScope](src/Binlog/DdlScope.php) 只依赖 SchemaContext 和已分类的语句。采集检查与运行时共用默认库、显式库、字符集、跨库及多对象过滤规则。范围检查不需要 Table 或 StartupSnapshot。运行时保留原语句单表属性，再按范围演进，级联外键与 EXCHANGE 对端结构仍在 SubscriptionSchema 检查。
+
+### 11.2 第二批 · 工作库按需写入
+
+工作库继承正式库的起点，独立记录 XA 增量与删除标记。没有相关 DDL 时复用原结构，不读取工作库的全量结构，不改写正式表定义。首次相关 DDL 在自身写事务内从原库复制有序定义，再应用变更。后续 DDL 复用这份结构。以工作库是否已经建立结构表区分未变化与清空全部表。发布仍先核对旧 UUID、文件、位置，按需替换结构，并在同一个正式库事务中合并 XA 和进度。
+
+跳转和订阅共用 XA 分支来源选择、限额、块解码、计数、摘要和镜像验证。仅正式交付需要恢复事件集合。跳转遇到终态只保留结束段，验证后按 XID 清理。准备段仍按原缓存策略保留，缺失授权和零事件准备段分别处理。
+
+### 11.3 第三批 · 连接归因与状态
+
+协议层按异常对象标记实际建连失败，集中维护驱动错误码、异常类型与 I/O 前缀规则。连接、采集和有限扫描不接收重试决策对象。SubscriptionRetry 只在源端访问边界登记故障并解释用户决策，传递原始异常。SubscriptionMonitor 独占阶段、时间、次数、跟踪器和退回落盘位置的更新，暴露只读快照。工作连接不切换主会话状态。不添加错误调用顺序检查。
+
+正式进度由 CheckpointTracker 冻结，或由已验证的 Checkpoint 提取。仅从 Transaction 构造文件模式进度的辅助逻辑放在测试目录。

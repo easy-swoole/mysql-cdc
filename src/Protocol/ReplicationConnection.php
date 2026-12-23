@@ -17,7 +17,6 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
-use EasySwoole\MysqlCdc\SubscriptionRetry;
 use EasySwoole\Mysqli\Protocol\Authenticator;
 use EasySwoole\Mysqli\Protocol\Deadline;
 use EasySwoole\Mysqli\Protocol\PacketStream;
@@ -33,7 +32,7 @@ final class ReplicationConnection
     public function __construct(
         private readonly Config $config,
         public DecodeMode $mode = DecodeMode::FULL,
-        private readonly ?SubscriptionRetry $retry = null,
+        private readonly ?TransportFailure $transport = null,
         private readonly ?\Closure $stopping = null,
     ) {
         $this->stream = new PacketStream();
@@ -69,7 +68,7 @@ final class ReplicationConnection
     ): \Generator {
         $timeout = $this->config->getTimeout();
         try {
-            SubscriptionRetry::connect($this->retry, $this->connect(...));
+            TransportFailure::connect($this->transport, $this->connect(...));
             // 心跳周期使用纳秒，读取超时按每个完整报文分别计算。
             $heartbeat = (int) (min($timeout / 2, $maxHeartbeat) * 1_000_000_000);
             $sql = "SET @master_binlog_checksum = @@global.binlog_checksum, @master_heartbeat_period = {$heartbeat}";

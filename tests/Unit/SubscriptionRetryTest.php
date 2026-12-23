@@ -15,10 +15,11 @@ use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\SubscriptionRetry;
-use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use EasySwoole\Mysqli\Exception\ProtocolException;
@@ -33,6 +34,7 @@ use function Swoole\Coroutine\run;
 
 final class SubscriptionRetryTest extends SubscriptionTestCase
 {
+    private TransportFailure $transport;
     private SubscriptionRetry $retry;
     private SubscriptionMonitor $monitor;
 
@@ -40,7 +42,8 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     {
         parent::setUp();
         $this->monitor = new SubscriptionMonitor();
-        $this->retry = new SubscriptionRetry($this->monitor);
+        $this->transport = new TransportFailure($this->monitor->connecting(...));
+        $this->retry = new SubscriptionRetry($this->monitor, $this->transport);
     }
 
     private function retry(Throwable $error, callable $callback): bool
@@ -146,11 +149,79 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     private function connectFailure(Throwable $cause, bool $worker = false): BootstrapException
     {
         try {
-            SubscriptionRetry::connect($this->retry, static fn() => throw $cause, $worker);
+            TransportFailure::connect($this->transport, static fn() => throw $cause, $worker);
             self::fail();
         } catch (MySqlException $error) {
             return new BootstrapException('启动失败', 0, $error);
         }
+    }
+
+    /** S217。相同错误码和文案按异常对象归因，子连接不改变主连接阶段。 */
+    public function testWorkerConnectAndPrimaryQueryAreClassifiedIndependently(): void
+    {
+        $this->monitor->subscribing();
+        $cause = new MySqlException('full', 1040);
+        try {
+            TransportFailure::connect($this->transport, function () use ($cause): void {
+                self::assertSame(SubscriptionStatus::SUBSCRIBING, $this->monitor->snapshot()->getStatus());
+                throw $cause;
+            }, worker: true);
+            self::fail();
+        } catch (MySqlException $error) {
+            $wrapped = new BootstrapException('采集失败', 0, $error);
+        }
+        $this->assertUnrecognized($this->interrupt(new MySqlException('full', 1040)));
+        self::assertTrue($this->retry($this->interrupt($wrapped), static function (DisconnectEvent $event) use ($cause, $wrapped): bool {
+            self::assertSame($wrapped, $event->getException());
+            self::assertSame($cause, $event->getException()->getPrevious());
+            self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
+            self::assertSame(1, $event->getAttempts());
+            return true;
+        }));
+    }
+
+    /** S218。回调中的位置不含当前事务，重连等待期间仅暴露已落盘进度。 */
+    public function testMonitorDropsPendingPositionsBeforeRetryDecision(): void
+    {
+        $create = $this->query(str_pad('CREATE TABLE t (id INT)', 500 - $this->position - 37));
+        $this->session->run($this->initial, [$create], $this->store, null);
+        $base = $this->store->load();
+        self::assertSame(500, $base->position);
+        $this->monitor->restored($base);
+        $session = new SubscriptionSession(batchSize: 3, intervalMs: 60000, monitor: $this->monitor);
+        $stream = (function () {
+            foreach ([1, 2] as $id) {
+                yield $this->query('BEGIN');
+                yield from $this->insert('t', $id);
+                yield $this->query('COMMIT');
+            }
+            throw new TimeoutException('read');
+        })();
+        $seen = [];
+        try {
+            $session->run($base, $this->retry->watch($stream), $this->store, function () use (&$seen): void {
+                $seen[] = $this->monitor->snapshot();
+            });
+            self::fail('必须遇到传输中断');
+        } catch (TimeoutException $error) {
+            self::assertTrue($this->retry($error, function (): bool {
+                $state = $this->monitor->snapshot();
+                self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
+                self::assertSame(500, $state->getProcessedPosition()->position);
+                self::assertSame(500, $state->getDurablePosition()->position);
+                self::assertSame(0, $state->getPendingTransactionCount());
+                return true;
+            }));
+        }
+        self::assertCount(2, $seen);
+        self::assertSame(500, $seen[0]->getProcessedPosition()->position);
+        self::assertSame(SubscriptionStatus::PROCESSING, $seen[1]->getStatus());
+        self::assertSame(661, $seen[1]->getProcessedPosition()->position);
+        self::assertSame(500, $seen[1]->getDurablePosition()->position);
+        self::assertSame(1, $seen[1]->getPendingTransactionCount());
+        self::assertSame(1, $this->monitor->snapshot()->getReconnectCount());
+        self::assertSame(SubscriptionStatus::STOPPING, $this->monitor->snapshot(true)->getStatus());
+        self::assertEquals($base, $this->store->load());
     }
 
     public function testDisconnectClassificationUsesOperationNotMessage(): void
@@ -193,7 +264,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     {
         $cause = new RuntimeException('handshake', $code);
         try {
-            SubscriptionRetry::connect($this->retry, static fn() => throw $cause);
+            TransportFailure::connect($this->transport, static fn() => throw $cause);
             self::fail();
         } catch (RuntimeException $error) {
             self::assertSame($cause, $error);
@@ -328,7 +399,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
 
     public function testConnectionAndHeartbeatState(): void
     {
-        SubscriptionRetry::connect($this->retry, function (): void {
+        TransportFailure::connect($this->transport, function (): void {
             self::assertSame(SubscriptionStatus::CONNECTING, $this->monitor->snapshot()->getStatus());
         });
         self::assertSame(SubscriptionStatus::INITIALIZING, $this->monitor->snapshot()->getStatus());

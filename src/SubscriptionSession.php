@@ -4,8 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -57,7 +58,7 @@ final class SubscriptionSession
      */
     public function run(
         Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa = null,
-        ?Checkpoint $durable = null, ?array $address = null,
+        ?Checkpoint $durable = null, ?array $address = null, ?GtidBoundary $target = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
@@ -65,11 +66,11 @@ final class SubscriptionSession
         if ($this->stopping) {
             return $tracker;
         }
-        if ($this->monitor !== null) {
-            $this->monitor->tracker = $tracker;
-        }
+        $this->monitor?->track($tracker);
         $history = $this->history;
-        $stream = $history->track($checkpoint, $events);
+        $stream = $target === null
+            ? $history->track($checkpoint, $events)
+            : $target->before($history->byFile($checkpoint, $events));
         $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->tables, $this->excludeTables);
         $items = $decoder->stream($stream, $this->allowPartialRowImages, $this->limits, $this->buffer, $store->isStaging());
         foreach ($items as $item) {
@@ -90,15 +91,10 @@ final class SubscriptionSession
                 $tracker->flushIfDue();
                 continue;
             }
-            if ($this->monitor !== null) {
-                $this->monitor->status = SubscriptionStatus::PROCESSING;
-            }
+            $this->monitor?->processing();
             $delivered = $this->deliver($item, $store, $callback, $onMissingXa);
             $tracker->record($delivered ?? $item, $delivered === null);
-            if ($this->monitor !== null) {
-                $this->monitor->transactionTime = time();
-                $this->monitor->status = SubscriptionStatus::SUBSCRIBING;
-            }
+            $this->monitor?->processed();
             unset($delivered, $item);
             if ($this->stopping) {
                 break;
