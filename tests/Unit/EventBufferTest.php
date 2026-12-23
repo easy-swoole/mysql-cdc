@@ -115,9 +115,9 @@ final class EventBufferTest extends SubscriptionTestCase
             self::assertSame($i, $events[$i]->getAfter()['id']);
             $start = (new \ReflectionProperty($file, 'start'))->getValue($file);
             if ($start !== $last) {
-                fseek($handle, $start + 8);
+                fseek($handle, $start + 16);
                 $byte = fread($handle, 1);
-                fseek($handle, $start + 8);
+                fseek($handle, $start + 16);
                 fwrite($handle, $byte ^ "\xff");
                 $last = $start;
             }
@@ -274,5 +274,51 @@ final class EventBufferTest extends SubscriptionTestCase
         self::assertSame('b', fread($second, 1));
         fclose($second);
         self::assertSame(['.', '..', 'other'], scandir($this->directory));
+    }
+
+    #[TestWith(['COMMIT'])]
+    #[TestWith(['ROLLBACK'])]
+    #[TestWith(['XID'])]
+    public function testIdleStreamReleasesCompletedCollection(string $end): void
+    {
+        $reference = null;
+        $stream = (function () use ($end, &$reference) {
+            yield $this->query('CREATE TABLE t (id INT)');
+            yield $this->query('BEGIN');
+            yield from $this->insert('t', 7);
+            yield $end === 'XID' ? $this->nextEvent(EventType::XID, pack('P', 1)) : $this->query($end);
+            self::assertInstanceOf(\WeakReference::class, $reference);
+            self::assertNull($reference->get());
+            yield self::event(EventType::HEARTBEAT, self::FILE, $this->position);
+        })();
+        $this->session()->run($this->initial, $stream, $this->store, static function (Transaction $tx) use (&$reference) {
+            if (!$tx->isDdl()) {
+                self::assertTrue($tx->getEvents()->isFileBacked());
+                $reference = \WeakReference::create($tx->getEvents());
+            }
+        });
+    }
+
+    public function testStopDuringAssemblyFlushesOnlyPreviousCompleteGroup(): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $base = $this->store->load();
+        $session = new SubscriptionSession(batchSize: 10, buffer: new BufferOptions(1, $this->directory));
+        $first = $this->input();
+        $confirmed = $this->position;
+        $stream = (function () use ($session, $first) {
+            yield from $first;
+            yield $this->query('BEGIN');
+            yield from $this->insert('t', 7);
+            $session->stop();
+            yield self::event(EventType::HEARTBEAT, self::FILE, $this->position);
+            self::fail('停止后不得继续读取');
+        })();
+        $seen = [];
+        $session->run($base, $stream, $this->store, static function (Transaction $tx) use (&$seen) {
+            $seen[] = $tx->getEndPosition();
+        });
+        self::assertSame([$confirmed], $seen);
+        self::assertSame($confirmed, $this->store->load()->position);
     }
 }

@@ -4,18 +4,19 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\DdlOperation;
 use EasySwoole\MysqlCdc\DdlOperationType as Type;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
-use EasySwoole\MysqlCdc\Schema\Statement\{AlterDatabase, AlterTable, CreateDatabase, CreateTable, DdlStatement,
+use EasySwoole\MysqlCdc\Schema\Statement\{AlterDatabase, AlterTable, CreateDatabase, CreateTable,
     DropDatabase, DropTable, RenameTable, TruncateTable};
 
 /** @internal 订阅范围已裁剪，操作对象不保留解析器节点。 */
 final class DdlOperations
 {
     /** @return list<DdlOperation> */
-    public static function from(DdlStatement $ddl, SchemaContext $context): array
+    public static function from(DdlStatementInterface $ddl, SchemaContext $context): array
     {
         $db = $context->normalize($context->database);
         $name = $context->normalize(...);

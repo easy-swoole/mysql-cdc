@@ -16,7 +16,7 @@ use PDO;
 /** @internal 分支头、块和断点的写入由 CheckpointStore 的同一事务保护。 */
 final class XaStore
 {
-    private const VERSION = 3;
+    private const VERSION = 4;
     // 版本、准备时间、行数、块数、总字节数、分支摘要。
     private const HEADER_SIZE = 21 + 32;
 
@@ -138,6 +138,7 @@ final class XaStore
         $bytes = self::HEADER_SIZE;
         $sequence = $count = 0;
         $partial = null;
+        $sourceSql = null;
         while ($row = $read->fetch(PDO::FETCH_ASSOC)) {
             if ($row['sequence'] !== $sequence++ || $sequence > $info['chunk_count']) {
                 throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块序号不连续：{$xid}");
@@ -145,7 +146,8 @@ final class XaStore
             $bytes += strlen($row['payload']);
             hash_update($hash, $row['payload']);
             try {
-                $decoded = EventCodec::decode($row['payload']);
+                $decoded = EventCodec::decode($row['payload'], previous: $sourceSql);
+                $sourceSql = $decoded[array_key_last($decoded)]->source();
             } catch (\Throwable $error) {
                 throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块解码失败：{$xid}", $error);
             }

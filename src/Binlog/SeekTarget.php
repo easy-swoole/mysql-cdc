@@ -40,11 +40,12 @@ final class SeekTarget
         return new self($at->file, $at->position, (int) $logs[$i]['File_size'], null, $from->gtidSet === null);
     }
 
-    /** 只交出目标以前的物理事件。目标组不参与结构和集合演进。 */
-    public function before(iterable $events): \Generator
+    /** 以可空文件头位置为迭代键，只交出目标以前的物理事件。目标组不参与结构和集合演进。 */
+    public function before(BinlogHistory $history, Checkpoint $from, iterable $events): \Generator
     {
         $group = null;
-        foreach ($events as $file => $event) {
+        foreach ($history->verified($from, $events) as $boundary => $event) {
+            $file = $history->file;
             if ($event->type->isHeartbeat()) {
                 continue;
             }
@@ -58,10 +59,11 @@ final class SeekTarget
                 continue;
             }
             if ($file !== $this->file || $event->nextPosition <= $this->start) {
-                yield $event;
+                yield $boundary => $event;
+                unset($event);
                 continue;
             }
-            $named = $event->type === EventType::GTID || $event->type === EventType::GTID_TAGGED;
+            $named = $event->type->isNamedGtid();
             if ($this->expected !== null && (!$named || !$this->expected->matches($event->data)
                 || $event->data->transactionLength() !== $this->limit - $this->start
                 || $event->startPosition() !== $this->start)) {

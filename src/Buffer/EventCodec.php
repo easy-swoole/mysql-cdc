@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Buffer;
 
+use EasySwoole\MysqlCdc\Binlog\Data\RowsQuery;
 use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
@@ -11,16 +12,16 @@ use EasySwoole\MysqlCdc\Schema\Table;
 use Generator;
 use UnexpectedValueException;
 
-/** @internal 临时文件与 XA 共用的独立事件块。块内共享历史表定义和来源 SQL。 */
+/** @internal 临时文件与 XA 共用事件块。历史表定义在块内复用，来源只允许延续上一块末尾的语句。 */
 final class EventCodec
 {
     public const BLOCK_BYTES = 262144;
 
     /** 估算 PHP 事件及镜像开销，连续行共享同一条来源语句。 */
-    public static function estimate(Event $event, ?string $lastSql): int
+    public static function estimate(Event $event, ?RowsQuery $last): int
     {
-        $sql = $event->getSql();
-        $bytes = 256 + ($sql !== null && $sql !== $lastSql ? strlen($sql) : 0);
+        $source = $event->source();
+        $bytes = 256 + ($source !== null && $source !== $last ? strlen($source->sql) : 0);
         foreach ([$event->getBefore(), $event->getAfter()] as $image) {
             if ($image !== null) {
                 $bytes += 128 + count($image) * 64;
@@ -34,25 +35,33 @@ final class EventCodec
         return $bytes;
     }
 
-    /** @param list<Event> $events @return Generator<int,string> */
-    public static function blocks(array $events): Generator
+    /** @param list<Event> $events @return Generator<int,list<Event>> */
+    public static function groups(array $events, ?RowsQuery $last = null): Generator
     {
         $rows = [];
         $bytes = 0;
-        $last = null;
         foreach ($events as $event) {
             $bytes += self::estimate($event, $last);
             $rows[] = $event;
-            $last = $event->getSql();
+            $last = $event->source();
             if ($bytes >= self::BLOCK_BYTES) {
-                yield self::encode($rows);
+                yield $rows;
                 $rows = [];
                 $bytes = 0;
-                $last = null;
             }
         }
         if ($rows) {
-            yield self::encode($rows);
+            yield $rows;
+        }
+    }
+
+    /** @param list<Event> $events @return Generator<int,string> */
+    public static function blocks(array $events): Generator
+    {
+        $previous = null;
+        foreach (self::groups($events) as $rows) {
+            yield self::encode($rows, $previous);
+            $previous = $rows[array_key_last($rows)]->source();
         }
     }
 
@@ -91,12 +100,15 @@ final class EventCodec
     }
 
     /** @param list<Event> $events */
-    public static function encode(array $events): string
+    public static function encode(array $events, ?RowsQuery $previous = null): string
     {
-        $tables = $floats = $rows = $sqlIds = $statements = [];
+        $tables = $floats = $rows = $statements = [];
+        $last = null;
+        $sqlId = null;
         foreach ($events as $event) {
             if ($event->getType() === EventType::DDL) {
                 // DDL 始终由事务持有，文件中只放位置引用。XA 不接受 DDL。
+                $last = $sqlId = null;
                 $rows[] = spl_object_id($event);
                 continue;
             }
@@ -104,15 +116,24 @@ final class EventCodec
             $id = spl_object_id($schema);
             $tables[$id] ??= SnapshotCodec::encodeTable($schema);
             $columns = $floats[$id] ??= self::floatingColumns($schema);
-            $sql = $event->getSql();
-            if ($sql !== null && !isset($sqlIds[$sql])) {
-                $sqlIds[$sql] = count($statements);
-                $statements[] = $sql;
+            $source = $event->source();
+            if ($source !== $last) {
+                $last = $source;
+                $sqlId = null;
+                if ($source !== null) {
+                    // -1 只允许出现在块首的连续行。其余语句各自保存一次原文。
+                    if (!$rows && $source === $previous) {
+                        $sqlId = -1;
+                    } else {
+                        $sqlId = count($statements);
+                        $statements[] = $source->sql;
+                    }
+                }
             }
             $rows[] = [$event->getType()->value, $event->getDatabase(), $event->getTable(), $id,
                 self::convertFloats($event->getBefore(), $columns, true),
                 self::convertFloats($event->getAfter(), $columns, true), $event->getTimestamp(),
-                $sql === null ? null : $sqlIds[$sql]];
+                $sqlId];
         }
         $body = serialize([$tables, $statements, $rows]);
         return hash('sha256', $body, true) . $body;
@@ -127,8 +148,7 @@ final class EventCodec
         return $body;
     }
 
-    /** @return list<Event> */
-    public static function decode(string $block, array $ddl = []): array
+    private static function unpack(string $block): array
     {
         $body = self::verifiedBody($block);
         $data = @unserialize($body, ['allowed_classes' => false]);
@@ -136,11 +156,37 @@ final class EventCodec
             || !is_array($data[0]) || !array_is_list($data[1]) || !$data[2] || !array_is_list($data[2])) {
             throw new UnexpectedValueException('无效事件块');
         }
-        [$tables, $sql, $rows] = $data;
-        unset($data, $body);
+        return $data;
+    }
+
+    /** 文件倒序或跳读时直接读取来源块，不解码其中的行。 */
+    public static function lastSource(string $block): RowsQuery
+    {
+        [, $sql, $rows] = self::unpack($block);
+        $id = $rows[array_key_last($rows)][7] ?? null;
+        if (!is_int($id) || !is_string($sql[$id] ?? null)) {
+            throw new UnexpectedValueException('找不到来源语句');
+        }
+        return new RowsQuery($sql[$id]);
+    }
+
+    /** @return list<Event> */
+    public static function decode(string $block, array $ddl = [], ?RowsQuery $previous = null): array
+    {
+        [$tables, $sql, $rows] = self::unpack($block);
+        foreach ($sql as $id => $text) {
+            if (!is_string($text)) {
+                throw new UnexpectedValueException('来源 SQL 类型错误');
+            }
+            $sql[$id] = new RowsQuery($text);
+        }
+        if ($previous !== null) {
+            $sql[-1] = $previous;
+        }
         $schemas = $floats = [];
         foreach ($rows as $i => $row) {
             if (is_int($row) && isset($ddl[$row])) {
+                unset($sql[-1]);
                 $rows[$i] = $ddl[$row];
                 continue;
             }
@@ -152,8 +198,11 @@ final class EventCodec
             if (!isset($tables[$id]) || $kind === EventType::DDL
                 || ($kind === EventType::INSERT ? $before !== null : !is_array($before))
                 || ($kind === EventType::DELETE ? $after !== null : !is_array($after))
-                || ($sqlId !== null && (!is_int($sqlId) || !is_string($sql[$sqlId] ?? null)))) {
+                || ($sqlId !== null && (!is_int($sqlId) || !isset($sql[$sqlId])))) {
                 throw new UnexpectedValueException('行镜像、表结构或 SQL 引用无效');
+            }
+            if ($sqlId !== -1) {
+                unset($sql[-1]);
             }
             $schemas[$id] ??= SnapshotCodec::decodeTable(...$tables[$id]);
             $columns = $floats[$id] ??= self::floatingColumns($schemas[$id]);

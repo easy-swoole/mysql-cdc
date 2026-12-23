@@ -88,4 +88,20 @@ final class PartialJsonTest extends TestCase
         $this->expectException(BinlogException::class);
         self::decode($old . $bytes);
     }
+
+    public function testMixedDocumentsDeferOnlyTheBeforeImageAndResetEveryRow(): void
+    {
+        $array = self::bytes(self::ARRAY_13);
+        $jsonNull = self::bytes("\4\0");
+        $remove = self::bytes(self::op(2, '$[0]'));
+        $rows = self::decode("\3\3\0" . $array . $array . "\1\2\0" . $jsonNull . $remove
+            . "\2" . $array . "\1\1\2" . $remove
+            . "\0" . $jsonNull . $array . "\0\1" . $array, 2);
+        self::assertSame(['[1,3]', '[1,3]'], $rows[0]->before);
+        self::assertSame(['null', '[3]'], $rows[0]->after);
+        self::assertSame(['[1,3]', null], $rows[1]->before);
+        self::assertSame(['[3]', null], $rows[1]->after);
+        self::assertSame(['null', '[1,3]'], $rows[2]->before);
+        self::assertSame([null, '[1,3]'], $rows[2]->after);
+    }
 }

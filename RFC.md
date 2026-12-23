@@ -2,7 +2,7 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-> **开发版使用 v9 断点，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v9 验证记录](#v9-results)。
+> **开发版使用 v9 断点和 v4 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v9 验证记录](#v9-results)。
 
 [三阶段实现](#roadmap) · [支持范围](#scope) · [启动与清空](#startup) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [GTID Set 与主备切换](#failover) · [切换验收](#failover-cases) · [表匹配和扩展事件](#extended) · [兼容性验证入口](#compatibility-cli) · [SQLite 空间回收](#vacuum) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [事务时间与指标](#metrics) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
 
@@ -495,7 +495,8 @@ $config->setTransactionBufferBytes(8 * 1024 * 1024);
 - XA 的交付范围在准备时确定。过滤后零行仍持久化准备记录。重启变更规则后旧分支按准备时的结果交付，即使该表已被排除。不会补回以前未收集的行。新规则从实际重读的断点生效，可能改变未落盘批次的重放结果。
 - `tempDir` 留空或默认使用 `sys_get_temp_dir()`，使用已存在的本地可写目录。`transactionBufferBytes` 为正整数，默认 8 MiB，按事件估算开销决定何时转入临时文件。它与两个硬限制独立，不能限制单包、单行、单块、结构或应用持有对象的峰值。临时文件只在溢出时创建，读写失败抛 `TransactionBufferException`，不重连、不确认失败事务。文件由事件集合持有，释放最后引用后回收，不能用于恢复。
 - 业务始终按完整事务同步回调。`getEvents()` 和 `toBackEvents()` 返回只读 `EventCollection`，支持重复 foreach、count、从 0 开始的下标读取。文件集合推荐顺序遍历。连续递增或递减的下标访问按块推进，任意跳读最坏仍需扫描整个集合。`hasEvents()` 和 `getEventCount()` 无需解码。需要 PHP 数组时显式 `iterator_to_array($events)`，其内存由调用方承担。
-- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点使用 v9，XA 保持 v3，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
+- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点使用 v9，XA 使用 v4，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
+- 同一语句跨表、跨行块复用一次来源 SQL，独立语句即使文本相同也分别计入缓存。未记录 ROWS_QUERY 时行事件 getSql() 为 null。确认后由用户保留的集合仍可访问。[语句和文件生命周期](#lifecycle-cases)覆盖过滤、逆向读取及 XA 恢复。
 - 普通事务的临时文件块和 SQLite 中的 XA 事件块均不压缩，不提供分块压缩开关。保留块校验和 XA 分支完整性校验。MySQL 网络协议压缩独立配置。
 - 调用方负责临时目录和 SQLite 所在磁盘的容量规划、待决分支等待时长统计与告警。组件不按超时删除分支。空间耗尽时报告写入错误，保留最后成功提交的断点。资源占用与满盘恢复按 [V02 至 V04](#capacity) 验收。
 
@@ -745,6 +746,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S248 至 S259](#lifecycle-cases) | [单元与本地样本](#lifecycle-results)覆盖物理边界、资源释放、语句共享与交付 | [生命周期设计](design.md#lifecycle) |
 | [S236 至 S247](#extended-cases) | [单元与双版本实测](#extended-results) | [过滤、定位、事务压缩、JSON 与兼容性](design.md#extended-design) |
 | [S227 至 S235](#metrics-cases) | [单元测试与报文回放](#metrics-results) | [事务元数据、延迟和订阅计数](design.md#metrics-design) |
 | [S219 至 S226](#access-cases) | [单元、双版本集成和读取耗时](#access-results) | [访问成本、消费模式与模块分工](design.md#access-design) |
@@ -1111,7 +1113,7 @@ INSERT INTO bits VALUES (1,1,3);
 
 - JSON DOUBLE 必须生成合法数字，读回后与解码出的双精度数逐位一致。`1.0`、`-0.0` 保留浮点形式，JSON 整数和定点数沿用原有表示。非有限值停止解码。
 - 普通事务与两阶段 XA 对相同 FLOAT、DOUBLE 镜像给出相同的 PHP float。按 IEEE 754 字节比较正负零、极小值和高精度小数。仅要求保留源端实际存入的精度。前后镜像分别校验，SQL NULL 及缺列保持原样。
-- XA 载荷使用当前格式 v3。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
+- XA 载荷使用当前格式 v4。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
 
 #### S48　字段宽度与位图边界
 
@@ -2023,7 +2025,7 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 
 ### 访问成本、消费模式与模块分工 · S219 至 S226
 
-设计见[第 12 节](design.md#access-design)。公开订阅接口、事务语义、SQLite v9 和 XA v3 均不变。
+设计见[第 12 节](design.md#access-design)。公开订阅接口、事务语义和 SQLite v9 保持不变。XA 载荷版本见[缓存契约](#buffers)。
 
 #### S219　连续下标读取
 
@@ -2055,7 +2057,7 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 
 #### S226　模块迁移回归
 
-公开入口和回调参数的命名空间不变。迁移后从空进程按 PSR-4 加载，单元测试及文档链接检查通过。核对无旧内部类引用，直接恢复、跳转、主备切换和断线重连沿用原场景。
+公开入口和回调参数的命名空间不变。按[目录约定](design.md#access-design)从 AbstractInterface 加载 EventDataInterface 和 DdlStatementInterface。回放日志时有内容的事件体实现前者，DdlParser 返回的语句实现后者，单表判断保持原有结果。迁移后从空进程按 PSR-4 加载，单元测试及文档链接检查通过。核对无旧内部类引用，直接恢复、跳转、主备切换和断线重连沿用原场景。
 
 <a id="metrics-cases"></a>
 
@@ -2116,9 +2118,57 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | S246 在线改表 | 复制旧行到影子表、交换表名、删除旧表。精确订阅原名时不交付影子表历史行，切换后新行按新增列解码。全表模式可见复制行。分别在交换前后重启 |
 | S247 工具验证 | 分别执行 gh-ost 和 pt-online-schema-change。工具退出成功、最终字典一致、交换后标记行只交付一次才算通过。缺少工具时单独列出跳过项 |
 
+<a id="lifecycle-cases"></a>
+
+### 消费顺序、缓存与交付 · S248 至 S259
+
+[生命周期设计](design.md#lifecycle)适用于订阅和跳转。保留 events() 的物理流、rows() 的具名行流和原有同步回调。检查失败不确认失败组。时间、字节和恢复位置统一取物理日志。
+
+| 场景 | 输入和应观察到的结果 |
+|---|---|
+| S248 轮转 | 新文件格式描述止于 126。心跳期间无新边界。集合止于 157 则校验通过才发布 157。无集合而下一条是 GTID 时发布 126，组头仍处理一次。集合缺失必要 GTID 时保留旧文件 |
+| S249 物理限额 | GTID 加载荷共 N 字节。上限 N 时允许展开，N−1 时在解压前报 TransactionLimitException，即使算法不可用。无回调、无写入。普通和匿名组、跳转沿用同一口径 |
+| S250 事件归类 | 普通与带标签 GTID 均有标识，匿名只有组头。PARTIAL_UPDATE_ROWS 属于更新，未知类型不得自动进入采集白名单。压缩帧尾校验失败不发布内部终态 |
+| S251 空闲释放 | 文件阈值 1 字节，分别用 XID、QUERY COMMIT 和 ROLLBACK 结束。回调未保留集合时，下一次请求输入前弱引用失效。显式保留时跨心跳仍可读。上一行大字段不进入下次等待 |
+| S252 语句范围 | 同一 ROWS_QUERY 覆盖两张表、多次 ROWS，末条被过滤且带 STMT_END_F。下一语句无来源 SQL，复用表 ID 时只用新映射，遗漏新映射应失败 |
+| S253 来源共享 | 100 行、5,000 行分别共享 300 KiB 来源 SQL，覆盖 16 KiB 和默认缓存预算。编码流中完整 SQL 每语句恰好一次，每行 getSql() 原文一致。两条文本相同的独立语句分别计费 |
+| S254 文件访问 | 跨块语句末行开始倒序、跳读首尾、与正向交错，SQL 和行号一致。原始 SQL 损坏时未缓存读取失败，沿用 S219、S220。无 SQL 的块维持原有读写语义 |
+| S255 XA 恢复 | 多块共享来源，准备后重开 SQLite。分别恢复到内存和文件，切换介质时跨块引用仍有效。终态删除记录后集合仍可读。缺少来源、损坏、版本不匹配按 INVALID_XA 处理，不触发缺失分支决策 |
+| S256 元数据 | XA 准备与结束使用不同 GTID、位点及时钟。恢复仅补入准备 GTID 和行，文件、时间、序号、依赖和跨度来自终态 |
+| S257 交付 | 准备段不回调。零行准备段在终态正常删除，已授权跳过的缺失终态只推进进度。回调抛错保留原分支和断点。跳转不发业务回调 |
+| S258 局部 JSON | 同一事件交替完整替换、局部差异和 SQL NULL。只有差异列需要旧文档树。旧值和新值保留精度，后一行不得复用上一行的变化 |
+| S259 正常停止与异常 | 回调请求停止时确认当前完整事务，组装中停止只刷新此前完整组。解码或回调异常不补写待确认批次。沿用 S125、S126、S207、S222 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+### 接口目录与命名验证
+
+[S226](#access-cases) 接口迁移后，独立 PHP 进程按 PSR-4 加载 src 下全部 173 个类型，核对声明名称和实际路径。10 个事件体实现 EventDataInterface，9 个语句类实现 DdlStatementInterface。[日志回放](tests/Unit/BinlogStreamTest.php)和 [DDL 解析](tests/Unit/Schema/DdlParserTest.php)新增接口断言。完整单元测试通过 3,025 项，共 17,520 个断言。
+
+<a id="lifecycle-results"></a>
+
+### 消费生命周期与 XA v4 验证
+
+基于 22462a1 的重构工作区，PHP 8.5.11、PHPUnit 10.5.67。运行 `vendor/bin/phpunit --testsuite unit`，3,025 项通过，17,505 个断言。未加载 ext-zstd，覆盖原样载荷、缺少扩展和超限优先级。本轮未运行 Docker、真实 ZSTD 解压或大规模故障验证。下方以往版本的实机结果不计入本次重构。
+
+- S248 至 S251、S259。[连续性](tests/Unit/ContinuityTest.php)、[压缩组](tests/Unit/TransactionPayloadTest.php)、[事件缓存](tests/Unit/EventBufferTest.php)和[批次确认](tests/Unit/CheckpointBatchTest.php)核对文件头、限额、释放和停止顺序。另在本地串行回放 1 字节、4 MiB、1 字节 MEDIUMBLOB，文件阈值 1 字节，回调读取字段后不保留集合。每次 XID 后请求下一事件时 `memory_get_usage()` 均为 4,605,832 字节。绝对值仅作本次采样记录。
+- S252 至 S255。[语句上下文](tests/Unit/StatementContextTest.php)覆盖跨块、过滤末行、倒序及中途转文件。[XA 分块](tests/Unit/XaChunkTest.php)和[报文](tests/Unit/XaTest.php)核对错误、版本和删除时机。
+- S256 至 S258。[事务元数据](tests/Unit/TransactionMetadataTest.php)验证准备段与终态使用不同 GTID 和提交时间。[XA 分块](tests/Unit/XaChunkTest.php)核对授权缺失和空分支。[局部 JSON](tests/Unit/PartialJsonTest.php)逐行交替差异列、完整文档与两种 null。
+
+以下本地样本每笔共享一条 300 KiB 来源 SQL，单个 INT 列，按指定阈值构造集合，再将事件块顺序解码至默认 8 MiB 的新缓冲区。记录块总字节和恢复集合保留时 PHP 内存增量，不含 SQLite、文件外层和下游。未测峰值或吞吐。
+
+| 行数 | 构造时缓存阈值 | 块数 | 编码字节 | 恢复内存增量（字节） |
+|---:|---:|---:|---:|---:|
+| 100 | 1 字节 | 100 | 360,105 | 485,584 |
+| 100 | 16 KiB | 4 | 320,145 | 389,584 |
+| 100 | 8 MiB | 2 | 319,329 | 379,392 |
+| 5,000 | 1 字节 | 5,000 | 2,961,105 | 8,868,944 |
+| 5,000 | 16 KiB | 137 | 937,014 | 3,751,992 |
+| 5,000 | 8 MiB | 10 | 889,301 | 3,616,800 |
+
+强制每行一个块时，每块仍各自恢复表结构和 PHP 对象。最后一列最高约 8.46 MiB，事件估算仍在 8 MiB 以内，因此恢复时没有转文件。容量规划须计入这些额外开销。软阈值不能作为进程内存上限。
 
 <a id="extended-results"></a>
 
@@ -2473,7 +2523,7 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 6. 待决问题
 
-XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。恢复策略已确定为[直接续读](#direct-resume)。[事务分块](#buffers)和[手动回收 SQLite 空间](#vacuum)均已定案。轮转确认信号保留为独立待决项。当前沿用同步逐事件消费，若引入预读，须先解决文件归属与文件头确认的传递问题，保持 S131 至 S134 的确认顺序。组复制期间的特殊事件按 [S186 至 S191](#special-event-cases) 和 [V06](#special-event-workload) 验证，验证进度见[状态表](#verification)。
+XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。恢复策略已确定为[直接续读](#direct-resume)。[事务分块](#buffers)和[手动回收 SQLite 空间](#vacuum)均已定案。轮转按[单事件确认规则](#lifecycle-cases)处理。组复制期间的特殊事件按 [S186 至 S191](#special-event-cases) 和 [V06](#special-event-workload) 验证，验证进度见[状态表](#verification)。
 
 ### 已确定的支持边界
 

@@ -9,6 +9,8 @@ use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\SeekTarget;
 use EasySwoole\MysqlCdc\Binlog\TableFilter;
+use EasySwoole\MysqlCdc\Binlog\TransactionAssembler;
+use EasySwoole\MysqlCdc\Binlog\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Buffer\EventBuffer;
@@ -78,64 +80,95 @@ final class SubscriptionSession
         $this->monitor?->track($tracker);
         $history = $this->history;
         $stream = $target === null
-            ? $history->track($checkpoint, $events)
-            : $target->before($history->byFile($checkpoint, $events));
+            ? $history->verified($checkpoint, $events)
+            : $target->before($history, $checkpoint, $events);
         $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->filter);
-        $items = $decoder->stream($stream, $this->allowPartialRowImages, $this->limits, $this->buffer,
-            collectOrdinaryRows: $this->mode === ConsumptionMode::SUBSCRIBE);
-        foreach ($items as $item) {
+        $assembler = new TransactionAssembler($checkpoint->serverUuid, $this->limits, $this->buffer,
+            $this->mode === ConsumptionMode::SUBSCRIBE);
+        $payload = new TransactionPayload();
+        foreach ($stream as $boundary => $physical) {
             if ($this->stopping) {
                 break;
             }
-            $tracker->observe($item);
-            if ($history->file !== $tracker->file()) {
-                if ($history->headerEnd === null) {
-                    // 尚未确认新文件头，只能刷新已冻结的旧文件边界。
-                    $tracker->flushIfDue();
-                    continue;
-                }
-                $tracker->rotate($history->file, $history->headerEnd);
-                // 没有 PREVIOUS_GTIDS 时，仍须处理紧随格式描述的第一笔事务。
+            $this->limits?->checkPhysical($physical, $boundary?->file ?? $tracker->file(),
+                $assembler->startPosition(), $assembler->gtid());
+            $tracker->observe($physical);
+            if ($boundary !== null) {
+                $tracker->rotate($boundary->file, $boundary->position);
             }
-            if (!$item instanceof Transaction) {
+            $inner = $payload->accept($physical);
+            if ($inner === null) {
+                $tx = $decoder->accept($physical, $assembler, $this->allowPartialRowImages);
+            } else {
+                foreach ($inner as $event) {
+                    if ($this->stopping) {
+                        break 2;
+                    }
+                    $tx = $decoder->accept($event, $assembler, $this->allowPartialRowImages);
+                    if ($tx === null) {
+                        $tracker->flushIfDue();
+                    }
+                }
+                unset($event);
+            }
+            unset($physical, $inner);
+            if ($this->stopping) {
+                break;
+            }
+            if ($tx === null) {
                 $tracker->flushIfDue();
                 continue;
             }
-            $this->monitor?->processing();
-            $delivered = $this->deliver($item, $store, $callback, $onMissingXa);
-            $tracker->record($delivered ?? $item, $delivered === null);
-            $this->monitor?->processed($delivered ?? $item, (int) round(microtime(true) * 1_000_000));
-            unset($delivered, $item);
+            $this->consume($tx, $tracker, $store, $callback, $onMissingXa);
+            unset($tx);
             if ($this->stopping) {
                 break;
             }
+        }
+        if (!$this->stopping) {
+            $assembler->finish();
         }
         // 仅正常结束或停止时刷新。异常必须保留原断点，不能在 finally 中补写。
         $tracker->flush();
         return $tracker;
     }
 
-    private function deliver(
-        Transaction $tx, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa,
-    ): ?Transaction {
-        if ($tx->xaPhase?->usesPreparedBranch()) {
-            try {
-                $events = $this->mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
-                $tx = $store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
-            } catch (CheckpointException $error) {
-                if ($error->reason !== CheckpointError::XA_NOT_FOUND || $onMissingXa === null || $onMissingXa($tx) !== true) {
-                    throw $error;
-                }
-                // 仅明确放弃的缺失结束段不执行 forget。有效的零行准备段仍必须删除。
+    private function consume(
+        Transaction $tx, CheckpointTracker $tracker, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa,
+    ): void {
+        $tracker->observe($tx);
+        $this->monitor?->processing();
+        $resolved = $tx->xaPhase?->usesPreparedBranch() ? $this->restoreXa($tx, $store, $onMissingXa) : $tx;
+        if ($resolved === null) {
+            $tracker->skipMissingXa($tx);
+        } else {
+            $this->dispatch($resolved, $callback);
+            $tracker->record($resolved);
+        }
+        $this->monitor?->processed($resolved ?? $tx, (int) round(microtime(true) * 1_000_000));
+    }
+
+    /** 只在调用方明确授权跳过缺失分支时返回 null。 */
+    private function restoreXa(Transaction $tx, CheckpointStore $store, ?callable $onMissingXa): ?Transaction
+    {
+        try {
+            $events = $this->mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
+            return $store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
+        } catch (CheckpointException $error) {
+            if ($error->reason === CheckpointError::XA_NOT_FOUND && $onMissingXa !== null && $onMissingXa($tx) === true) {
                 return null;
             }
+            throw $error;
         }
+    }
+
+    private function dispatch(Transaction $tx, ?callable $callback): void
+    {
         if ($this->mode === ConsumptionMode::SUBSCRIBE && $callback !== null
             && $tx->xaPhase !== XaPhase::PREPARE && $tx->hasEvents()) {
             $started = hrtime(true);
             $callback($tx);
             $this->monitor?->delivered($tx, intdiv(hrtime(true) - $started, 1000));
         }
-        return $tx;
     }
 }

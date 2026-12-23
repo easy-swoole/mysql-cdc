@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog\Data;
 
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 use EasySwoole\MysqlCdc\Binlog\Event;
-use EasySwoole\MysqlCdc\Binlog\EventData;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 
-final class FormatDescription implements EventData
+final class FormatDescription implements EventDataInterface
 {
     /** @param array<int,int> $postHeaderLengths 按事件类型编号索引。 */
     private function __construct(

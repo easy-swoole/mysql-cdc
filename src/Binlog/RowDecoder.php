@@ -35,7 +35,7 @@ final class RowDecoder
     /** @return Generator<int,RowChange> */
     public function decode(Event $event, bool $allowPartialRowImages = true): Generator
     {
-        if (!in_array($event->type, [EventType::WRITE_ROWS, EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS, EventType::DELETE_ROWS], true)) {
+        if (!$event->type->isRows()) {
             throw new BinlogException("不支持的行事件：{$event->type->name}");
         }
         $rows = $event->data;
@@ -59,10 +59,7 @@ final class RowDecoder
         }
         while ($input->remaining()) {
             if ($partial) {
-                $documents = [];
-                $before = $this->image($input, $first, $documents);
-                $changes = $this->changes($input, $json, $second, $documents);
-                yield new RowChange($before, $this->image($input, $second, changes: $changes));
+                yield $this->partialRow($input, $first, $second, $json, $rows->afterBitmap);
                 continue;
             }
             $image = $this->image($input, $first);
@@ -72,6 +69,31 @@ final class RowDecoder
                 EventType::UPDATE_ROWS => new RowChange($image, $this->image($input, $second)),
             };
         }
+    }
+
+    /** 只为带差异的列保留可修改树。临时游标和树在交出每一行前释放。 */
+    private function partialRow(Reader $input, array $first, array $second, array $json, string $afterBitmap): RowChange
+    {
+        $before = $this->image($input, $first, deferJson: true);
+        $changes = $this->changes($input, $json, $afterBitmap, $before);
+        foreach ($json as $index) {
+            if (!isset($before[$index])) {
+                continue;
+            }
+            try {
+                $bytes = $this->fields[$index]->jsonBytes($before[$index]);
+                if (isset($changes[$index])) {
+                    $node = $changes[$index] = BinaryJson::parse($bytes);
+                    $before[$index] = $node instanceof JsonContainer ? $node->render() : $node;
+                } else {
+                    $before[$index] = BinaryJson::decode($bytes);
+                }
+                unset($bytes);
+            } catch (ProtocolException | BinlogException | \JsonException $error) {
+                throw $this->columnFailure($index, $error);
+            }
+        }
+        return new RowChange($before, $this->image($input, $second, changes: $changes));
     }
 
     private function present(string $bitmap): array
@@ -86,7 +108,7 @@ final class RowDecoder
     }
 
     /** 位图覆盖全表 JSON 列，与两侧镜像各自的列位图、NULL 位图相互独立。 */
-    private function changes(Reader $input, array $json, array $after, array $documents): array
+    private function changes(Reader $input, array $json, string $afterBitmap, array $before): array
     {
         try {
             $options = $input->length();
@@ -103,16 +125,17 @@ final class RowDecoder
         $changes = [];
         foreach ($json as $bit => $column) {
             if (ord($bits[intdiv($bit, 8)]) & (1 << ($bit % 8))) {
-                if (!isset($documents[$column]) || !in_array($column, $after, true)) {
+                if (!isset($before[$column])
+                    || !(ord($afterBitmap[intdiv($column, 8)]) & (1 << ($column % 8)))) {
                     throw new BinlogException("JSON 差异缺少完整旧值或目标列 {$column}");
                 }
-                $changes[$column] = $documents[$column];
+                $changes[$column] = true;
             }
         }
         return $changes;
     }
 
-    private function image(Reader $input, array $columns, ?array &$documents = null, array $changes = []): array
+    private function image(Reader $input, array $columns, bool $deferJson = false, array $changes = []): array
     {
         $image = [];
         $index = null;
@@ -127,18 +150,22 @@ final class RowDecoder
                         throw new BinlogException('JSON 差异不能同时为 SQL NULL');
                     }
                     $image[$index] = JsonDiff::apply($changes[$index], $field->jsonBytes($input));
-                } elseif ($documents !== null && !$null && $field->type === FieldType::JSON) {
-                    $node = $documents[$index] = BinaryJson::parse($field->jsonBytes($input));
-                    $image[$index] = $node instanceof JsonContainer ? $node->render() : $node;
+                } elseif ($deferJson && !$null && $field->type === FieldType::JSON) {
+                    $image[$index] = $field->deferJson($input);
                 } else {
                     $image[$index] = $null ? null : $field->read($input);
                 }
             }
         } catch (ProtocolException | BinlogException | \JsonException $error) {
-            $where = $index === null ? 'NULL 位图' : "列 {$index}";
-            throw new BinlogException("{$this->map->database}.{$this->map->table} {$where} 解码失败："
-                . $error->getMessage(), 0, $error);
+            throw $this->columnFailure($index, $error);
         }
         return $image;
+    }
+
+    private function columnFailure(?int $index, \Throwable $error): BinlogException
+    {
+        $where = $index === null ? 'NULL 位图' : "列 {$index}";
+        return new BinlogException("{$this->map->database}.{$this->map->table} {$where} 解码失败："
+            . $error->getMessage(), 0, $error);
     }
 }

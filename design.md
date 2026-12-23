@@ -2,7 +2,7 @@
 
 **开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [断点合并](#checkpoint-tracker) · [重连](#reconnect) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3) · [表匹配、文件跳转与扩展事件](#extended-design) · [GTID Set 与主备切换](#failover)
 
-> **当前断点格式为 v9。** [链式注册回调](RFC.md#subscription-callbacks)、单源续读和按 GTID 集合换源均已接入。见 [v9 验证记录](RFC.md#v9-results)。
+> **当前断点格式为 v9，待决 XA 载荷为 v4。** [链式注册回调](RFC.md#subscription-callbacks)、单源续读和按 GTID 集合换源均已接入。见 [v9 验证记录](RFC.md#v9-results)。
 
 一次订阅对应一个数据库、一个本地 SQLite 文件和一条活跃复制流。[第 9 节](#failover)说明如何用同一份订阅状态依次连接可信的复制节点。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
@@ -32,7 +32,10 @@ flowchart TD
     D --> P["BinlogHistory 验证位置与轮转"]
     P --> E{"读取入口"}
     E -->|events| F["实例级 Binlog Event"]
-    E -->|rows 或 subscribe| G["SchemaDecoder 应用 DDL 并映射行"]
+    E -->|subscribe| L["SubscriptionSession 检查物理限额、组头和轮转边界"]
+    E -->|rows| X["TransactionPayload 按需展开"]
+    L --> X
+    X --> G["SchemaDecoder 应用 DDL 并映射行"]
     G -->|rows| H["逐行返回 NamedRow"]
     G -->|subscribe| I["TransactionAssembler 识别事务边界"]
     I --> J["SubscriptionSession 串行交付"]
@@ -68,7 +71,7 @@ flowchart TD
 | BinlogHistory | 维护文件、已读位置、轮转证据，向三个入口提供连续事件 |
 | QueryClassifier、DdlParser | 分类器识别控制、XA、运维和对象类别。解析器只处理结构语法 |
 | DdlScope、SubscriptionSchema、SchemaRepository | 依次负责范围裁剪、原语句归属与订阅检查、结构演进与有序变化 |
-| SchemaDecoder | 按源版本和语句维护表映射，解码具名行 |
+| SchemaDecoder | 按源版本应用 DDL，委托 StatementContext 管理表映射并解码具名行 |
 | TransactionAssembler | 按事务阶段组装有序事件，同时记录 DDL 引用 |
 | SubscriptionSession | 管理本轮停止请求、交付与缺失 XA 决策 |
 | TransportFailure、SubscriptionRetry | 前者识别源端传输错误和阶段，后者登记故障并调用断线决策 |
@@ -633,7 +636,7 @@ $cdc->setOnTransaction(static function (Transaction $tx) use ($sync): void {
 
 SQLite 的普通位点 UPDATE 只在当前写连接内复用。带结构头的更新单独准备，两者都检查原 UUID、文件和位点，写事务失败或关闭连接时释放缓存语句。XA 恢复逐块校验。订阅构建独立集合，跳转时校验后直接释放该块。回调前结束 SQLite 读取，不能依赖回调后的分支记录继续遍历。
 
-表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点使用 v9，不迁移旧格式。XA 载荷保持 v3。各块内复用结构与来源 SQL，按表提取浮点列名。仅将镜像中存在且非 NULL 的浮点值用 `pack('e')` 保存，恢复时按相同列名读取 8 字节小端 DOUBLE。由此消除 PHP 序列化浮点文本造成的舍入，同时保持 BLOB、普通字符串、NULL 和缺列原样。开发阶段只实现当前格式的读写。版本字段用于防止误读，遇到不匹配的记录就停止，不切换到旧解码逻辑，也不自动迁移或重置。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
+表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点使用 v9，不迁移旧格式。XA 载荷使用 v4。结构在块内复用，来源 SQL 按语句跨块共享，按表提取浮点列名。仅将镜像中存在且非 NULL 的浮点值用 `pack('e')` 保存，恢复时按相同列名读取 8 字节小端 DOUBLE。由此消除 PHP 序列化浮点文本造成的舍入，同时保持 BLOB、普通字符串、NULL 和缺列原样。开发阶段只实现当前格式的读写。版本字段用于防止误读，遇到不匹配的记录就停止，不切换到旧解码逻辑，也不自动迁移或重置。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
 
 | 中断时刻 | 下次恢复会发生什么 |
 |---|---|
@@ -697,8 +700,8 @@ flowchart TD
 
 1. 在 TABLE_MAP 使用订阅库的名称归一化规则。与外库共用忽略映射，未知 ID 继续报错。DDL 始终作用于整库。先计物理跨度，再按命中行和 DDL 计事件数。跳转普通行省去具名行对象和缓存，仍验证字段、镜像和限额。XA 在准备时固定行集合，恢复不再次过滤。
 2. 软阈值按事件固定开销、字段数量和字符串字节估算，独立于日志硬上限。小事务保留内存数组。溢出后按块顺序追加，块按约 256 KiB 的估算开销拆分，单行可单独超出目标。DDL 对象保留内存引用，混合事务按原位置读取。事件集合只读，数量直接取计数。逆向从末块向前处理，使用相同的缓存策略构建独立结果，全部成功后返回。
-3. 在指定本地目录排他创建随机文件，立即 unlink 后再写数据。每块含首尾长度和校验摘要，迭代器独立定位。强杀后由系统回收打开的匿名文件。只有最后一个集合或迭代器释放后文件才真正关闭。不通过文件名重开，不清扫目录，不复用 GTID 跳转工作库。文件出错停止，正式恢复只依赖 SQLite 和源端日志。
-4. 临时文件和 SQLite 中的 XA 事件块复用编码，编码后直接写入，不压缩，也不提供压缩开关。每块独立保存结构、SQL 字典和有序行，浮点按二进制往返。XA 头记录版本、时间、行数、块数、字节数及分支摘要。恢复先检查限额，再按连续序号核对各块、总量和分支摘要。损坏不能降级为缺失。零行分支有头无块。准备写入、结束删除及管理操作均由 CheckpointStore 在原有 SQLite 事务内完成。工作库按头的来源读取原库或本地块，正式发布先删除已结束旧分支再合并新头和块，允许重用 XID。
+3. 在指定本地目录排他创建随机文件，立即 unlink 后再写数据。每块含首尾长度、续用来源偏移和校验摘要，迭代器独立定位。强杀后由系统回收打开的匿名文件。只有最后一个集合或迭代器释放后文件才真正关闭。不通过文件名重开，不清扫目录，不复用 GTID 跳转工作库。文件出错停止，正式恢复只依赖 SQLite 和源端日志。
+4. 临时文件和 SQLite 中的 XA 事件块复用编码，编码后直接写入，不压缩，也不提供压缩开关。每块保存结构和有序行，跨块来源沿用[语句共享规则](#lifecycle)，浮点按二进制往返。XA 头记录版本、时间、行数、块数、字节数及分支摘要。恢复先检查限额，再按连续序号核对各块、总量和分支摘要。损坏不能降级为缺失。零行分支有头无块。准备写入、结束删除及管理操作均由 CheckpointStore 在原有 SQLite 事务内完成。工作库按头的来源读取原库或本地块，正式发布先删除已结束旧分支再合并新头和块，允许重用 XID。
 
 本地分块用于限制事务在内存中的驻留量。调用方负责为 `tempDir`、SQLite 和 WAL 预留磁盘空间并监控积压。临时文件或 SQLite 写入失败时停止，保留最后持久化的恢复状态。MySQL 网络 zlib 设置只影响传输。容量与写入失败见 [V02 至 V04](RFC.md#capacity)。
 
@@ -1257,11 +1260,12 @@ CheckpointStore 持有可选的 SeekWorkspace。它与工作库写连接同寿�
 
 ### 12.3 第三批 · 目录与连接
 
+- 组件接口和抽象类统一放在 [AbstractInterface](src/AbstractInterface)，接口采用 XxxInterface，抽象类采用 AbstractXxx。事件体实现 [EventDataInterface](src/AbstractInterface/EventDataInterface.php)，解析后的 DDL 实现 [DdlStatementInterface](src/AbstractInterface/DdlStatementInterface.php)。具体实现随所属模块存放。PHPUnit 基类沿用测试目录和命名。
 - Runtime 组织启动、消费、跟踪、重试、有限扫描和 GTID 定位。BinlogScanner 与 GtidLocator 同属运行层，Protocol 可使用 Binlog 解码，Binlog 不依赖 Protocol、Runtime 和 Storage。
 - Buffer 管理事件估算、编解码、内存与文件。Storage 管理 SQLite、订阅锁及工作库。两者共用事件块格式。跨层共享的 StartupSnapshot、CheckpointProgress、TransactionLimits 和 ServerVersion 保留在根目录。
 - 主查询和并行采集复用同一段查询连接管理逻辑，独立建连并在 finally 关闭。工作连接只标记自身异常，不覆盖主连接阶段。ReplicationConnection 独立控制复制会话，继续复用 TransportFailure。
 
-**待决**　BinlogHistory 的文件头确认是否改为显式信号，留到引入预读前独立评估。当前同步逐条处理，先校验 PREVIOUS_GTIDS，再确认文件头。缺少集合时保留紧随其后的第一条业务事件，心跳仅允许刷新旧文件已完成批次。
+BinlogHistory 对当前物理事件返回可确认的文件头位置。当前同步逐条处理，先校验 PREVIOUS_GTIDS，再确认文件头。缺少集合时保留紧随其后的第一条业务事件，心跳仅允许刷新旧文件已完成批次。
 
 <a id="metrics-design"></a>
 
@@ -1273,7 +1277,7 @@ CheckpointStore 持有可选的 SeekWorkspace。它与工作库写连接同寿�
 
 普通与匿名 GTID 的逻辑时钟之后是可选的 7 字节小端时间，最高位表示另有 7 字节原始时间。解析时去掉标志，事务长度字段从实际时间段之后读取。带标签格式按字段 6、7、8 读取当前节点时间、可选原始时间和长度。省略原始时间表示与当前节点相同。编码依据见 MySQL 的[普通组头](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/control_events.cpp)与[带标签字段定义](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/control_events.h)。
 
-TransactionAssembler 在组头暂存时钟和时间，组尾交出元数据后清空。Transaction 以物理跨度计算字节。XA 恢复只补入历史事件和准备 GTID，继续使用终态元数据。SQLite v9 和 XA v3 无需添加字段。
+TransactionAssembler 在组头暂存时钟和时间，组尾交出元数据后清空。Transaction 以物理跨度计算字节。XA 恢复只补入历史事件和准备 GTID，继续使用终态元数据。时间字段不写入 XA 事件块。
 
 ### 13.2 统计边界
 
@@ -1322,3 +1326,51 @@ flowchart TD
 3. 原始读取与指标保留外层事件。历史连续性检查之后才展开载荷。依据 [MySQL 载荷头](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/codecs/binary.cpp) 读取长度编码字段。扩展只返回解压数据，按 [RFC 8878](https://datatracker.ietf.org/doc/html/rfc8878) 逐块输入 ZSTD 帧，检查最后一块、校验尾、帧长及展开总量。按内部事件长度切包，内部不重复扣除 CRC。只有终态可结束载荷，校验通过才向组装器提交末事件。定位和集合扫描按外层长度认定组尾，采集窗口检查内部 QUERY。协议解压与匿名事件缓存各自独立。
 4. [PARTIAL_UPDATE_ROWS](https://github.com/mysql/mysql-server/blob/8.4/sql/rpl_record.cc) 按 UPDATE 读取两侧列位图。每行后镜像先读选项和按全表 JSON 列排序的差异位图，再读 NULL 位图。保留 JSON 容器类型和标量文本，在历史文档上逐条应用 [Json_diff_vector](https://github.com/mysql/mysql-server/blob/8.4/sql-common/json_diff.cc) 路径操作，禁止经 PHP 浮点转换定点数。普通 JSON 不需要构造可变树。
 5. 兼容性套件通过现有公开 API 和独立写入连接检验真实日志。用标记事务界定停止位置，回调返回后重开 SQLite 核对结构。不在运行时识别工具、不改写工具 SQL、不新增测试专用业务接口。
+
+<a id="lifecycle"></a>
+
+## 15. 消费顺序和资源生命周期
+
+[验收 S248 至 S259](RFC.md#lifecycle-cases)。每个订阅独占回调、锁和监控。每次连接独立创建历史校验、解码、事务组装和进度状态，重连从已持久化快照重新建立。
+
+### 15.1 单个物理事件驱动
+
+```mermaid
+flowchart TD
+    A[接收物理事件并检查 CRC] --> B[BinlogHistory 检查连续性]
+    B --> C{在跳转目标之前或正常订阅}
+    C -->|否| D[只验证目标边界]
+    C -->|是| E[检查组物理字节和 GTID]
+    E --> F[按本次返回的边界确认文件头]
+    F --> G{压缩载荷}
+    G -->|是| H[逐个展开并验证帧尾]
+    G -->|否| I[按逻辑事件演进结构和组装]
+    H --> I
+    I --> J{事务完整}
+    J -->|否| K[只允许刷新已完成批次]
+    J -->|是| L[核对组尾并处理事务]
+```
+
+文件头确认与触发它的物理事件一起处理。无集合时第一笔事务不得丢失，有集合则先核对覆盖范围。心跳不计字节。仅组头、物理组尾及完整事务参与进度检查，压缩内部事件没有独立位置。物理上限在展开前检查，已接收单包的内存仍由协议层承担。采集窗口和只读流复用同一展开逻辑，继续各自判断允许的事件。普通事件直接调用处理方法，单行临时变量和已完成事务应在请求下一条日志前释放。
+
+### 15.2 语句与缓存
+
+StatementContext 从 ROWS_QUERY 或 TABLE_MAP 开始，维护来源、表 ID、列名及解码器，保留被过滤的 ID。STMT_END_F 即使出现在过滤表上也结束语句。QUERY、组边界和切换文件时清空。读取行和事务组装共用映射，跳转仍验证行、计数，只为 XA 收集行。
+
+```mermaid
+flowchart LR
+    Q[语句 A 来源 SQL] --> B[首块保存原文与行]
+    B --> C[续块引用 A]
+    C --> D[续块引用 A 并开始 B]
+    D --> E[后续行引用 B]
+    B --> F[匿名文件按偏移读取]
+    B --> S[XA 按序号恢复]
+```
+
+同一语句共用一个只读来源对象，两个文本相同的语句仍是独立对象。内存估算按语句计一次原文，块目标按行开销和新增来源估算，续块不重复计费。只保存命中行需要的来源。块内 SQL 按序编号，跨块只允许延续上一块末行的来源。XA v4 按序读取时只保留最后一个来源，逐块校验，恢复至文件时沿用原始块。匿名文件额外保存可直接定位来源的偏移，支持冷启动倒序及下标访问，避免全事务字典和逐块回溯。事件集合持有文件，用户保留集合时不提前关闭。SQLite 表结构仍为 v9，开发期不迁移旧 XA 载荷。
+
+### 15.3 完整事务的处理
+
+TransactionMetadata 只记录日志组来源、跨度、时间及依赖。Transaction 保留状态、XA 标识、事件集合和原有访问方法。恢复准备段复用终态元数据。会话依次处理 XA、按需回调、确认。仅明确授权的缺失分支走单独确认入口，保留处理计数且不删除分支。正常零行终态仍删除分支。回调异常直接退出，正常停止只刷新完整组。DDL、XA 和位点的写入仍由 CheckpointStore 原子完成。
+
+局部 JSON 的旧镜像先保留指向原始报文的读取游标，读取差异位图后按列选择普通文本解码或构建可修改容器。逐行释放旧树，保留 SQL NULL、JSON null 和定点文本的区别。

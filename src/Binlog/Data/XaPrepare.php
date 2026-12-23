@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog\Data;
 
-use EasySwoole\MysqlCdc\Binlog\EventData;
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Binlog\XaId;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 
 /** XA 标识含全局事务号、分支号和格式号，前两项是任意字节。 */
-final class XaPrepare implements EventData
+final class XaPrepare implements EventDataInterface
 {
     private function __construct(
         public readonly bool $onePhase,

@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\Parser\Lexer;
 use EasySwoole\MysqlCdc\Schema\Parser\TokenStream;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
-use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\SkippedStatement;
 
 /** @internal 只识别语义。是否属于订阅范围、事务能否结束由各自的状态决定。 */
@@ -25,7 +25,7 @@ final class QueryClassifier
         };
     }
 
-    public static function classify(Query $query, ?int $version): QueryKind|XaCommand|DdlStatement
+    public static function classify(Query $query, ?int $version): QueryKind|XaCommand|DdlStatementInterface
     {
         if ($query->errorCode !== 0) {
             throw new SchemaException("QUERY 带有源端错误码 {$query->errorCode}");

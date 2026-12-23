@@ -108,7 +108,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         foreach ([$start, $start + 1, $head->nextPosition, $this->position, $this->initial->position - 1] as $pos) {
             try {
                 $target = SeekTarget::position(new BinlogPosition(self::FILE, $pos), $this->initial, $logs);
-                $prefix = $target->before((new BinlogHistory())->byFile($this->initial, $events));
+                $prefix = $target->before(new BinlogHistory(), $this->initial, $events);
                 self::assertSame([$first], iterator_to_array($prefix, false));
                 self::assertSame($start, $pos);
             } catch (CheckpointException $error) {
@@ -118,7 +118,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         }
         $this->expectException(CheckpointException::class);
         iterator_to_array(SeekTarget::position(new BinlogPosition(self::FILE, $start), $this->initial, $logs)
-            ->before((new BinlogHistory())->byFile($this->initial, [$first, $head])));
+            ->before(new BinlogHistory(), $this->initial, [$first, $head]), false);
     }
 
     private function locate(array $events, int $limit): ?GtidBoundary
@@ -226,7 +226,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         self::assertSame($first->nextPosition, $expected->start);
         self::assertSame($last->nextPosition, $expected->end);
         $history = new BinlogHistory();
-        $stream = SeekTarget::located($expected)->before($history->byFile($this->initial, $events));
+        $stream = SeekTarget::located($expected)->before($history, $this->initial, $events);
         self::assertSame([$first], iterator_to_array($stream, false));
     }
 
@@ -250,8 +250,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
             self::fail('不应预读目标组后的事件');
         })();
         $target = new GtidBoundary('log.2', 300, 450, GtidIdentifier::parse(self::UUID . ':105'));
-        $verified = (new BinlogHistory())->byFile($this->initial, $raw);
-        self::assertSame($prefix, iterator_to_array(SeekTarget::located($target)->before($verified), false));
+        self::assertSame($prefix, iterator_to_array(SeekTarget::located($target)->before(new BinlogHistory(), $this->initial, $raw), false));
     }
 
     public function testSecondReadUsesPhysicalBoundaryWithoutComparingPayload(): void
@@ -260,7 +259,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         $target = $this->locate($events, $this->position);
         $events[2] = self::event(EventType::XID, pack('P', 12), $this->position);
         $history = new BinlogHistory();
-        $prefix = SeekTarget::located($target)->before($history->byFile($this->initial, $events));
+        $prefix = SeekTarget::located($target)->before($history, $this->initial, $events);
         self::assertSame([$events[0]], iterator_to_array($prefix, false));
     }
 
@@ -286,7 +285,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         }
         $history = new BinlogHistory();
         try {
-            foreach (SeekTarget::located($target)->before($history->byFile($this->initial, $events)) as $event) {
+            foreach (SeekTarget::located($target)->before($history, $this->initial, $events) as $event) {
                 self::assertSame($events[0], $event);
             }
             self::fail('不能接受被替换的目标');

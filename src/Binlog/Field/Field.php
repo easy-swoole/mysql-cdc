@@ -43,6 +43,14 @@ final class Field
         };
     }
 
+    /** 保留旧文档的读取位置，差异位图在旧镜像之后才出现。 */
+    public function deferJson(Reader $input): Reader
+    {
+        $start = clone $input;
+        $input->skip($input->unsigned($this->size));
+        return $start;
+    }
+
     public function jsonBytes(Reader $input): string
     {
         return $input->take($input->unsigned($this->size));

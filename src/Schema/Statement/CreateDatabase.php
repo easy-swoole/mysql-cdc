@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Statement;
 
-final class CreateDatabase implements DdlStatement
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
+
+final class CreateDatabase implements DdlStatementInterface
 {
     public function __construct(
         public readonly string $database,

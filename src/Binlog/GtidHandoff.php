@@ -69,7 +69,7 @@ final class GtidHandoff
                 $floor = $event->nextPosition;
                 continue;
             }
-            if (!$format || !in_array($type, [EventType::GTID, EventType::GTID_TAGGED], true)
+            if (!$format || !$type->isNamedGtid()
                 || $covered->contains(GtidIdentifier::fromGtid($event->data))) {
                 throw BinlogHistory::mismatch($file, $floor);
             }

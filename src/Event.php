@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Binlog\Data\RowsQuery;
 use EasySwoole\MysqlCdc\Schema\Table;
 
 /** 一行 DML 或一条 DDL。多表 DDL 通过 getSchemaChanges() 读取所有受影响的表。 */
@@ -18,7 +19,7 @@ final class Event
         private readonly ?array $before,
         private readonly ?array $after,
         private readonly int $timestamp,
-        private readonly ?string $sql,
+        private readonly RowsQuery|string|null $sql,
         private readonly array $schemaChanges,
         /** @internal DDL 后的库默认排序规则，删库后为 null。 */
         public readonly ?string $databaseCollation,
@@ -29,9 +30,10 @@ final class Event
     /** @internal 从行事件或 XA 准备段恢复一行。 */
     public static function dml(
         EventType $type, string $database, string $table, Table $schema,
-        ?array $before, ?array $after, int $timestamp, ?string $sql,
+        ?array $before, ?array $after, int $timestamp, RowsQuery|string|null $sql,
     ): self {
-        return new self($type, $database, $table, $schema, $before, $after, $timestamp, $sql, [], null);
+        return new self($type, $database, $table, $schema, $before, $after, $timestamp,
+            is_string($sql) ? new RowsQuery($sql) : $sql, [], null);
     }
 
     /** @internal */
@@ -127,7 +129,13 @@ final class Event
 
     public function getSql(): ?string
     {
-        return $this->sql;
+        return $this->sql instanceof RowsQuery ? $this->sql->sql : $this->sql;
+    }
+
+    /** @internal 同一来源对象标识一条语句，内容相同的另一条语句仍独立计费。 */
+    public function source(): ?RowsQuery
+    {
+        return $this->sql instanceof RowsQuery ? $this->sql : null;
     }
 
     /** @return list<DdlOperation> */

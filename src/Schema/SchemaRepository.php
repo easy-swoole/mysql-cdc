@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Schema\Builder\SchemaApplier;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
-use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
 use EasySwoole\MysqlCdc\SchemaChange;
 
 /** 仅管理当前消费位点的内存结构。默认保留库表名大小写。 */
@@ -92,7 +92,7 @@ final class SchemaRepository
     }
 
     /** @return list<SchemaChange> 整条语句成功后按执行顺序发布。 */
-    public function applyStatement(string $database, DdlStatement $statement): array
+    public function applyStatement(string $database, DdlStatementInterface $statement): array
     {
         $applier = new SchemaApplier(new SchemaContext($database, $this->lowerCaseTableNames));
         [$this->tables, $this->collations, $changes] = $applier->apply($statement, $this->tables, $this->collations);

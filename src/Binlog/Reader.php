@@ -32,6 +32,13 @@ final class Reader
         return substr($this->bytes, $start, $length);
     }
 
+    /** 延后解码时只移动游标，不复制字段内容。 */
+    public function skip(int $length): void
+    {
+        Codec::requireBytes($this->bytes, $this->offset, $length);
+        $this->offset += $length;
+    }
+
     public function rest(): string
     {
         return $this->take($this->remaining());

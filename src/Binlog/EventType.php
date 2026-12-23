@@ -40,6 +40,26 @@ enum EventType: int
     case HEARTBEAT_V2 = 41;
     case GTID_TAGGED = 42;
 
+    public function isRows(): bool
+    {
+        return $this === self::WRITE_ROWS || $this === self::DELETE_ROWS || $this->isUpdateRows();
+    }
+
+    public function isUpdateRows(): bool
+    {
+        return $this === self::UPDATE_ROWS || $this === self::PARTIAL_UPDATE_ROWS;
+    }
+
+    public function isNamedGtid(): bool
+    {
+        return $this === self::GTID || $this === self::GTID_TAGGED;
+    }
+
+    public function isGroupHeader(): bool
+    {
+        return $this === self::ANONYMOUS_GTID || $this->isNamedGtid();
+    }
+
     public function isHeartbeat(): bool
     {
         return $this === self::HEARTBEAT || $this === self::HEARTBEAT_V2;

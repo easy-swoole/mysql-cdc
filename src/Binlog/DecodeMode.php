@@ -14,10 +14,11 @@ enum DecodeMode
 
     public function reads(EventType $type): bool
     {
+        if ($type->isGroupHeader()) {
+            return $this === self::GTID || $this === self::FULL;
+        }
         return match ($type) {
             EventType::ROTATE, EventType::FORMAT_DESCRIPTION => true,
-            EventType::GTID, EventType::ANONYMOUS_GTID, EventType::GTID_TAGGED =>
-                $this === self::GTID || $this === self::FULL,
             EventType::QUERY => $this === self::SCHEMA || $this === self::FULL,
             default => $this === self::FULL,
         };

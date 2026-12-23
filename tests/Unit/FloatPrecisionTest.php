@@ -14,6 +14,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Storage\XaStore;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionMetadata;
 use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -47,10 +48,10 @@ final class FloatPrecisionTest extends TestCase
             }
             $db = new PDO('sqlite::memory:');
             XaStore::create($db);
-            XaStore::prepare($db, new Transaction(null, null, 1, 's', 'log.1', 4, 104, 1, $buffer->finish(), [],
+            XaStore::prepare($db, new Transaction(new TransactionMetadata(null, null, 1, 's', 'log.1', 4, 104, 1), $buffer->finish(), [],
                 XaPhase::PREPARE, 'a'));
-            self::assertSame(3, XaStore::pending($db)[0]['version']);
-            $end = new Transaction(null, null, 1, 's', 'log.1', 104, 204, 2, [], [], XaPhase::COMMIT, 'a');
+            self::assertSame(4, XaStore::pending($db)[0]['version']);
+            $end = new Transaction(new TransactionMetadata(null, null, 1, 's', 'log.1', 104, 204, 2), [], [], XaPhase::COMMIT, 'a');
             self::assertSame(count($changes), $db->query('SELECT count(*) FROM cdc_xa_chunk')->fetchColumn());
             $restored = XaStore::restore($db, $end, new EventBuffer(new BufferOptions(1)), allowPartialRowImages: true)->getEvents();
             self::assertCount(count($changes), $restored);

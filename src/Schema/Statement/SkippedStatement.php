@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Statement;
 
-final class SkippedStatement implements DdlStatement
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
+
+final class SkippedStatement implements DdlStatementInterface
 {
     public function isSingleTable(): bool
     {

@@ -18,6 +18,7 @@ use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Tests\Support\FileProgress;
 use EasySwoole\MysqlCdc\Tests\Support\OrdersSchema;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionMetadata;
 use InvalidArgumentException;
 use PDO;
 use PDOException;
@@ -174,7 +175,7 @@ final class CheckpointStoreTest extends TestCase
     {
         $snapshot = $this->saveOrders();
         $store = new CheckpointStore($this->path);
-        $prepare = new Transaction(null, null, 1, 'source', 'binlog.000031', 550, 600, 123, [], [],
+        $prepare = new Transaction(new TransactionMetadata(null, null, 1, 'source', 'binlog.000031', 550, 600, 123), [], [],
             XaPhase::PREPARE, "X'61',X'',1");
         $store->advance(new BinlogPosition('binlog.000031', 550, $prepare->getServerUuid()),
             FileProgress::fromTransaction($prepare), $prepare);

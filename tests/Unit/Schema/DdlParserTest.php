@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit\Schema;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
@@ -42,11 +43,15 @@ final class DdlParserTest extends TestCase
         foreach (['CREATE DATABASE db', 'ALTER DATABASE db COLLATE utf8mb4_bin', 'DROP DATABASE db',
             'DROP TABLE a, other.b', 'RENAME TABLE a TO tmp, b TO a',
             'ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE staging'] as $sql) {
-            self::assertFalse(DdlParser::parse($sql)->isSingleTable(), $sql);
+            $statement = DdlParser::parse($sql);
+            self::assertInstanceOf(DdlStatementInterface::class, $statement);
+            self::assertFalse($statement->isSingleTable(), $sql);
         }
         foreach (['CREATE TABLE t (a INT)', 'ALTER TABLE t RENAME TO u', 'RENAME TABLE t TO u',
             'TRUNCATE t', 'DROP TABLE t', 'CREATE SPATIAL INDEX sx ON t(pt)'] as $sql) {
-            self::assertTrue(DdlParser::parse($sql)->isSingleTable(), $sql);
+            $statement = DdlParser::parse($sql);
+            self::assertInstanceOf(DdlStatementInterface::class, $statement);
+            self::assertTrue($statement->isSingleTable(), $sql);
         }
     }
 

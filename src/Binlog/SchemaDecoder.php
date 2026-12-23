@@ -12,7 +12,6 @@ use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Transaction;
-use EasySwoole\MysqlCdc\TransactionLimits;
 use Generator;
 
 /** 每次重放独立加载断点结构。DDL 与行事件共用一个按日志顺序前进的迭代器。 */
@@ -20,151 +19,128 @@ final class SchemaDecoder
 {
     private readonly StartupSnapshot $snapshot;
 
+    private SubscriptionSchema $schema;
+    private string $file;
+    private ?int $version = null;
+    private StatementContext $statement;
+
     public function __construct(
         Checkpoint|StartupSnapshot $checkpoint, private readonly bool $checkCascades = false,
         private readonly TableFilter $filter = new TableFilter(),
     ) {
         $this->snapshot = StartupSnapshot::from($checkpoint);
+        $this->schema = new SubscriptionSchema($this->snapshot, $this->checkCascades, $this->filter);
+        $this->file = $this->snapshot->checkpoint->file;
+        $this->statement = new StatementContext();
     }
 
-    /**
-     * @param iterable<Event> $events 从断点开始的完整事件流
-     * @return Generator<int, NamedRow>
-     */
+    /** @return Generator<int, NamedRow> */
     public function decode(iterable $events): Generator
     {
-        return $this->read($events, null);
+        $decoder = new self($this->snapshot, $this->checkCascades, $this->filter);
+        foreach (TransactionPayload::expand($events) as $event) {
+            if ($event->type->isRows()) {
+                try {
+                    foreach ($decoder->statement->rows($event) as $row) {
+                        yield $row;
+                    }
+                    unset($row);
+                } catch (SchemaException | BinlogException $error) {
+                    throw $decoder->failure($event, $error);
+                }
+            } else {
+                $decoder->control($event, null);
+            }
+            unset($event);
+        }
     }
 
-    /**
-     * @internal 仅在事务边界产出结果，空事务供订阅层推进位点。
-     * @return Generator<int, Transaction>
-     */
+    /** @internal 离线组装完整事务，空事务同样保留。 */
     public function transactions(iterable $events): Generator
     {
-        foreach ($this->stream($events) as $item) {
-            if ($item instanceof Transaction) {
-                yield $item;
-            }
-        }
-    }
-
-    /**
-     * @internal 每条事件经事务边界检查后交还订阅层。事务末尾用组装结果替换原事件。
-     * @return Generator<int, Event|Transaction>
-     */
-    public function stream(
-        iterable $events, bool $allowPartialRowImages = true, ?TransactionLimits $limits = null,
-        BufferOptions $buffer = new BufferOptions(), bool $collectOrdinaryRows = true,
-    ): Generator {
-        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $limits, $buffer, $collectOrdinaryRows);
-        return $this->read($events, $assembler, $allowPartialRowImages);
-    }
-
-    private function read(
-        iterable $events, ?TransactionAssembler $assembler, bool $allowPartialRowImages = true,
-    ): Generator {
-        $schema = new SubscriptionSchema($this->snapshot, $this->checkCascades, $this->filter);
-        $file = $this->snapshot->checkpoint->file;
-        $version = null;
-        $maps = [];
+        $decoder = new self($this->snapshot, $this->checkCascades, $this->filter);
+        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, null, new BufferOptions(), true);
         foreach (TransactionPayload::expand($events) as $event) {
-            $data = $event->data;
-            try {
-                $assembler?->checkSize($event, $file);
-                switch ($event->type) {
-                    case EventType::ROTATE:
-                        $file = $data->file;
-                        $version = null;
-                        $maps = [];
-                        break;
-                    case EventType::FORMAT_DESCRIPTION:
-                        $version = ServerVersion::number($data->serverVersion)
-                            ?? throw new BinlogException("无法识别源版本：{$data->serverVersion}");
-                        $maps = [];
-                        break;
-                    case EventType::QUERY:
-                        $maps = [];
-                        $query = $schema->apply($data, $version, $event->timestamp);
-                        if ($assembler !== null) {
-                            $tx = $assembler->query($event, $file, $query);
-                            if ($event->payloadLast && !$tx) {
-                                throw new BinlogException('压缩事务未在最后的 QUERY 结束');
-                            }
-                            yield $tx ?? $event;
-                        }
-                        continue 2;
-                    case EventType::TABLE_MAP:
-                        // 同一语句可以涉及多张表。保留被过滤表的 ID，以区分未订阅和缺失的 ID。
-                        $table = $schema->table($data);
-                        $maps[$data->tableId] = $table === null ? null
-                            : [$data, $table, $table->getColumnNames(), new RowDecoder($data, $table)];
-                        break;
-                    case EventType::WRITE_ROWS:
-                    case EventType::UPDATE_ROWS:
-                    case EventType::PARTIAL_UPDATE_ROWS:
-                    case EventType::DELETE_ROWS:
-                        if (!array_key_exists($data->tableId, $maps)) {
-                            throw new BinlogException("缺少表 ID {$data->tableId} 的 TABLE_MAP");
-                        }
-                        if ($maps[$data->tableId] !== null) {
-                            [$map, $table, $names, $decoder] = $maps[$data->tableId];
-                            foreach ($decoder->decode($event, $allowPartialRowImages) as $row) {
-                                if ($assembler !== null && !$assembler->collectRow($file)) {
-                                    continue;
-                                }
-                                $before = self::named($row->before, $names);
-                                $after = self::named($row->after, $names);
-                                if ($assembler === null) {
-                                    yield new NamedRow($map->database, $map->table, $table, $event, $before, $after);
-                                } else {
-                                    $assembler->add($event, $map, $table, $before, $after);
-                                }
-                            }
-                        }
-                        if ($data->endsStatement()) {
-                            $maps = [];
-                        }
-                        break;
-                    case EventType::XA_PREPARE:
-                    case EventType::XID:
-                    case EventType::GTID:
-                    case EventType::GTID_TAGGED:
-                    case EventType::ANONYMOUS_GTID:
-                    case EventType::STOP:
-                        $maps = [];
-                        break;
-                    case EventType::HEARTBEAT:
-                    case EventType::HEARTBEAT_V2:
-                    case EventType::PREVIOUS_GTIDS:
-                    case EventType::ROWS_QUERY:
-                    case EventType::IGNORABLE:
-                    case EventType::TRANSACTION_CONTEXT:
-                    case EventType::VIEW_CHANGE:
-                        break;
-                    default:
-                        throw new BinlogException("不支持的行流事件类型：{$event->typeCode}");
-                }
-                if ($assembler !== null) {
-                    yield $assembler->accept($event, $file) ?? $event;
-                }
-            } catch (SchemaException | BinlogException $error) {
-                throw new BinlogException("{$file} {$event->type->name} 下一位置 {$event->nextPosition}："
-                    . $error->getMessage(), 0, $error);
+            $transaction = $decoder->accept($event, $assembler);
+            if ($transaction !== null) {
+                yield $transaction;
             }
+            unset($transaction, $event);
         }
-        $assembler?->finish();
+        $assembler->finish();
     }
 
-    private static function named(?array $image, array $names): ?array
+    /** 单个逻辑事件只在完整组尾返回一次事务。 */
+    public function accept(Event $event, TransactionAssembler $assembler, bool $allowPartial = true): ?Transaction
     {
-        if ($image === null) {
+        if (!$event->type->isRows()) {
+            return $this->control($event, $assembler);
+        }
+        try {
+            $this->statement->collect($event, $assembler, $this->file, $allowPartial);
             return null;
+        } catch (SchemaException | BinlogException $error) {
+            throw $this->failure($event, $error);
         }
-        $values = [];
-        foreach ($image as $index => $value) {
-            $values[$names[$index]] = $value;
+    }
+
+    private function control(Event $event, ?TransactionAssembler $assembler): ?Transaction
+    {
+        $data = $event->data;
+        try {
+            if ($event->type->isGroupHeader()) {
+                $this->statement->reset();
+                return $assembler?->accept($event, $this->file);
+            }
+            switch ($event->type) {
+                case EventType::ROTATE:
+                    $this->file = $data->file;
+                    $this->version = null;
+                    $this->statement->reset();
+                    break;
+                case EventType::FORMAT_DESCRIPTION:
+                    $this->version = ServerVersion::number($data->serverVersion)
+                        ?? throw new BinlogException("无法识别源版本：{$data->serverVersion}");
+                    $this->statement->reset();
+                    break;
+                case EventType::QUERY:
+                    $this->statement->reset();
+                    $query = $this->schema->apply($data, $this->version, $event->timestamp);
+                    $tx = $assembler?->query($event, $this->file, $query);
+                    if ($assembler && $event->payloadLast && !$tx) {
+                        throw new BinlogException('压缩事务未在最后的 QUERY 结束');
+                    }
+                    return $tx;
+                case EventType::ROWS_QUERY:
+                    $this->statement->reset($data);
+                    return null;
+                case EventType::TABLE_MAP:
+                    $this->statement->map($data, $this->schema->table($data));
+                    break;
+                case EventType::XA_PREPARE:
+                case EventType::XID:
+                case EventType::STOP:
+                    $this->statement->reset();
+                    break;
+                case EventType::HEARTBEAT:
+                case EventType::HEARTBEAT_V2:
+                case EventType::PREVIOUS_GTIDS:
+                case EventType::IGNORABLE:
+                case EventType::TRANSACTION_CONTEXT:
+                case EventType::VIEW_CHANGE:
+                    break;
+                default:
+                    throw new BinlogException("不支持的行流事件类型：{$event->typeCode}");
+            }
+            return $assembler?->accept($event, $this->file);
+        } catch (SchemaException | BinlogException $error) {
+            throw $this->failure($event, $error);
         }
-        return $values;
+    }
+
+    private function failure(Event $event, \Throwable $error): BinlogException
+    {
+        return new BinlogException("{$this->file} {$event->type->name} 下一位置 {$event->nextPosition}："
+            . $error->getMessage(), 0, $error);
     }
 }

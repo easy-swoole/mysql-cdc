@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Binlog;
 
 use EasySwoole\MysqlCdc\Binlog\Data\Gtid;
+use EasySwoole\MysqlCdc\Binlog\Data\RowsQuery;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Buffer\EventBuffer;
@@ -14,6 +15,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
+use EasySwoole\MysqlCdc\TransactionMetadata;
 use EasySwoole\MysqlCdc\TransactionStatus;
 
 /** @internal 每条复制流独占。只保留当前事务，不在语句结束或心跳时交付。 */
@@ -25,7 +27,6 @@ final class TransactionAssembler
     private bool $begun = false;
     private ?string $xaId = null;
     private bool $xaEnded = false;
-    private ?string $sql = null;
     /** @var list<ChangeEvent> 与 changes 共享同一批 DDL 对象。 */
     private array $ddlEvents = [];
     private readonly EventBuffer $changes;
@@ -51,37 +52,26 @@ final class TransactionAssembler
         $this->limits?->checkEvents($file, $this->start, $this->gtid, $this->eventCount);
     }
 
-    /** 在应用 DDL 或展开行之前按连续物理位置检查。心跳不占日志空间。 */
-    public function checkSize(Event $event, string $file): void
+    public function startPosition(): ?int
     {
-        if ($this->limits === null || $event->type->isHeartbeat()) {
-            return;
-        }
-        if ($this->start !== null) {
-            $this->limits->checkBytes($file, $this->start, $this->gtid, $event->nextPosition);
-            return;
-        }
-        switch ($event->type) {
-            case EventType::GTID:
-            case EventType::GTID_TAGGED:
-                $this->limits->checkBytes($file, self::position($event), $event->data->identifier(), $event->nextPosition);
-                break;
-            case EventType::ANONYMOUS_GTID:
-            case EventType::QUERY:
-                $this->limits->checkBytes($file, self::position($event), null, $event->nextPosition);
-                break;
-        }
+        return $this->start;
     }
 
-    public function add(Event $event, TableMap $map, Table $table, ?array $before, ?array $after): void
+    public function gtid(): ?string
     {
+        return $this->gtid;
+    }
+
+    public function add(
+        Event $event, TableMap $map, Table $table, ?array $before, ?array $after, ?RowsQuery $source,
+    ): void {
         $type = match ($event->type) {
             EventType::WRITE_ROWS => ChangeType::INSERT,
             EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS => ChangeType::UPDATE,
             EventType::DELETE_ROWS => ChangeType::DELETE,
         };
         $this->changes->append(ChangeEvent::dml($type, $map->database, $map->table, $table,
-            $before, $after, $event->timestamp, $this->sql));
+            $before, $after, $event->timestamp, $source));
     }
 
     public function query(Event $event, string $file, ChangeEvent|QueryKind|XaCommand $query): ?Transaction
@@ -129,6 +119,13 @@ final class TransactionAssembler
     public function accept(Event $event, string $file): ?Transaction
     {
         $data = $event->data;
+        if ($event->type->isGroupHeader()) {
+            $this->finish();
+            $this->start = self::position($event);
+            $this->group = $data;
+            $this->gtid = $event->type->isNamedGtid() ? $data->identifier() : null;
+            return null;
+        }
         switch ($event->type) {
             case EventType::ROTATE:
             case EventType::FORMAT_DESCRIPTION:
@@ -140,30 +137,9 @@ final class TransactionAssembler
                     throw new BinlogException('XA_PREPARE 与当前分支不匹配');
                 }
                 return $this->complete($event, $file, null, $data->onePhase ? XaPhase::ONE_PHASE : XaPhase::PREPARE);
-            case EventType::GTID_TAGGED:
-            case EventType::GTID:
-            case EventType::ANONYMOUS_GTID:
-                $this->finish();
-                $this->start = self::position($event);
-                $this->group = $data;
-                if ($event->type !== EventType::ANONYMOUS_GTID) {
-                    $this->gtid = $data->identifier();
-                }
-                break;
-            case EventType::ROWS_QUERY:
-                $this->sql = $data->sql;
-                break;
             case EventType::TABLE_MAP:
                 if (!$this->begun || $this->xaEnded) {
                     throw new BinlogException('TABLE_MAP 缺少活动事务');
-                }
-                break;
-            case EventType::WRITE_ROWS:
-            case EventType::UPDATE_ROWS:
-            case EventType::PARTIAL_UPDATE_ROWS:
-            case EventType::DELETE_ROWS:
-                if ($data->endsStatement()) {
-                    $this->sql = null;
                 }
                 break;
             case EventType::XID:
@@ -218,16 +194,17 @@ final class TransactionAssembler
         if ($end->nextPosition <= $this->start) {
             throw new BinlogException('无效的事务结束位置');
         }
-        $transaction = new Transaction($this->gtid, $xid, $end->serverId, $this->serverUuid,
-            $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes->finish(),
-            $this->ddlEvents, $phase, $this->xaId, status: $status,
+        $metadata = new TransactionMetadata($this->gtid, $xid, $end->serverId, $this->serverUuid,
+            $file, $this->start, $end->nextPosition, $end->timestamp,
             originalCommitTimestamp: $this->group?->originalCommitTimestamp,
             immediateCommitTimestamp: $this->group?->immediateCommitTimestamp,
             lastCommitted: $this->group?->lastCommitted, sequenceNumber: $this->group?->sequenceNumber);
+        $transaction = new Transaction($metadata, $this->changes->finish(), $this->ddlEvents,
+            $phase, $this->xaId, status: $status);
         $this->group = null;
         $this->xaId = null;
         $this->xaEnded = false;
-        $this->start = $this->gtid = $this->sql = null;
+        $this->start = $this->gtid = null;
         $this->begun = false;
         $this->eventCount = 0;
         $this->ddlEvents = [];

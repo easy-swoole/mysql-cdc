@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Statement;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
+
 /** @param list<TableName> $tables */
-final class DropTable implements DdlStatement
+final class DropTable implements DdlStatementInterface
 {
     public function __construct(
         public readonly array $tables,

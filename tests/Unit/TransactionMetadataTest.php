@@ -109,4 +109,30 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         }
         self::assertSame(2_345_678, $first->getLastTransactionLag());
     }
+
+    public function testPreparedRowsKeepTerminalIdentityAndClocks(): void
+    {
+        $xid = "X'61',X'',1";
+        $events = [$this->query('CREATE TABLE t (id INT)'), $this->header(200, 100),
+            $this->query("XA START {$xid}"), ...$this->insert('t', 7), $this->query("XA END {$xid}"),
+            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
+        $this->session->run($this->initial, $events, $this->store, null);
+        $start = $this->store->load();
+        $body = "\0" . str_repeat("\xbb", 16) . pack('PCPP', 9, 2, 8, 10)
+            . substr(pack('P', (1 << 55) | 400), 0, 7) . substr(pack('P', 300), 0, 7) . "\xfc\x00\x02";
+        $header = $this->nextEvent(EventType::GTID, $body);
+        $end = $this->query("XA COMMIT {$xid}");
+        $seen = [];
+        $this->session->run($start, [$header, $end], $this->store,
+            static function (Transaction $tx) use (&$seen) { $seen[] = $tx; });
+        self::assertCount(1, $seen);
+        $tx = $seen[0];
+        self::assertSame($events[1]->data->identifier(), $tx->getPrepareGtid());
+        self::assertSame($header->data->identifier(), $tx->getGtid());
+        self::assertSame([$start->position, $end->nextPosition], [$tx->getStartPosition(), $tx->getEndPosition()]);
+        self::assertSame(strlen($header->raw) + strlen($end->raw), $tx->getBinlogBytes());
+        self::assertSame([300, 400, 8, 10], [$tx->getOriginalCommitTimestamp(), $tx->getImmediateCommitTimestamp(),
+            $tx->getLastCommitted(), $tx->getSequenceNumber()]);
+        self::assertSame(7, $tx->getEvents()[0]->getAfter()['id']);
+    }
 }

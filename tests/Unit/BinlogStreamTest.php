@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
@@ -28,6 +29,7 @@ final class BinlogStreamTest extends TestCase
         $packets = self::packets($file);
         $events = array_map($decoder->decode(...), $packets);
         self::assertSame($packets, array_column($events, 'raw'));
+        self::assertContainsOnlyInstancesOf(EventDataInterface::class, array_filter(array_column($events, 'data')));
         self::assertSame([
             EventType::ROTATE, EventType::FORMAT_DESCRIPTION, $gtidType, EventType::QUERY,
             $gtidType, EventType::QUERY, EventType::TABLE_MAP, EventType::WRITE_ROWS, EventType::XID,

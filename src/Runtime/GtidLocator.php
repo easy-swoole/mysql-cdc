@@ -6,7 +6,6 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Event;
-use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\GtidBaseline;
 use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
@@ -99,7 +98,7 @@ final class GtidLocator
                 continue;
             }
             if ($boundary === null) {
-                if (($type !== EventType::GTID && $type !== EventType::GTID_TAGGED) || !$gtid->matches($event->data)) {
+                if (!$type->isNamedGtid() || !$gtid->matches($event->data)) {
                     continue;
                 }
                 $start = $event->startPosition();

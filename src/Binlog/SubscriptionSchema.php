@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
@@ -13,7 +14,6 @@ use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateTable;
-use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
 use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 
@@ -59,7 +59,7 @@ final class SubscriptionSchema
             }
             return QueryKind::IGNORED;
         }
-        if (!$statement instanceof DdlStatement) {
+        if (!$statement instanceof DdlStatementInterface) {
             return $statement;
         }
         // 先确定原语句的对象。删库只剩一张表、跨库多表操作过滤后只剩一项，仍不是单表 DDL。

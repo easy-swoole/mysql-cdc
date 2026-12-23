@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
@@ -11,7 +12,6 @@ use EasySwoole\MysqlCdc\Schema\Statement\AlterDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateTable;
-use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\DropDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\DropTable;
 use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
@@ -28,13 +28,13 @@ final class DdlScope
     public function affectsStructure(Query $query, ?int $version): bool
     {
         $statement = QueryClassifier::classify($query, $version);
-        if (!$statement instanceof DdlStatement) {
+        if (!$statement instanceof DdlStatementInterface) {
             return $statement === QueryKind::MAINTENANCE && $this->subscribed('mysql');
         }
         return $this->filter($statement, $query) !== null;
     }
 
-    public function filter(DdlStatement $ddl, Query $query): ?DdlStatement
+    public function filter(DdlStatementInterface $ddl, Query $query): ?DdlStatementInterface
     {
         $foreignEncoding = preg_match('/[\x80-\xff]/', $query->sql) && !self::utf8($query->clientCharset);
         $statement = $this->scope($ddl, $query->database, $foreignEncoding);
@@ -59,7 +59,7 @@ final class DdlScope
         return $this->context->normalize($database) === $this->context->normalize($this->context->database);
     }
 
-    private function scope(DdlStatement $ddl, string $default, bool $foreignEncoding): ?DdlStatement
+    private function scope(DdlStatementInterface $ddl, string $default, bool $foreignEncoding): ?DdlStatementInterface
     {
         $matches = function (?string $database) use ($default, $foreignEncoding): bool {
             $database ??= $default;

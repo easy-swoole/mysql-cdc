@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\Binlog\Data\Rotate;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -14,8 +16,11 @@ final class BinlogHistory
 {
     public string $file;
 
-    /** 只在确认文件头结束的事件上提供该边界，不含后续业务字节。 */
-    public ?int $headerEnd = null;
+    private int $read;
+    private bool $stopped;
+    private ?Rotate $target;
+    private bool $initial;
+    private bool $awaitingSet;
     private array $successors = [];
 
     /** 崩溃恢复时可能没有 STOP。只接受启动时已关闭的文件及其紧邻的后继文件。 */
@@ -78,73 +83,87 @@ final class BinlogHistory
         return $this->trackFrom($checkpoint->file, $checkpoint->position, $events);
     }
 
-    /** @return Generator<string,Event> 跳转按事件所属文件判断边界，轮转本身仍属于旧文件。 */
-    public function byFile(Checkpoint $from, iterable $events): Generator
+    public function trackFrom(string $file, int $read, iterable $events): Generator
     {
-        foreach ($this->track($from, $events) as $event) {
-            yield $this->file => $event;
+        $this->start($file, $read);
+        foreach ($events as $event) {
+            $this->accept($event);
+            yield $event;
+            unset($event);
         }
     }
 
-    /** 从请求位置检查物理事件，独立于表结构和事务交付。 */
-    public function trackFrom(string $file, int $read, iterable $events): Generator
+    /** @return Generator<BinlogPosition|null,Event> 键只在本条事件确认新文件头时有值。 */
+    public function verified(Checkpoint $from, iterable $events): Generator
+    {
+        $this->start($from->file, $from->position);
+        foreach ($events as $event) {
+            yield $this->accept($event) => $event;
+            unset($event);
+        }
+    }
+
+    public function start(string $file, int $position): void
     {
         $this->file = $file;
-        $stopped = false;
-        $target = null;
-        $initial = true;
-        $awaitingSet = false;
-        foreach ($events as $event) {
-            $this->headerEnd = null;
-            $afterFormat = $awaitingSet;
-            if ($awaitingSet && !$event->type->isHeartbeat()) {
-                $awaitingSet = false;
-                if ($event->type !== EventType::PREVIOUS_GTIDS) {
-                    // 文件没有集合。冻结格式描述末尾，不能把第一笔事务一起确认。
-                    $this->headerEnd = $read;
-                }
+        $this->read = $position;
+        $this->stopped = $this->awaitingSet = false;
+        $this->target = null;
+        $this->initial = true;
+    }
+
+    /** 只在本条事件确认新文件头时返回位置。轮转事件本身仍属于旧文件。 */
+    public function accept(Event $event): ?BinlogPosition
+    {
+        $boundary = null;
+        $afterFormat = $this->awaitingSet;
+        if ($this->awaitingSet && !$event->type->isHeartbeat()) {
+            $this->awaitingSet = false;
+            if ($event->type !== EventType::PREVIOUS_GTIDS) {
+                // 文件没有集合。冻结格式描述末尾，不能把第一笔事务一起确认。
+                $boundary = new BinlogPosition($this->file, $this->read);
             }
-            if ($event->type === EventType::ROTATE) {
-                $next = $event->data->file;
-                if ($next !== $this->file) {
-                    $this->verifyRotation($event, $this->file, $read, $target?->file, $stopped);
-                    $target = $event->data;
-                } elseif ($target !== null || !$initial || $event->nextPosition !== 0 || $event->data->position !== $read) {
-                    throw self::mismatch($this->file, $read);
-                }
-            } elseif ($event->type === EventType::FORMAT_DESCRIPTION) {
-                if ($target !== null) {
-                    self::checkPosition($event, $target->file, $target->position);
-                    $this->file = $target->file;
-                    $awaitingSet = true;
-                    $target = null;
-                    $stopped = false;
-                    $read = $event->nextPosition;
-                } elseif ($initial) {
-                    // 位置 4 读取实际文件头，其他起点补发的格式描述仅用于解码。
-                    if ($read === 4) {
-                        self::checkPosition($event, $this->file, 4);
-                        $read = $event->nextPosition;
-                    } elseif ($event->nextPosition > $read) {
-                        throw self::mismatch($this->file, $read);
-                    }
-                } else {
-                    throw self::mismatch($this->file, $read);
-                }
-                $initial = false;
-            } elseif (!$event->type->isHeartbeat()) {
-                if ($target !== null || $stopped) {
-                    throw self::mismatch($target?->file ?? $this->file, $event->nextPosition);
-                }
-                self::checkPosition($event, $this->file, $read);
-                $initial = false;
-                $read = $event->nextPosition;
-                $stopped = $event->type === EventType::STOP;
-                if ($afterFormat && $event->type === EventType::PREVIOUS_GTIDS) {
-                    $this->headerEnd = $read;
-                }
-            }
-            yield $event;
         }
+        if ($event->type === EventType::ROTATE) {
+            $next = $event->data->file;
+            if ($next !== $this->file) {
+                $this->verifyRotation($event, $this->file, $this->read, $this->target?->file, $this->stopped);
+                $this->target = $event->data;
+            } elseif ($this->target !== null || !$this->initial || $event->nextPosition !== 0 || $event->data->position !== $this->read) {
+                throw self::mismatch($this->file, $this->read);
+            }
+        } elseif ($event->type === EventType::FORMAT_DESCRIPTION) {
+            if ($this->target !== null) {
+                self::checkPosition($event, $this->target->file, $this->target->position);
+                $this->file = $this->target->file;
+                $this->awaitingSet = true;
+                $this->target = null;
+                $this->stopped = false;
+                $this->read = $event->nextPosition;
+            } elseif ($this->initial) {
+                // 位置 4 读取实际文件头，其他起点补发的格式描述仅用于解码。
+                if ($this->read === 4) {
+                    self::checkPosition($event, $this->file, 4);
+                    $this->read = $event->nextPosition;
+                } elseif ($event->nextPosition > $this->read) {
+                    throw self::mismatch($this->file, $this->read);
+                }
+            } else {
+                throw self::mismatch($this->file, $this->read);
+            }
+            $this->initial = false;
+        } elseif (!$event->type->isHeartbeat()) {
+            if ($this->target !== null || $this->stopped) {
+                throw self::mismatch($this->target?->file ?? $this->file, $event->nextPosition);
+            }
+            self::checkPosition($event, $this->file, $this->read);
+            $this->initial = false;
+            $this->read = $event->nextPosition;
+            $this->stopped = $event->type === EventType::STOP;
+            if ($afterFormat && $event->type === EventType::PREVIOUS_GTIDS) {
+                $boundary = new BinlogPosition($this->file, $this->read);
+            }
+        }
+        return $boundary;
     }
 }

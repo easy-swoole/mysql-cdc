@@ -11,33 +11,50 @@ use Generator;
 /** @internal 物理连续性检查之后展开事务。外层 CRC 已验证，内部事件没有独立 CRC 和确认位置。 */
 final class TransactionPayload
 {
+    private ?Event $head = null;
+
+    /** 只读行流和采集窗口也沿用相同的组头检查。 */
     public static function expand(iterable $events, DecodeMode $mode = DecodeMode::FULL): Generator
     {
-        $head = null;
+        $payload = new self();
         foreach ($events as $event) {
-            if ($event->type !== EventType::TRANSACTION_PAYLOAD) {
-                if (!$event->type->isHeartbeat()) {
-                    $head = match ($event->type) {
-                        EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID => $event,
-                        default => null,
-                    };
-                }
+            $inner = $payload->accept($event, $mode);
+            if ($inner === null) {
                 yield $event;
-                continue;
+            } else {
+                foreach ($inner as $item) {
+                    yield $item;
+                }
+                unset($item);
             }
-            if (!$head) {
-                throw new BinlogException('压缩事务缺少组头');
+            unset($event, $inner);
+        }
+    }
+
+    /** 普通事件原样处理。只有压缩载荷需要额外迭代器。 */
+    public function accept(Event $event, DecodeMode $mode = DecodeMode::FULL): ?Generator
+    {
+        if ($event->type !== EventType::TRANSACTION_PAYLOAD) {
+            if (!$event->type->isHeartbeat()) {
+                $this->head = $event->type->isGroupHeader() ? $event : null;
             }
-            $length = $head->data?->transactionLength();
-            if ($length !== null && $event->nextPosition - $head->startPosition() !== $length) {
-                throw new BinlogException('压缩事务与组头声明的物理长度不匹配');
-            }
-            $head = null;
-            try {
-                yield from self::unpack($event, $mode);
-            } catch (ProtocolException | BinlogException $e) {
-                throw new BinlogException("事务载荷解码失败，下一位置 {$event->nextPosition}：" . $e->getMessage(), 0, $e);
-            }
+            return null;
+        }
+        $head = $this->head ?? throw new BinlogException('压缩事务缺少组头');
+        $this->head = null;
+        $length = $head->data?->transactionLength();
+        if ($length !== null && $event->nextPosition - $head->startPosition() !== $length) {
+            throw new BinlogException('压缩事务与组头声明的物理长度不匹配');
+        }
+        return self::checked($event, $mode);
+    }
+
+    private static function checked(Event $event, DecodeMode $mode): Generator
+    {
+        try {
+            yield from self::unpack($event, $mode);
+        } catch (ProtocolException | BinlogException $e) {
+            throw new BinlogException("事务载荷解码失败，下一位置 {$event->nextPosition}：" . $e->getMessage(), 0, $e);
         }
     }
 
@@ -89,10 +106,9 @@ final class TransactionPayload
                 $final = $remaining === 0 && $offset === strlen($pending);
                 $allowed = match ($event->type) {
                     EventType::XID, EventType::XA_PREPARE => $final,
-                    EventType::TABLE_MAP, EventType::WRITE_ROWS, EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS,
-                    EventType::DELETE_ROWS, EventType::ROWS_QUERY => !$final,
+                    EventType::TABLE_MAP, EventType::ROWS_QUERY => !$final,
                     EventType::QUERY => true,
-                    default => false,
+                    default => !$final && $event->type->isRows(),
                 };
                 if (!$allowed) {
                     throw new BinlogException("非法内部事件或事务边界：{$event->type->name}");

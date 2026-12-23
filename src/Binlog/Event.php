@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
+
 /** 单个 v4 事件。raw 保留线上的完整事件，data 为已支持的事件体。 */
 final class Event
 {
@@ -18,7 +20,7 @@ final class Event
         public readonly int $nextPosition,
         public readonly int $flags,
         public readonly Checksum $checksum,
-        public readonly ?EventData $data,
+        public readonly ?EventDataInterface $data,
         /** 内部事件沿用外层物理跨度。普通事件的两个字段均为空。 */
         private readonly ?int $payloadStart = null,
         public readonly ?bool $payloadLast = null,

@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog\Data;
 
-use EasySwoole\MysqlCdc\Binlog\EventData;
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 
-final class Heartbeat implements EventData
+
+final class Heartbeat implements EventDataInterface
 {
     public function __construct(public readonly string $file)
     {

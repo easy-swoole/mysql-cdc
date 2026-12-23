@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog\Data;
 
-use EasySwoole\MysqlCdc\Binlog\EventData;
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\Mysqli\Exception\ProtocolException;
 
-final class Gtid implements EventData
+final class Gtid implements EventDataInterface
 {
     private function __construct(
         public readonly int $flags,

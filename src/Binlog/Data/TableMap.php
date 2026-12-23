@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog\Data;
 
-use EasySwoole\MysqlCdc\Binlog\EventData;
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 
-final class TableMap implements EventData
+final class TableMap implements EventDataInterface
 {
     private function __construct(
         public readonly int $tableId,

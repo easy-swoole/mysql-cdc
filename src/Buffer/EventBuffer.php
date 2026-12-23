@@ -21,7 +21,7 @@ final class EventBuffer
 
     public function append(Event $event): void
     {
-        $last = $this->pending ? $this->pending[array_key_last($this->pending)]->getSql() : null;
+        $last = $this->pending ? $this->pending[array_key_last($this->pending)]->source() : $this->file?->lastSource();
         $this->bytes += EventCodec::estimate($event, $last);
         $this->pending[] = $event;
         ++$this->count;
@@ -38,7 +38,7 @@ final class EventBuffer
     {
         $this->count += count($events);
         if ($this->file === null) {
-            $last = $this->pending ? $this->pending[array_key_last($this->pending)]->getSql() : null;
+            $last = $this->pending ? $this->pending[array_key_last($this->pending)]->source() : null;
             foreach ($events as $event) {
                 $this->bytes += EventCodec::estimate($event, $last);
                 if ($this->bytes > $this->options->bytes) {
@@ -50,11 +50,11 @@ final class EventBuffer
                     $this->bytes = 0;
                     break;
                 }
-                $last = $event->getSql();
+                $last = $event->source();
             }
         }
         if ($this->file !== null) {
-            $this->file->appendBlock($block);
+            $this->file->appendBlock($block, $events);
         } else {
             array_push($this->pending, ...$events);
         }

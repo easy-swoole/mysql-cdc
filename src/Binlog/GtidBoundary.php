@@ -34,9 +34,8 @@ final class GtidBoundary
     {
         $type = $event->type;
         $terminal = $type === EventType::XID || $type === EventType::XA_PREPARE || $type === EventType::TRANSACTION_PAYLOAD;
-        if (in_array($type, [
+        if ($type->isGroupHeader() || in_array($type, [
             EventType::ROTATE, EventType::STOP, EventType::FORMAT_DESCRIPTION, EventType::PREVIOUS_GTIDS,
-            EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID,
         ], true) || $event->nextPosition > $this->end
             || ($terminal && $event->nextPosition < $this->end)
             || ($event->nextPosition === $this->end && !$terminal && $type !== EventType::QUERY)) {

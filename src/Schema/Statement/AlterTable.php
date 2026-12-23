@@ -4,10 +4,11 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Statement;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 
 /** @param list<AlterOperation> $operations */
-final class AlterTable implements DdlStatement
+final class AlterTable implements DdlStatementInterface
 {
     public function __construct(
         public readonly TableName $table,

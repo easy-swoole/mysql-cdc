@@ -101,6 +101,7 @@ final class ReplicationConnection
                     throw new RuntimeException('Binlog 流收到未知响应');
                 }
                 $event = $decoder->decode(substr($packet, 1), $this->mode);
+                unset($packet);
                 if ($expected !== null && !$event->type->isHeartbeat()) {
                     if ($event->type !== $expected || ($expected === EventType::ROTATE
                         && ($event->nextPosition !== 0 || ($set === null && $event->data->file !== $file)
@@ -110,6 +111,7 @@ final class ReplicationConnection
                     $expected = $expected === EventType::ROTATE ? EventType::FORMAT_DESCRIPTION : null;
                 }
                 yield $event;
+                unset($event);
             }
         } finally {
             $this->close();

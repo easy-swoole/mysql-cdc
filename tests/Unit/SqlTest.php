@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Exception\SqlGenerationException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionMetadata;
 use PHPUnit\Framework\Attributes\TestWith;
 
 final class SqlTest extends SubscriptionTestCase
@@ -26,7 +27,7 @@ final class SqlTest extends SubscriptionTestCase
 
     private function tx(Event ...$events): Transaction
     {
-        return new Transaction(null, 1, 1, 'uuid', 'file', 4, 100, 123, $events, []);
+        return new Transaction(new TransactionMetadata(null, 1, 1, 'uuid', 'file', 4, 100, 123), $events, []);
     }
 
     #[TestWith(['FLOAT', 0.0, -0.0])]

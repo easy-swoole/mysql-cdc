@@ -89,17 +89,25 @@ final class CheckpointTracker
         return $this->timestamp;
     }
 
-    /** 已完成交付或无需交付。缺失 XA 只推进位置，绝不删除准备段。 */
-    public function record(Transaction $tx, bool $missingXa): void
+    private function confirm(Transaction $tx): void
     {
         $this->progress?->confirm();
         $this->timestamp = $tx->getTimestamp();
         $this->lastGtid = $tx->getGtid();
         $this->processed = $tx->getEndPosition();
-        if ($missingXa) {
-            $this->savePosition($this->file, $this->processed);
-            return;
-        }
+    }
+
+    /** 调用方明确放弃缺失的结束段。只确认位点，绝不删除准备段。 */
+    public function skipMissingXa(Transaction $tx): void
+    {
+        $this->confirm($tx);
+        $this->savePosition($this->file, $this->processed);
+    }
+
+    /** 已完成交付或无需交付。零行 XA 也必须按完整分支处理。 */
+    public function record(Transaction $tx): void
+    {
+        $this->confirm($tx);
         if ($tx->isXa() || $tx->isDdl()) {
             $this->savePosition($this->file, $this->processed, $tx);
             return;

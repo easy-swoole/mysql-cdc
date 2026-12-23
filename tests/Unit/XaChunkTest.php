@@ -27,6 +27,7 @@ use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 use EasySwoole\MysqlCdc\Storage\XaStore;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionMetadata;
 use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -269,7 +270,7 @@ final class XaChunkTest extends SubscriptionTestCase
         foreach ([[], ['id' => 2], ['id' => 3]] as $image) {
             $buffer->append(Event::dml(ChangeType::INSERT, 'test', 't', $table, null, $image, 1, null));
         }
-        XaStore::prepare($this->db, new Transaction(null, null, 1, 'source', self::FILE, 4, $this->position, 1,
+        XaStore::prepare($this->db, new Transaction(new TransactionMetadata(null, null, 1, 'source', self::FILE, 4, $this->position, 1),
             $buffer->finish(), [], XaPhase::PREPARE, self::XID));
         if ($broken) {
             $this->db->exec("UPDATE cdc_xa_chunk SET payload = X'00' WHERE sequence=2");
@@ -357,5 +358,26 @@ final class XaChunkTest extends SubscriptionTestCase
         $this->store->clear();
         self::assertSame(0, $this->db->query("SELECT count(*) FROM sqlite_master
             WHERE name IN ('cdc_xa_chunk','cdc_xa_transaction','cdc_xa_delete')")->fetchColumn());
+    }
+
+    public function testMissingBranchAndEmptyBranchHaveDistinctConfirmationPaths(): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $session = new SubscriptionSession(monitor: $monitor);
+        $missing = [];
+        $input = [$this->query('XA START ' . self::XID), $this->query('XA END ' . self::XID),
+            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a'),
+            $this->query("XA COMMIT X'62',X'',1"), $this->query('XA ROLLBACK ' . self::XID)];
+        $session->run($this->base, $input, $this->store, static fn() => self::fail('零行不交付'),
+            function (Transaction $tx) use (&$missing): bool {
+                $missing[] = $tx->getXaId();
+                self::assertSame(self::XID, $this->store->pendingXa()[0]['xid']);
+                return true;
+            });
+        self::assertSame(["X'62',X'',1"], $missing);
+        self::assertSame([], $this->store->pendingXa());
+        self::assertSame($this->position, $this->store->load()->position);
+        self::assertSame(3, $monitor->snapshot()->getProcessedTransactions());
+        self::assertSame(0, $monitor->snapshot()->getDeliveredTransactions());
     }
 }

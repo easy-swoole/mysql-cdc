@@ -32,7 +32,7 @@ final class GtidBaseline
                 continue;
             }
             if ($boundary === null) {
-                if (!in_array($event->type, [EventType::GTID, EventType::GTID_TAGGED], true)) {
+                if (!$event->type->isNamedGtid()) {
                     if ($target && in_array($event->type, [EventType::STOP, EventType::ROTATE], true)) {
                         return null;
                     }

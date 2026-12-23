@@ -4,14 +4,23 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Buffer;
 
+use EasySwoole\MysqlCdc\Binlog\Data\RowsQuery;
 use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\TransactionBufferException;
 use Generator;
 
-/** @internal 匿名文件。首尾各存八字节长度，前后遍历都只需保留一个块。 */
+/** @internal 匿名文件。首尾各存块长及续用 SQL 的来源偏移，无需建立随块数增长的索引。 */
 final class EventFile
 {
+    private const FRAME = 16;
+    private const NO_SOURCE = -1;
+    // 仅判断下一块是否仍属同一语句。写端不延长已落盘 SQL 的生命周期。
+    private ?\WeakReference $last = null;
+    private int $origin = self::NO_SOURCE;
+    private int $cachedOrigin = self::NO_SOURCE;
+    private ?RowsQuery $cachedSource = null;
+
     /** @var resource */
     private $handle;
     private int $length = 0;
@@ -36,21 +45,33 @@ final class EventFile
                 $this->ddl[spl_object_id($event)] = $event;
             }
         }
-        foreach (EventCodec::blocks($events) as $block) {
-            $this->appendBlock($block);
+        foreach (EventCodec::groups($events, $this->lastSource()) as $rows) {
+            $this->appendBlock(EventCodec::encode($rows, $this->lastSource()), $rows);
         }
     }
 
-    /** XA 恢复已经验证并解码过块，直接保留原始载荷。 */
-    public function appendBlock(string $block): void
+    public function lastSource(): ?RowsQuery
     {
-        $size = pack('P', strlen($block));
-        foreach ([$size, $block, $size] as $part) {
+        return $this->last?->get();
+    }
+
+    /** XA 恢复已经验证并解码过块，直接保留原始载荷。 */
+    public function appendBlock(string $block, array $events): void
+    {
+        $previous = $this->lastSource();
+        $origin = $previous !== null && $previous === $events[0]->source() ? $this->origin : self::NO_SOURCE;
+        $last = $events[array_key_last($events)]->source();
+        if ($last !== $previous) {
+            $this->last = $last === null ? null : \WeakReference::create($last);
+            $this->origin = $this->length;
+        }
+        $frame = pack('PP', strlen($block), $origin);
+        foreach ([$frame, $block, $frame] as $part) {
             if (@fwrite($this->handle, $part) !== strlen($part)) {
                 throw new TransactionBufferException('事务缓存写入不完整');
             }
         }
-        $this->length += strlen($block) + 16;
+        $this->length += strlen($block) + 2 * self::FRAME;
     }
 
     public function flush(): void
@@ -72,29 +93,37 @@ final class EventFile
         return $bytes;
     }
 
-    /** 每次按局部偏移定位，支持交错遍历同一集合。 */
+    /** 每个块直接指向包含原文的块。首尾一致才能按任一方向定位。 */
+    private function frame(int $pos, bool $reverse): array
+    {
+        $header = $this->read($reverse ? $pos - self::FRAME : $pos, self::FRAME);
+        ['size' => $size, 'origin' => $origin] = unpack('Psize/Porigin', $header);
+        if ($size < 32 || $size > ($reverse ? $pos : $this->length - $pos) - 2 * self::FRAME) {
+            throw new TransactionBufferException('事务缓存块长度错误');
+        }
+        $start = $reverse ? $pos - 2 * self::FRAME - $size : $pos;
+        if ($origin < self::NO_SOURCE || $origin >= $start
+            || $this->read($reverse ? $start : $start + self::FRAME + $size, self::FRAME) !== $header) {
+            throw new TransactionBufferException('事务缓存块首尾或来源偏移错误');
+        }
+        return [$start, $origin, $this->read($start + self::FRAME, $size)];
+    }
+
     private function blocks(bool $reverse, ?int $pos = null): Generator
     {
         $pos ??= $reverse ? $this->length : 0;
         while ($reverse ? $pos > 0 : $pos < $this->length) {
-            $header = $this->read($reverse ? $pos - 8 : $pos, 8);
-            $size = unpack('P', $header)[1];
-            if ($size < 32 || $size > ($reverse ? $pos : $this->length - $pos) - 16) {
-                throw new TransactionBufferException('事务缓存块长度错误');
-            }
-            $start = $reverse ? $pos - 16 - $size : $pos;
-            if ($this->read($reverse ? $start : $start + 8 + $size, 8) !== $header) {
-                throw new TransactionBufferException('事务缓存块首尾长度不一致');
-            }
-            yield $start => $this->read($start + 8, $size);
-            $pos = $reverse ? $start : $start + 16 + $size;
+            [$start, $origin, $block] = $this->frame($pos, $reverse);
+            yield $start => [$origin, $block];
+            $pos = $reverse ? $start : $start + 2 * self::FRAME + strlen($block);
+            unset($block);
         }
     }
 
     /** 准备 XA 直接复用编码块。先验证文件内容，防止把损坏块发布到正式断点。 */
     public function verifiedBlocks(): Generator
     {
-        foreach ($this->blocks(false) as $block) {
+        foreach ($this->blocks(false) as [, $block]) {
             try {
                 EventCodec::verifiedBody($block);
             } catch (\UnexpectedValueException $error) {
@@ -105,10 +134,26 @@ final class EventFile
     }
 
     /** @return list<Event> */
-    private function decode(string $block): array
+    private function decode(int $start, int $origin, string $block): array
     {
         try {
-            return EventCodec::decode($block, $this->ddl);
+            $previous = null;
+            if ($origin !== self::NO_SOURCE) {
+                if ($this->cachedOrigin !== $origin) {
+                    [, , $anchor] = $this->frame($origin, false);
+                    $this->cachedSource = EventCodec::lastSource($anchor);
+                    $this->cachedOrigin = $origin;
+                    unset($anchor);
+                }
+                $previous = $this->cachedSource;
+            }
+            $events = EventCodec::decode($block, $this->ddl, $previous);
+            $last = $events[array_key_last($events)]->source();
+            if ($last !== null && $last !== $previous) {
+                $this->cachedOrigin = $start;
+                $this->cachedSource = $last;
+            }
+            return $events;
         } catch (\Throwable $error) {
             throw new TransactionBufferException('事务缓存解码失败', 0, $error);
         }
@@ -133,13 +178,13 @@ final class EventFile
             $position = $reverse ? $this->length : $this->end;
         }
 
-        foreach ($this->blocks($reverse, $position) as $start => $block) {
-            $events = $this->decode($block);
+        foreach ($this->blocks($reverse, $position) as $start => [$origin, $block]) {
+            $events = $this->decode($start, $origin, $block);
             $first = $reverse ? $cursor - count($events) : $cursor;
             if (isset($events[$index - $first])) {
                 $this->first = $first;
                 $this->start = $start;
-                $this->end = $start + strlen($block) + 16;
+                $this->end = $start + strlen($block) + 2 * self::FRAME;
                 $this->cached = $events;
                 return $events[$index - $first];
             }
@@ -151,8 +196,8 @@ final class EventFile
 
     public function events(bool $reverse): Generator
     {
-        foreach ($this->blocks($reverse) as $block) {
-            $events = $this->decode($block);
+        foreach ($this->blocks($reverse) as $start => [$origin, $block]) {
+            $events = $this->decode($start, $origin, $block);
             if ($reverse) {
                 for ($i = count($events) - 1; $i >= 0; --$i) {
                     yield $events[$i];

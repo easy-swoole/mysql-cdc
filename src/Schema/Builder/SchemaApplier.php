@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Builder;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterDatabase;
@@ -11,7 +12,6 @@ use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
 use EasySwoole\MysqlCdc\Schema\Statement\CharsetOption;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateTable;
-use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\DropDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\DropTable;
 use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
@@ -32,7 +32,7 @@ final class SchemaApplier
      * @param array<string,array<string,Table>> $tables
      * @return array{array, array, list<SchemaChange>}
      */
-    public function apply(DdlStatement $statement, array $tables, array $collations): array
+    public function apply(DdlStatementInterface $statement, array $tables, array $collations): array
     {
         $context = $this->context;
         $changes = [];

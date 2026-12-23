@@ -50,6 +50,7 @@ final class SubscriptionRetry
                     $this->monitor->subscribing();
                 }
                 yield $event;
+                unset($event);
             }
         } catch (Throwable $error) {
             $this->failed($error, $phase);

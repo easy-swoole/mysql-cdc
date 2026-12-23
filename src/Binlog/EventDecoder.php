@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 use EasySwoole\MysqlCdc\Binlog\Data\FormatDescription;
 use EasySwoole\MysqlCdc\Binlog\Data\Gtid;
 use EasySwoole\MysqlCdc\Binlog\Data\Heartbeat;
@@ -74,8 +75,11 @@ final class EventDecoder
             $header['nextPosition'], $header['flags'], $checksum, $data);
     }
 
-    private function decodeBody(EventType $type, Reader $body): ?EventData
+    private function decodeBody(EventType $type, Reader $body): ?EventDataInterface
     {
+        if ($type->isRows()) {
+            return Rows::decode($body, $type->isUpdateRows());
+        }
         return match ($type) {
             EventType::FORMAT_DESCRIPTION => FormatDescription::decode($body),
             EventType::ROTATE => new Rotate($body->uint64(), $this->nonEmpty($body, $type)),
@@ -89,8 +93,6 @@ final class EventDecoder
             EventType::QUERY => Query::decode($body),
             EventType::ROWS_QUERY => $this->rowsQuery($body),
             EventType::TABLE_MAP => TableMap::decode($body),
-            EventType::WRITE_ROWS, EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS, EventType::DELETE_ROWS
-                => Rows::decode($body, $type === EventType::UPDATE_ROWS || $type === EventType::PARTIAL_UPDATE_ROWS),
             // 未解码的事件照常交给原始流调用方，不推断其事务语义。
             default => null,
         };

@@ -267,6 +267,23 @@ final class ContinuityTest extends SubscriptionTestCase
         $events = [$rotate, $this->events[13], $this->events[15], $first];
         $history = new BinlogHistory();
         self::assertSame($events, iterator_to_array($history->track($start, $events), false));
-        self::assertNull($history->headerEnd);
+        foreach ($history->verified($start, $events) as $boundary => $event) {
+            self::assertNull($boundary);
+        }
+    }
+
+    #[TestWith([true, 157])]
+    #[TestWith([false, 126])]
+    public function testHeaderBoundaryBelongsToCurrentEvent(bool $set, int $end): void
+    {
+        $history = new BinlogHistory();
+        $history->start(self::FILE, $this->position);
+        foreach ([$this->nextStop(), $this->events[12], $this->events[13], $this->events[15]] as $event) {
+            self::assertNull($history->accept($event));
+        }
+        $first = $set ? $this->events[14] : self::event(EventType::IGNORABLE, '', 145);
+        $boundary = $history->accept($first);
+        self::assertSame(['binlog.000003', $end], [$boundary->file, $boundary->position]);
+        self::assertNull($history->accept($this->events[15]));
     }
 }

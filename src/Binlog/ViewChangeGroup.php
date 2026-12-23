@@ -27,7 +27,7 @@ final class ViewChangeGroup
             throw new BootstrapException('VIEW_CHANGE 缺少独立的 GTID 和 BEGIN');
         }
         $this->begun = $this->gtid && $control === QueryKind::BEGIN;
-        $this->gtid = $type === EventType::GTID || $type === EventType::GTID_TAGGED;
+        $this->gtid = $type->isNamedGtid();
         return $this->waitingCommit;
     }
 

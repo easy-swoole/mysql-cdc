@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Parser;
 
+use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterDatabase;
@@ -11,7 +12,6 @@ use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateTable;
-use EasySwoole\MysqlCdc\Schema\Statement\DdlStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\DropDatabase;
 use EasySwoole\MysqlCdc\Schema\Statement\DropTable;
 use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
@@ -22,7 +22,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
 /** 无状态入口。解析时保留未限定的库名，应用时才结合默认库解析。 */
 final class DdlParser
 {
-    public static function parse(string $sql, ?int $serverVersion = null, string $sqlMode = ''): DdlStatement
+    public static function parse(string $sql, ?int $serverVersion = null, string $sqlMode = ''): DdlStatementInterface
     {
         $s = Lexer::scan($sql, $serverVersion, $sqlMode);
         $statement = self::tryParseTokens($s);
@@ -37,7 +37,7 @@ final class DdlParser
     }
 
     /** @internal 只对非目标语句返回 null。保留调用方的游标，目标语法错误直接抛出。 */
-    public static function tryParseTokens(TokenStream $tokens): ?DdlStatement
+    public static function tryParseTokens(TokenStream $tokens): ?DdlStatementInterface
     {
         $s = clone $tokens;
         $statement = match (true) {
@@ -55,7 +55,7 @@ final class DdlParser
         return $statement;
     }
 
-    private static function create(TokenStream $s): ?DdlStatement
+    private static function create(TokenStream $s): ?DdlStatementInterface
     {
         if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $optional = $s->ifExists(true);
@@ -106,7 +106,7 @@ final class DdlParser
         return new AlterTable($table, [new AlterOperation(AlterOperationType::ADD_INDEX, $index)]);
     }
 
-    private static function alter(TokenStream $s): ?DdlStatement
+    private static function alter(TokenStream $s): ?DdlStatementInterface
     {
         if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $database = SchemaOptions::startsDatabaseOption($s) ? null : $s->identifier();
@@ -137,7 +137,7 @@ final class DdlParser
         return new RenameTable($pairs);
     }
 
-    private static function drop(TokenStream $s): ?DdlStatement
+    private static function drop(TokenStream $s): ?DdlStatementInterface
     {
         if ($s->takeAny('DATABASE', 'SCHEMA')) {
             $optional = $s->ifExists();

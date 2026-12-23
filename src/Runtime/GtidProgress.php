@@ -41,7 +41,7 @@ final class GtidProgress
             }
         } elseif ($item->type === EventType::ANONYMOUS_GTID) {
             throw new CheckpointException(CheckpointError::HISTORY_MISMATCH, 'GTID 模式不能接收匿名组');
-        } elseif ($item->type === EventType::GTID || $item->type === EventType::GTID_TAGGED) {
+        } elseif ($item->type->isNamedGtid()) {
             $id = GtidIdentifier::fromGtid($item->data);
             if ($this->current !== null || $this->set->contains($id)) {
                 throw new CheckpointException(CheckpointError::HISTORY_MISMATCH, "GTID 组重叠或已被覆盖：{$id}");
