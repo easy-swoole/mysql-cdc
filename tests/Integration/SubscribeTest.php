@@ -59,10 +59,10 @@ final class SubscribeTest extends MySqlTestCase
     /** 每次只确认一个事务，然后重连，检验下一次读取的真实起点。 */
     private static function nextTransaction(MysqlCdc $cdc): Transaction
     {
-        $cdc->subscribe(function (Transaction $tx) use ($cdc, &$transaction): void {
+        $cdc->setOnTransaction(function (Transaction $tx) use ($cdc, &$transaction): void {
             $transaction = $tx;
             $cdc->stop();
-        }, StartupMode::RESUME);
+        })->subscribe(StartupMode::RESUME);
         $saved = $cdc->getCheckpoint();
         self::assertSame($transaction->getBinlogFile(), $saved->file);
         self::assertSame($transaction->getEndPosition(), $saved->position);
@@ -71,26 +71,18 @@ final class SubscribeTest extends MySqlTestCase
         return $transaction;
     }
 
-    public function testMissingGtidCannotHideSourceHistoryMismatch(): void
+    public function testMissingGtidKeepsOriginalCheckpoint(): void
     {
         $this->runWithTables(function (Connection $sql, MysqlCdc $cdc): void {
             $start = $cdc->initialize();
             $missing = $start->serverUuid . ':9223372036854775806';
-            foreach ([CheckpointError::INVALID_POSITION, CheckpointError::HISTORY_MISMATCH] as $reason) {
-                if ($reason === CheckpointError::HISTORY_MISMATCH) {
-                    // 模拟同名文件前缀已改变，不操作源端的日志。
-                    $db = new PDO('sqlite:' . $this->config->getSqlitePath());
-                    $db->prepare('UPDATE cdc_checkpoint SET history_digest = ?')->execute([str_repeat('0', 64)]);
-                }
-                $old = $cdc->getCheckpoint();
-                try {
-                    $cdc->seekToGtid($missing);
-                    self::fail();
-                } catch (CheckpointException $error) {
-                    self::assertSame($reason, $error->reason);
-                }
-                self::assertEquals($old, $cdc->getCheckpoint());
+            try {
+                $cdc->seekToGtid($missing);
+                self::fail();
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
             }
+            self::assertEquals($start, $cdc->getCheckpoint());
         });
     }
 
@@ -125,7 +117,7 @@ final class SubscribeTest extends MySqlTestCase
                     self::assertSame(10, $row->after['id']);
                     break;
                 }
-                $first->subscribe(static function (Transaction $tx) use ($first, $second, $dir): void {
+                $first->setOnTransaction(static function (Transaction $tx) use ($first, $second, $dir): void {
                     self::assertSame(1, $tx->getEventCount());
                     $other = self::nextTransaction($second);
                     self::assertSame(1, $other->getEventCount());
@@ -135,7 +127,7 @@ final class SubscribeTest extends MySqlTestCase
                     self::assertSame(10, $tx->getEvents()[0]->getAfter()['id']);
                     self::assertSame(['.', '..'], scandir($dir));
                     $first->stop();
-                }, StartupMode::RESUME);
+                })->subscribe(StartupMode::RESUME);
                 self::assertSame('cdc_test', $first->getCheckpoint()->database);
             } finally {
                 $sql->query('ROLLBACK');
@@ -167,13 +159,13 @@ final class SubscribeTest extends MySqlTestCase
             $saved = $cdc->getCheckpoint();
             self::assertSame([$initial->file, $ends[3]], [$saved->file, $saved->position]);
             $seen = [];
-            $cdc->subscribe(static function (Transaction $tx) use (&$seen, $cdc, $ends): void {
+            $cdc->setOnTransaction(static function (Transaction $tx) use (&$seen, $cdc, $ends): void {
                 self::assertSame($ends[3], $cdc->getCheckpoint()->position);
                 $seen[] = $tx->getEvents()[0]->getAfter()['id'];
                 if (count($seen) === 2 || end($seen) === 5) {
                     $cdc->stop();
                 }
-            }, StartupMode::RESUME);
+            })->subscribe(StartupMode::RESUME);
             self::assertSame([4, 5], $seen);
             self::assertSame($ends[5], $cdc->getCheckpoint()->position);
         });
@@ -209,8 +201,9 @@ final class SubscribeTest extends MySqlTestCase
             self::assertSame(4, $count);
             foreach ([
                 static fn() => $cdc->seekToGtid($groups[1]),
-                static fn() => $cdc->subscribe(static fn() => self::fail('禁止部分交付'),
-                    onDisconnect: static fn() => self::fail('超限不能重连')),
+                static fn() => $cdc->setOnTransaction(static fn() => self::fail('禁止部分交付'))
+                    ->setOnDisconnect(static fn() => self::fail('超限不能重连'))
+                    ->subscribe(),
             ] as $run) {
                 try {
                     $run();
@@ -323,7 +316,7 @@ final class SubscribeTest extends MySqlTestCase
                 $sql->query("INSERT INTO {$b} VALUES (1,'abc',12.3,X'00FF','')");
                 $fresh = $cdc->syncSchema();
                 self::assertSame($start->position, $fresh->position);
-                self::assertSame($start->historyDigest, $fresh->historyDigest);
+                self::assertSame($start->file, $fresh->file);
                 $insert = self::nextTransaction($cdc);
                 $sql->query("UPDATE {$b} SET k='xyz', n=44.9, flags='a,b' WHERE tenant=1 AND k='abc'");
                 $update = self::nextTransaction($cdc);
@@ -466,10 +459,10 @@ final class SubscribeTest extends MySqlTestCase
             $done = new Channel(1);
             Coroutine::create(static function () use ($cdc, $done): void {
                 try {
-                    $cdc->subscribe(static function () use ($cdc): void {
+                    $cdc->setOnTransaction(static function () use ($cdc): void {
                         $cdc->stop();
                         self::fail('空闲停止后不能再交付下一笔事务');
-                    });
+                    })->subscribe();
                     $done->push(true);
                 } catch (\Throwable $error) {
                     $done->push($error);
@@ -505,10 +498,10 @@ final class SubscribeTest extends MySqlTestCase
             $sql->query("INSERT INTO {$a} VALUES (1, 2)");
             $failure = new RuntimeException('轮转后回调失败');
             try {
-                $cdc->subscribe(static function (Transaction $tx) use (&$failed, $failure): void {
+                $cdc->setOnTransaction(static function (Transaction $tx) use (&$failed, $failure): void {
                     $failed = $tx;
                     throw $failure;
-                });
+                })->subscribe();
                 self::fail('回调异常必须传播');
             } catch (RuntimeException $error) {
                 self::assertSame($failure, $error);
@@ -536,7 +529,7 @@ final class SubscribeTest extends MySqlTestCase
             $seen = [];
             $failure = new RuntimeException('下游失败');
             try {
-                $cdc->subscribe(function (Transaction $tx) use ($cdc, &$seen, $initial, $failure): void {
+                $cdc->setOnTransaction(function (Transaction $tx) use ($cdc, &$seen, $initial, $failure): void {
                     $seen[] = $tx;
                     if (count($seen) === 1) {
                         self::assertEquals($initial, $cdc->getCheckpoint());
@@ -549,7 +542,7 @@ final class SubscribeTest extends MySqlTestCase
                     }
                     self::assertSame($seen[0]->getEndPosition(), $cdc->getCheckpoint()->position);
                     throw $failure;
-                });
+                })->subscribe();
                 self::fail('回调异常必须传播');
             } catch (RuntimeException $error) {
                 self::assertSame($failure, $error);
@@ -633,12 +626,12 @@ Swoole\Coroutine\run(function () use ($argv) {
     $config = new EasySwoole\MysqlCdc\Config(json_decode($argv[1], true));
     $config->setPassword((string) getenv('CDC_TEST_PASSWORD'));
     $cdc = new EasySwoole\MysqlCdc\MysqlCdc($config);
-    $cdc->subscribe(function ($tx) {
+    $cdc->setOnTransaction(function ($tx) {
         if ($tx->isDdl()) {
             echo $tx->getStartPosition(), "\n";
             Swoole\Coroutine::sleep(20);
         }
-    }, EasySwoole\MysqlCdc\StartupMode::RESUME);
+    })->subscribe(EasySwoole\MysqlCdc\StartupMode::RESUME);
 });
 PHP;
         $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a) use ($worker): void {

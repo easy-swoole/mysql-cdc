@@ -4,12 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Docker;
 
-use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
-use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
@@ -104,8 +102,8 @@ final class RecoveryTest extends MySqlTestCase
                 $timeout = Timer::after(120000, $cdc->stop(...));
                 try {
                     $attempts = [];
-                    $cdc->subscribe(static fn() => self::fail('首次建点前不应交付'),
-                        onDisconnect: function (DisconnectEvent $event) use ($id, $cdc, &$sql, &$attempts): bool {
+                    $cdc->setOnTransaction(static fn() => self::fail('首次建点前不应交付'))
+                        ->setOnDisconnect(function (DisconnectEvent $event) use ($id, $cdc, &$sql, &$attempts): bool {
                             self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
                             $attempts[] = $event->getAttempts();
                             self::assertLessThanOrEqual(2, count($attempts));
@@ -117,7 +115,7 @@ final class RecoveryTest extends MySqlTestCase
                                 Timer::after(1500, $cdc->stop(...));
                             }
                             return true;
-                        });
+                        })->subscribe();
                     self::assertSame([1, 2], $attempts);
                     self::assertNotNull($cdc->getCheckpoint());
                     $this->rejectUnrelatedFailures($cdc, $sql);
@@ -142,7 +140,9 @@ final class RecoveryTest extends MySqlTestCase
         $bad = clone $this->config;
         $bad->setPassword('incorrect');
         try {
-            (new MysqlCdc($bad))->subscribe(static fn() => self::fail(), onDisconnect: $reject);
+            (new MysqlCdc($bad))->setOnTransaction(static fn() => self::fail())
+                ->setOnDisconnect($reject)
+                ->subscribe();
             self::fail();
         } catch (BootstrapException $error) {
             self::assertSame(1045, $error->getPrevious()->getCode());
@@ -151,16 +151,16 @@ final class RecoveryTest extends MySqlTestCase
         $sql->query('INSERT INTO t VALUES (0,0)');
         $failure = new TimeoutException('MySQL replication timed out');
         try {
-            $cdc->subscribe(static fn() => throw $failure, onDisconnect: $reject);
+            $cdc->setOnTransaction(static fn() => throw $failure)->setOnDisconnect($reject)->subscribe();
             self::fail();
         } catch (TimeoutException $error) {
             self::assertSame($failure, $error);
         }
         self::assertEquals($old, $cdc->getCheckpoint());
-        $cdc->subscribe(static function (Transaction $tx) use ($cdc): void {
+        $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc): void {
             self::assertSame(0, $tx->getEvents()[0]->getAfter()['id']);
             $cdc->stop();
-        }, onDisconnect: $reject);
+        })->setOnDisconnect($reject)->subscribe();
     }
 
     private function replayBatch(MysqlCdc $cdc, Connection $sql): void
@@ -172,7 +172,7 @@ final class RecoveryTest extends MySqlTestCase
             $sql->query("INSERT INTO t VALUES ({$i}, {$i})");
         }
         $seen = $ends = $faults = [];
-        $cdc->subscribe(function (Transaction $tx) use ($sql, $cdc, &$seen, &$ends): void {
+        $cdc->setOnTransaction(function (Transaction $tx) use ($sql, $cdc, &$seen, &$ends): void {
             $key = $tx->getEvents()[0]->getAfter()['id'];
             $seen[] = $key;
             $state = $cdc->getState();
@@ -188,7 +188,8 @@ final class RecoveryTest extends MySqlTestCase
                 $cdc->stop();
                 self::assertSame(SubscriptionStatus::STOPPING, $cdc->getState()->getStatus());
             }
-        }, onDisconnect: function (DisconnectEvent $event) use ($cdc, $sql, &$ends, &$faults): bool {
+        })
+        ->setOnDisconnect(function (DisconnectEvent $event) use ($cdc, $sql, &$ends, &$faults): bool {
             $faults[] = [$event->getAttempts(), $event->getPhase()];
             self::assertCount(1, $faults, $event->getException()->getMessage());
             $state = $cdc->getState();
@@ -210,7 +211,7 @@ final class RecoveryTest extends MySqlTestCase
             $sql->query('INSERT INTO t VALUES (6,6)');
             Coroutine::sleep(0.01);
             return true;
-        });
+        })->subscribe();
         self::assertSame([[1, DisconnectPhase::SUBSCRIBE]], $faults);
         self::assertSame(SubscriptionStatus::IDLE, $cdc->getState()->getStatus());
         self::assertSame([1, 2, 3, 4, 5, 4, 5, 6], $seen);
@@ -222,7 +223,7 @@ final class RecoveryTest extends MySqlTestCase
         $this->config->setCheckpointBatchSize(1);
         $sql->query('INSERT INTO t VALUES (7,7)');
         $seen = [];
-        $cdc->subscribe(static function (Transaction $tx) use ($sql, $cdc, &$seen, &$end): void {
+        $cdc->setOnTransaction(static function (Transaction $tx) use ($sql, $cdc, &$seen, &$end): void {
             $seen[] = $tx->isDdl() ? 'DDL' : $tx->getEvents()[0]->getAfter();
             if (count($seen) === 1) {
                 $end = $tx->getEndPosition();
@@ -230,14 +231,15 @@ final class RecoveryTest extends MySqlTestCase
             } elseif (count($seen) === 4) {
                 $cdc->stop();
             }
-        }, onDisconnect: static function (DisconnectEvent $event) use ($sql, $cdc, &$end): bool {
+        })
+        ->setOnDisconnect(static function (DisconnectEvent $event) use ($sql, $cdc, &$end): bool {
             self::assertSame(DisconnectPhase::SUBSCRIBE, $event->getPhase());
             self::assertSame($end, $cdc->getCheckpoint()->position);
             $sql->query('INSERT INTO t VALUES (8,8)');
             $sql->query('ALTER TABLE t RENAME COLUMN n TO amount');
             $sql->query('INSERT INTO t VALUES (9,9)');
             return true;
-        });
+        })->subscribe();
         self::assertSame([['id' => 7, 'n' => 7], ['id' => 8, 'n' => 8], 'DDL', ['id' => 9, 'amount' => 9]], $seen);
         self::assertEquals($cdc->getCheckpoint(), $cdc->initialize(StartupMode::RESUME));
     }
@@ -250,7 +252,7 @@ final class RecoveryTest extends MySqlTestCase
         $sql->query("XA PREPARE 'resume'");
         $sql->query('INSERT INTO t VALUES (11,11)');
         $seen = [];
-        $cdc->subscribe(function (Transaction $tx) use ($cdc, $id, &$seen): void {
+        $cdc->setOnTransaction(function (Transaction $tx) use ($cdc, $id, &$seen): void {
             $seen[] = $tx->getEvents()[0]->getAfter()['id'];
             if (count($seen) === 1) {
                 $this->docker('restart', '-t', '40', $id);
@@ -258,14 +260,15 @@ final class RecoveryTest extends MySqlTestCase
                 self::assertTrue($tx->isXa());
                 $cdc->stop();
             }
-        }, onDisconnect: function (DisconnectEvent $event) use ($cdc, &$sql): bool {
+        })
+        ->setOnDisconnect(function (DisconnectEvent $event) use ($cdc, &$sql): bool {
             self::assertSame(DisconnectPhase::SUBSCRIBE, $event->getPhase(), $event->getException()->getMessage());
             self::assertCount(1, $cdc->getPendingXaTransactions());
             $sql->close();
             $sql = $this->reconnectSql();
             $sql->query("XA COMMIT 'resume'");
             return true;
-        });
+        })->subscribe();
         self::assertSame([11, 10], $seen);
         self::assertSame([], $cdc->getPendingXaTransactions());
         self::assertEquals($cdc->getCheckpoint(), $cdc->initialize(StartupMode::RESUME));
@@ -305,30 +308,19 @@ final class RecoveryTest extends MySqlTestCase
                 $status = $sql->query($version === '8.0' ? 'SHOW MASTER STATUS' : 'SHOW BINARY LOG STATUS')[0];
                 self::assertSame([$old->file, $old->position], [$status['File'], (int) $status['Position']]);
                 $sql->query('INSERT INTO t VALUES (3,30,40)');
-                foreach ([StartupMode::AUTO, StartupMode::RESUME] as $mode) {
-                    try {
-                        if ($mode === StartupMode::AUTO) {
-                            $cdc->initialize($mode);
-                        } else {
-                            $cdc->subscribe(static fn() => self::fail('历史变化时禁止交付'), $mode,
-                                onDisconnect: static fn() => self::fail('历史摘要不符禁止重连'));
-                        }
-                        self::fail('同名文件同位点的不同历史必须拒绝');
-                    } catch (CheckpointException $error) {
-                        self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
-                    }
-                    self::assertEquals($old, $cdc->getCheckpoint());
-                }
-                $cdc->reset();
+                // S160。人工重建日志后，先对齐下游，再显式以新结构重建起点。
+                $fresh = $cdc->reset();
+                self::assertGreaterThan($old->position, $fresh->position);
+                self::assertSame([], $cdc->getPendingXaTransactions());
                 $sql->query("XA START 'restart'");
                 $sql->query('INSERT INTO t VALUES (4,40,50)');
                 $sql->query("XA END 'restart'");
                 $sql->query("XA PREPARE 'restart'");
                 $sql->query('INSERT INTO t VALUES (5,60,70)');
-                $cdc->subscribe(static function (Transaction $tx) use ($cdc): void {
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc): void {
                     self::assertSame(['id'=>5, 'b'=>60, 'a'=>70], $tx->getEvents()[0]->getAfter());
                     $cdc->stop();
-                });
+                })->subscribe();
                 self::assertCount(1, $cdc->getPendingXaTransactions());
             });
 
@@ -338,7 +330,7 @@ final class RecoveryTest extends MySqlTestCase
                 $old = $cdc->initialize(StartupMode::RESUME);
                 $timer = Timer::after(1300, $cdc->stop(...));
                 try {
-                    $cdc->subscribe(static fn() => self::fail('重启后的空闲轮转不得产生回调'));
+                    $cdc->setOnTransaction(static fn() => self::fail('重启后的空闲轮转不得产生回调'))->subscribe();
                 } finally {
                     if (Timer::exists($timer)) {
                         Timer::clear($timer);
@@ -353,10 +345,10 @@ final class RecoveryTest extends MySqlTestCase
                 $sql->query("PURGE BINARY LOGS TO '{$saved->file}'");
                 self::assertNotContains($old->file, array_column($sql->query('SHOW BINARY LOGS'), 'Log_name'));
                 $sql->query("XA COMMIT 'restart'");
-                $cdc->subscribe(static function (Transaction $tx) use ($cdc): void {
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc): void {
                     self::assertSame(['id'=>4, 'b'=>40, 'a'=>50], $tx->getEvents()[0]->getAfter());
                     $cdc->stop();
-                }, StartupMode::RESUME);
+                })->subscribe(StartupMode::RESUME);
                 self::assertSame([], $cdc->getPendingXaTransactions());
                 self::assertEquals($cdc->getCheckpoint(), $cdc->initialize(StartupMode::RESUME));
             });
@@ -369,7 +361,7 @@ final class RecoveryTest extends MySqlTestCase
                 $old = $cdc->getCheckpoint();
                 $timer = Timer::after(1200, $cdc->stop(...));
                 try {
-                    $cdc->subscribe(static fn() => self::fail('源端崩溃重启后不应重复交付'));
+                    $cdc->setOnTransaction(static fn() => self::fail('源端崩溃重启后不应重复交付'))->subscribe();
                 } finally {
                     if (Timer::exists($timer)) {
                         Timer::clear($timer);
@@ -377,10 +369,10 @@ final class RecoveryTest extends MySqlTestCase
                 }
                 self::assertNotSame($old->file, $cdc->getCheckpoint()->file);
                 $sql->query('INSERT INTO t VALUES (6,70,80)');
-                $cdc->subscribe(static function (Transaction $tx) use ($cdc): void {
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc): void {
                     self::assertSame(['id'=>6, 'b'=>70, 'a'=>80], $tx->getEvents()[0]->getAfter());
                     $cdc->stop();
-                }, StartupMode::RESUME);
+                })->subscribe(StartupMode::RESUME);
             });
         } finally {
             $this->docker('rm', '-f', '-v', $id);

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
-use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
@@ -105,17 +104,13 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $session = new SubscriptionSession(batchSize: 100, intervalMs: 20);
         $first = $this->row(1);
         $end = $this->position;
-        $digest = $this->start->historyDigest;
-        foreach ($first as $event) {
-            $digest = BinlogHistory::extend($digest, $event);
-        }
-        $stream = (function () use ($first, $end, $digest, $session) {
+        $stream = (function () use ($first, $end, $session) {
             yield from $first;
             self::assertSame([$this->start->position], $this->writes());
             yield $this->query('BEGIN');
             usleep(30000);
             yield self::event(EventType::HEARTBEAT, self::FILE, 800);
-            self::assertSame($digest, $this->store->load()->historyDigest);
+            self::assertSame($end, $this->store->load()->position);
             self::assertSame([$this->start->position, $end], $this->writes());
             yield self::event(EventType::HEARTBEAT_V2, self::FILE, 900);
             $session->stop();
@@ -188,13 +183,9 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $this->store->close();
         $saved = $this->store->load();
         self::assertSame($third, $saved->position);
-        $digest = $this->start->historyDigest;
-        foreach ([...$events, ...$tail] as $event) {
-            $digest = BinlogHistory::extend($digest, $event);
-        }
         (new SubscriptionSession(batchSize: 3))->run($saved, $tail, $this->store, $record);
         self::assertSame([1, 2, 3, 4, 5, 4, 5], $seen);
-        self::assertSame($digest, $this->store->load()->historyDigest);
+        self::assertSame($this->position, $this->store->load()->position);
         self::assertSame([$this->start->position, $third, $this->position], $this->writes());
     }
 
@@ -317,18 +308,14 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $set = $decoder->decode(hex2bin($lines[14]));
         $stream = (function () use ($empty, $format, $set) {
             $events = $empty ? [$this->query()] : $this->row(1);
-            $digest = $this->start->historyDigest;
-            foreach ($events as $event) {
-                $digest = BinlogHistory::extend($digest, $event);
-                yield $event;
-            }
+            yield from $events;
             $end = $this->position;
             yield $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2');
             yield $format;
             usleep($empty ? 1020000 : 30000);
             yield self::event(EventType::HEARTBEAT, 'log.2', 999);
             $old = $this->store->load();
-            self::assertSame([self::FILE, $end, $digest], [$old->file, $old->position, $old->historyDigest]);
+            self::assertSame([self::FILE, $end], [$old->file, $old->position]);
             yield $set;
             self::assertSame([$this->start->position, $end, 157], $this->writes());
         })();
@@ -415,7 +402,6 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             $saved = $this->store->load();
             self::assertSame($gtid->data->identifier(), $saved->lastGtid);
             self::assertSame(['log.2', 157, 123], [$saved->file, $saved->position, $saved->eventTimestamp]);
-            self::assertSame(BinlogHistory::extend(BinlogHistory::extend(null, $format), $set), $saved->historyDigest);
             $this->position = $saved->position;
             yield from $this->row(2);
             self::assertSame([$this->start->position, 157], $this->writes());

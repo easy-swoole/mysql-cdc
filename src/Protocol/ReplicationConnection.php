@@ -9,8 +9,13 @@ use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
+use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\PreviousGtids;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\SubscriptionRetry;
 use EasySwoole\Mysqli\Protocol\Authenticator;
@@ -38,55 +43,28 @@ final class ReplicationConnection
         $this->stream->close();
     }
 
-    /** 非阻塞的临时复制连接只用于初始化，不占用常驻消费者的 server_id。 */
-    public function inspect(string $uuid, string $file, int $start, int $end): string
-    {
-        $events = $this->dump($uuid, $file, $start, 0, 1.0, DecodeMode::SCHEMA);
-        return BinlogHistory::prefix($events, $file, $start, $end, $this->config->getTimeout())[0];
-    }
-
     /** @return \Generator<int, Event> */
     public function events(Checkpoint $checkpoint, int $serverId, float $maxHeartbeat = 30.0): \Generator
     {
-        [$digest, $events] = $this->open($checkpoint->serverUuid, $checkpoint->file, $checkpoint->position,
-            $serverId, $maxHeartbeat);
-        if ($digest !== $checkpoint->historyDigest) {
-            throw BinlogHistory::mismatch($checkpoint->file, $checkpoint->position);
-        }
-        yield from $events;
+        return $this->dump($checkpoint->serverUuid, $checkpoint->file, $checkpoint->position, $serverId, $maxHeartbeat);
     }
 
-    /**
-     * 扫描到起点即返回摘要，续读流在调用方保存或核对断点后才开始交付。
-     * @return array{string, \Generator<int, Event>}
-     */
-    public function open(string $uuid, string $file, int $position, int $serverId, float $maxHeartbeat): array
+    /** 使用空文件名和位置 4，让目标节点按集合选择起点。 */
+    public static function gtidCommand(GtidSet $set, int $serverId): string
     {
-        $events = $this->dump($uuid, $file, $position, $serverId, $maxHeartbeat);
-        [$digest, $rotate, $format] = BinlogHistory::prefix(
-            $events, $file, $position, $position, $this->config->getTimeout()
-        );
-        return [$digest, self::continuation($events, $rotate, $format, $serverId === 0)];
+        $data = PreviousGtids::encode($set);
+        return "\x1e" . pack('vVVPV', 4, $serverId, 0, 4, strlen($data)) . $data;
     }
 
-    private static function continuation(\Generator $events, Event $rotate, Event $format, bool $finite): \Generator
+    /** 下一读取位置直接写入请求。临时扫描使用非阻塞模式，不占用常驻订阅的 serverId。 */
+    private static function dumpCommand(string $file, int $start, int $serverId): string
     {
-        yield $rotate;
-        yield $format;
-        while (true) {
-            $events->next();
-            if (!$events->valid()) {
-                if ($finite) {
-                    return;
-                }
-                throw new ReplicationEndedException('Binlog 流提前结束');
-            }
-            yield $events->current();
-        }
+        return "\x12" . pack('VvV', $start, (int) ($serverId === 0), $serverId) . $file;
     }
 
-    private function dump(
-        string $uuid, string $file, int $start, int $serverId, float $maxHeartbeat, ?DecodeMode $mode = null,
+    /** @return \Generator<int, Event> */
+    public function dump(
+        string $uuid, string $file, int $start, int $serverId, float $maxHeartbeat, ?GtidSet $set = null,
     ): \Generator {
         $timeout = $this->config->getTimeout();
         try {
@@ -102,9 +80,10 @@ final class ReplicationConnection
             ResultDecoder::parseOk($ok);
             $decoder = new EventDecoder($this->verifySource($uuid));
 
-            // 从文件头按事件边界校验历史。历史行仅验证事件头和校验码，不解码字段。
-            $this->send("\x12" . pack('VvV', 4, (int) ($serverId === 0), $serverId) . $file);
-            $position = 4;
+            $this->send($set === null
+                ? self::dumpCommand($file, $start, $serverId)
+                : self::gtidCommand($set, $serverId));
+            $expected = EventType::ROTATE;
             while (true) {
                 $packet = $this->read();
                 if (($packet[0] ?? '') === "\xfe" && (strlen($packet) === 5 || strlen($packet) === 1)) {
@@ -117,10 +96,14 @@ final class ReplicationConnection
                 if (($packet[0] ?? '') !== "\0") {
                     throw new RuntimeException('Binlog 流收到未知响应');
                 }
-                $event = $decoder->decode(substr($packet, 1),
-                    $position < $start ? DecodeMode::HEADER : ($mode ?? $this->mode));
-                if (!$event->type->isHeartbeat()) {
-                    $position = max($position, $event->nextPosition);
+                $event = $decoder->decode(substr($packet, 1), $this->mode);
+                if ($expected !== null && !$event->type->isHeartbeat()) {
+                    if ($event->type !== $expected || ($expected === EventType::ROTATE
+                        && ($event->nextPosition !== 0 || ($set === null && $event->data->file !== $file)
+                            || $event->data->file === '' || $event->data->position !== $start))) {
+                        throw BinlogHistory::mismatch($file, $start);
+                    }
+                    $expected = $expected === EventType::ROTATE ? EventType::FORMAT_DESCRIPTION : null;
                 }
                 yield $event;
             }
@@ -191,6 +174,11 @@ final class ReplicationConnection
         $error = ResultDecoder::parseError($packet);
         if ($error !== null) {
             [$code, $message] = $error;
+            // 1236 也可指损坏或包过大，只有源端明确指出缺失文件或已清理的 GTID 才归类为日志清理。
+            if ($code === 1236 && (str_contains($message, 'Could not find first log file name')
+                || str_contains($message, 'has purged binary logs containing GTIDs'))) {
+                throw new CheckpointException(CheckpointError::BINLOG_PURGED, "{$context}: {$message}");
+            }
             throw new RuntimeException("{$context}: {$message}", $code);
         }
     }

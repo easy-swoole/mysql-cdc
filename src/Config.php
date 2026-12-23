@@ -12,6 +12,10 @@ class Config extends MysqliConfig
     /** 复制客户端的 server_id，由调用方指定，避免与其他复制客户端冲突。 */
     protected ?int $serverId = null;
 
+    protected bool $gtidMode = false;
+    /** @var list<array{host:string,port:int}> */
+    protected array $standby = [];
+
     /** 保存表结构的 SQLite 数据库文件路径。 */
     protected string $sqlitePath = '';
 
@@ -39,6 +43,33 @@ class Config extends MysqliConfig
 
     /** 采集和演进时拒绝新增级联更新或删除的外键。 */
     protected bool $checkCascadingForeignKeys = false;
+
+    public function setGtidMode(bool $enabled): void
+    {
+        $this->gtidMode = $enabled;
+    }
+
+    public function isGtidMode(): bool
+    {
+        return $this->gtidMode;
+    }
+
+    /** @param list<array{host:string,port:int}> $addresses */
+    public function setStandby(array $addresses): void
+    {
+        $this->standby = $addresses;
+    }
+
+    public function getStandby(): array
+    {
+        return $this->standby;
+    }
+
+    /** @internal 仅将配置地址写入断点。 */
+    public function address(): array
+    {
+        return ['host' => $this->getHost(), 'port' => $this->getPort()];
+    }
 
     public function getTables(): array
     {

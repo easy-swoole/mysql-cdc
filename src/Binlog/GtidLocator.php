@@ -15,14 +15,16 @@ final class GtidLocator
     {
     }
 
-    public function locate(GtidIdentifier $gtid, ?Checkpoint $from = null): GtidBoundary
+    public function locate(
+        GtidIdentifier $gtid, ?Checkpoint $from = null, ?GtidBaseline $baseline = null,
+    ): GtidBoundary
     {
         $files = array_column($this->logs, 'Log_name');
         $first = $from ? array_search($from->file, $files, true) : 0;
         if ($first === false || !$files) {
             throw new CheckpointException(CheckpointError::BINLOG_PURGED, '源库已缺失起始日志');
         }
-        $probe = new GtidProbe($gtid, $from);
+        $probe = new GtidProbe($gtid);
         $last = count($files) - 1;
         for ($i = $last; $i >= $first; --$i) {
             $file = $files[$i];
@@ -30,7 +32,9 @@ final class GtidLocator
             $history = new BinlogHistory();
             $minimum = $from && $file === $from->file ? $from->position : 4;
             $events = $this->scanner->file($file, $limit, $history);
-            $boundary = self::find($probe->read($events, $history), $history, $gtid, $limit, $minimum);
+            $boundary = $baseline
+                ? $baseline->scan($probe->read($events), $file, $limit, $gtid)
+                : self::find($probe->read($events), $history, $gtid, $limit, $minimum);
             unset($events);
             if ($boundary !== null) {
                 return $boundary;
@@ -44,17 +48,13 @@ final class GtidLocator
                     $log = $this->logs[$index];
                     $history = new BinlogHistory();
                     $stream = $this->scanner->file($log['Log_name'], (int) $log['File_size'], $history);
-                    return $probe->header($stream, $history);
+                    return $probe->header($stream);
                 });
                 if ($candidate !== null) {
                     // 下一轮扫描实际文件体。若全部为 true，则目标早于允许范围。
                     $i = $candidate + 1;
                 }
             }
-        }
-        // 未命中仍须核对 C。已扫过的前缀无需另开复制连接。
-        if ($from !== null && !$probe->verified()) {
-            $this->scanner->verify($from);
         }
         throw new CheckpointException(CheckpointError::INVALID_POSITION, "可读取范围内未找到 GTID {$gtid}");
     }
@@ -85,50 +85,30 @@ final class GtidLocator
     public static function find(
         iterable $events, BinlogHistory $history, GtidIdentifier $gtid, int $limit, int $minimum = 4,
     ): ?GtidBoundary {
-        $end = null;
-        $previous = $history->digest ?? null;
+        $boundary = null;
         foreach ($events as $event) {
             $type = $event->type;
             if ($type->isHeartbeat()) {
                 continue;
             }
-            if ($end === null) {
+            if ($boundary === null) {
                 if (($type !== EventType::GTID && $type !== EventType::GTID_TAGGED) || !$gtid->matches($event->data)) {
-                    $previous = $history->digest;
                     continue;
                 }
                 $start = $event->startPosition();
                 if ($start < $minimum) {
                     return null;
                 }
-                $length = $event->data->transactionLength();
-                if ($length === null || $length <= strlen($event->raw) || $length > $limit - $start) {
-                    throw new CheckpointException(CheckpointError::INVALID_POSITION, "无法验证 {$history->file}:{$start} 的 GTID 日志组长度");
-                }
-                $end = $start + $length;
+                $boundary = GtidBoundary::begin($event, $history->file, $limit, $gtid);
                 continue;
             }
 
-            // 命中后不能切换文件或开始下一组，也不能把表映射或行数据当作事务末尾。
-            if (in_array($type, [
-                EventType::ROTATE, EventType::STOP, EventType::FORMAT_DESCRIPTION, EventType::PREVIOUS_GTIDS,
-                EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID,
-            ], true) || $event->nextPosition > $end) {
-                throw BinlogHistory::mismatch($history->file, $end);
-            }
-            $terminal = $type === EventType::XID || $type === EventType::XA_PREPARE;
-            if ($terminal && $event->nextPosition < $end) {
-                throw BinlogHistory::mismatch($history->file, $end);
-            }
-            if ($event->nextPosition === $end) {
-                if (!$terminal && $type !== EventType::QUERY) {
-                    throw BinlogHistory::mismatch($history->file, $end);
-                }
-                return new GtidBoundary($history->file, $start, $previous, $end, $history->digest);
+            if ($boundary->isEnd($event)) {
+                return $boundary;
             }
         }
-        if ($end !== null) {
-            throw BinlogHistory::mismatch($history->file, $end);
+        if ($boundary !== null) {
+            throw BinlogHistory::mismatch($history->file, $boundary->end);
         }
         return null;
     }

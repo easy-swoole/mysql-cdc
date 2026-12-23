@@ -69,7 +69,7 @@ final class Gtid implements EventData
         return new self($flags, $sid, $gno, $last, $sequence, $body->rest());
     }
 
-    private static function sid(string $uuid): string
+    public static function sid(string $uuid): string
     {
         $hex = bin2hex($uuid);
         return implode('-', [substr($hex, 0, 8), substr($hex, 8, 4), substr($hex, 12, 4),

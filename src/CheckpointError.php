@@ -8,6 +8,8 @@ enum CheckpointError
 {
     case NOT_FOUND;
     case SERVER_CHANGED;
+    case GTID_MODE_CHANGED;
+    case GTID_MISSING;
     case DATABASE_CHANGED;
     case CASE_MODE_CHANGED;
     case BINLOG_PURGED;

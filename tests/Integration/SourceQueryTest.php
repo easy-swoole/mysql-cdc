@@ -53,7 +53,7 @@ final class SourceQueryTest extends MySqlTestCase
                     }
                 }
                 $transactions = [];
-                $cdc->subscribe(static function (Transaction $tx) use ($cdc, &$transactions, $end): void {
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$transactions, $end): void {
                     self::assertTrue($tx->isCommitted());
                     self::assertCount(1, $tx->getEvents());
                     if ($tx->getEndPosition() === $end) {
@@ -62,7 +62,7 @@ final class SourceQueryTest extends MySqlTestCase
                         return;
                     }
                     $transactions[] = $tx;
-                }, StartupMode::RESUME);
+                })->subscribe(StartupMode::RESUME);
                 self::assertSame($end, $cdc->getCheckpoint()->position);
                 // 用独立连接核对已提交的行，排除写入连接尚未结束的事务。
                 $reader = new Connection($this->config);

@@ -201,7 +201,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             new MySqlException('Access denied', 1045), new MySqlException('TLS certificate verification failed'),
             new MySqlException('MySQL TLS handshake failed: certificate rejected'),
             new ProtocolException('MySQL replication failed: corrupt'),
-            new RuntimeException('缺失 binlog', 1236), new RuntimeException('校验前缀超时'),
+            new RuntimeException('缺失 binlog', 1236), new RuntimeException('有限扫描无进展'),
             new CheckpointException(CheckpointError::HISTORY_MISMATCH, '历史不符'),
             new CheckpointException(CheckpointError::STORAGE_ERROR, '存储故障'),
         ] as $fault) {
@@ -299,15 +299,16 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $this->offline(function (MysqlCdc $cdc): void {
             $calls = 0;
             try {
-                $cdc->subscribe(static fn() => self::fail(), onDisconnect: function (DisconnectEvent $event) use (&$calls): bool {
-                    self::assertSame(1, ++$calls);
-                    self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
-                    self::assertInstanceOf(BootstrapException::class, $event->getException());
-                    // 模拟源端不可达期间，本地持久化状态丢失。
-                    $this->store->clear();
-                    $this->store->close();
-                    return true;
-                });
+                $cdc->setOnTransaction(static fn() => self::fail())
+                    ->setOnDisconnect(function (DisconnectEvent $event) use (&$calls): bool {
+                        self::assertSame(1, ++$calls);
+                        self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
+                        self::assertInstanceOf(BootstrapException::class, $event->getException());
+                        // 模拟源端不可达期间，本地持久化状态丢失。
+                        $this->store->clear();
+                        $this->store->close();
+                        return true;
+                    })->subscribe();
                 self::fail();
             } catch (CheckpointException $error) {
                 self::assertSame(CheckpointError::NOT_FOUND, $error->reason);
@@ -340,14 +341,15 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             self::assertSame(SubscriptionStatus::IDLE, $idle->getStatus());
             self::assertNull($idle->getDurablePosition());
             $calls = 0;
-            $cdc->subscribe(static fn() => self::fail(), onDisconnect: static function () use ($cdc, &$calls): bool {
-                self::assertSame(SubscriptionStatus::RECONNECTING, $cdc->getState()->getStatus());
-                self::assertSame(1, ++$calls);
-                Timer::after(2, $cdc->stop(...));
-                Coroutine::sleep(0.02);
-                self::assertSame(SubscriptionStatus::STOPPING, $cdc->getState()->getStatus());
-                return true;
-            });
+            $cdc->setOnTransaction(static fn() => self::fail())
+                ->setOnDisconnect(static function () use ($cdc, &$calls): bool {
+                    self::assertSame(SubscriptionStatus::RECONNECTING, $cdc->getState()->getStatus());
+                    self::assertSame(1, ++$calls);
+                    Timer::after(2, $cdc->stop(...));
+                    Coroutine::sleep(0.02);
+                    self::assertSame(SubscriptionStatus::STOPPING, $cdc->getState()->getStatus());
+                    return true;
+                })->subscribe();
             self::assertSame(1, $calls);
             self::assertEquals($idle, $cdc->getState());
         });
@@ -363,7 +365,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $this->offline(static function (MysqlCdc $cdc) use ($method): void {
             try {
                 match ($method) {
-                    'subscribe' => $cdc->subscribe(static fn() => self::fail()),
+                    'subscribe' => $cdc->setOnTransaction(static fn() => self::fail())->subscribe(),
                     'initialize' => $cdc->initialize(),
                     'events' => $cdc->events()->current(),
                     'rows' => $cdc->rows()->current(),

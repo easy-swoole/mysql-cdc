@@ -58,10 +58,11 @@ final class SubscriptionSession
      */
     public function run(
         Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa = null,
+        ?Checkpoint $durable = null, ?array $address = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
-        $tracker = new CheckpointTracker($checkpoint, $store, $this->batchSize, $this->intervalMs);
+        $tracker = new CheckpointTracker($checkpoint, $store, $this->batchSize, $this->intervalMs, $durable, $address);
         if ($this->stopping) {
             return $tracker;
         }
@@ -76,13 +77,14 @@ final class SubscriptionSession
             if ($this->stopping) {
                 break;
             }
+            $id = $tracker->progress?->observe($item);
             if ($history->file !== $tracker->file()) {
                 if ($history->headerEnd === null) {
                     // 尚未确认新文件头，只能刷新已冻结的旧文件边界。
                     $tracker->flushIfDue();
                     continue;
                 }
-                $tracker->rotate($history->file, $history->headerEnd, $history->headerDigest);
+                $tracker->rotate($history->file, $history->headerEnd);
                 // 没有 PREVIOUS_GTIDS 时，仍须处理紧随格式描述的第一笔事务。
             }
             if (!$item instanceof Transaction) {
@@ -93,7 +95,7 @@ final class SubscriptionSession
                 $this->monitor->status = SubscriptionStatus::PROCESSING;
             }
             $delivered = $this->deliver($item, $store, $callback, $onMissingXa);
-            $tracker->record($delivered ?? $item, $history->digest, $delivered === null);
+            $tracker->record($delivered ?? $item, $delivered === null, $id);
             if ($this->monitor !== null) {
                 $this->monitor->transactionTime = time();
                 $this->monitor->status = SubscriptionStatus::SUBSCRIBING;

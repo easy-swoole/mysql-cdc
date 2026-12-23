@@ -12,7 +12,7 @@ use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\Mysqli\Protocol\Connection;
 
-/** S98。在隔离实例重复读取同一段真实日志，计时包含建立连接和断点前缀验证。 */
+/** S98。在隔离实例重复读取同一段真实日志，计时包含建立连接和区间读取。 */
 final class ScanTest extends MySqlTestCase
 {
     public function testModesOnSameLogRange(): void
@@ -59,7 +59,7 @@ final class ScanTest extends MySqlTestCase
                     $elapsed = (hrtime(true) - $start) / 1e6;
                     self::assertGreaterThan(0, $rows);
                     self::assertGreaterThan(32 * 1024 * 1024, $bytes);
-                    $actual = [$count, $bytes, $history->file, $history->digest];
+                    $actual = [$count, $bytes, $history->file, $event->nextPosition];
                     $baseline ??= $actual;
                     self::assertSame($baseline, $actual);
                     printf("S98 mode=%s events=%d bytes=%d elapsed_ms=%.1f peak_mib=%.1f\n",

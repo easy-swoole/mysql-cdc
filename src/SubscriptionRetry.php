@@ -21,11 +21,15 @@ final class SubscriptionRetry
     /** @var WeakMap<Throwable, bool> 并发工作连接按异常对象归因，不共享当前阶段标志。 */
     private WeakMap $connectFailures;
     private ?DisconnectEvent $failure = null;
+    public readonly SubscriptionSources $sources;
+    /** 仅当前尝试需要跨 UUID 自动定位时设置。 */
+    public ?string $targetUuid = null;
 
     public function __construct(
         private StartupMode $mode, private readonly SubscriptionMonitor $monitor = new SubscriptionMonitor(),
     ) {
         $this->connectFailures = new WeakMap();
+        $this->sources = new SubscriptionSources();
     }
 
     public static function connect(?self $retry, callable $connect, bool $worker = false): void
@@ -57,10 +61,11 @@ final class SubscriptionRetry
     public function checkpointSeen(Checkpoint $checkpoint): void
     {
         $this->mode = StartupMode::RESUME;
-        $this->monitor->durable = new BinlogPosition($checkpoint->file, $checkpoint->position);
+        $this->monitor->durable = new BinlogPosition($checkpoint->file, $checkpoint->position,
+            $checkpoint->gtidSet !== null ? $checkpoint->serverUuid : null);
     }
 
-    /** @param iterable<Event> $events 正式复制流，起始轮转和格式描述由前缀检查重放。 */
+    /** @param iterable<Event> $events 正式复制流，起始模拟轮转和格式描述不重置失败次数。 */
     public function watch(iterable $events): Generator
     {
         $phase = DisconnectPhase::INITIALIZE;
@@ -70,7 +75,10 @@ final class SubscriptionRetry
                     if ($event->type->isHeartbeat()) {
                         $this->monitor->heartbeatTime = time();
                         $this->monitor->attempts = 0;
-                    } elseif ($event->nextPosition > 0) {
+                        $this->sources->progress();
+                    } elseif ($event->nextPosition > 0 && $event->type !== EventType::FORMAT_DESCRIPTION
+                        && !($this->targetUuid !== null && $event->type === EventType::PREVIOUS_GTIDS)) {
+                        $this->sources->progress();
                         $this->monitor->eventTime = time();
                         $this->monitor->attempts = 0;
                     }
@@ -148,7 +156,13 @@ final class SubscriptionRetry
         if ($session->isStopping()) {
             return false;
         }
-        if ($answer !== true) {
+        if ($answer === ReconnectAction::NEXT) {
+            if (!$this->sources->next()) {
+                throw $error;
+            }
+        } elseif ($answer === true || $answer === ReconnectAction::RETRY) {
+            $this->sources->retry();
+        } else {
             throw $error;
         }
         ++$this->monitor->reconnects;

@@ -125,7 +125,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         }
         $snapshot = $schema->snapshot('test');
         $before = new Checkpoint('source', 'test', 'log.1', 157, $snapshot['tables'], $snapshot['metadata'],
-            0, historyDigest: $this->initial->historyDigest);
+            0);
         $this->store->initialize($before, true);
         $events = [$this->query('DROP DATABASE test')];
         $failure = new RuntimeException('删库回调失败');
@@ -178,7 +178,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     public function testPartitionIdentifierPreservesSpellingWithFoldedTableNames(): void
     {
         $initial = new Checkpoint('source', 'test', 'log.1', 157, [], $this->initial->schemaMetadata,
-            1, historyDigest: $this->initial->historyDigest);
+            1);
         $this->store->initialize($initial, true);
         $this->session->run($initial, [
             $this->query('CREATE TABLE Orders (id INT) PARTITION BY HASH(id) (PARTITION Part_A)'),

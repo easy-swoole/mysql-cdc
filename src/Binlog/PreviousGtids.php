@@ -4,69 +4,104 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\Binlog\Data\Gtid;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\Mysqli\Exception\ProtocolException;
 
-/** @internal 只提供定位提示。无法识别集合时改用顺序扫描。 */
+/** @internal PREVIOUS_GTIDS 与 COM_BINLOG_DUMP_GTID 共用集合编码。 */
 final class PreviousGtids
 {
+    /** 只有查找时允许放弃文件头提示。 */
     public static function contains(Event $event, GtidIdentifier $gtid): ?bool
     {
-        if ($event->type !== EventType::PREVIOUS_GTIDS) {
+        try {
+            return self::read($event)->contains($gtid);
+        } catch (BinlogException) {
             return null;
         }
-        $trailer = $event->checksum === Checksum::CRC32 ? 4 : 0;
-        $reader = new Reader(substr($event->raw, Event::HEADER_LENGTH, $trailer ? -$trailer : null));
-        $uuid = str_replace('-', '', $gtid->uuid);
-        $number = $gtid->sequence;
-        $tag = $gtid->tag ?? '';
+    }
+
+    public static function read(Event $event): GtidSet
+    {
+        if ($event->type !== EventType::PREVIOUS_GTIDS) {
+            throw new BinlogException('目标文件缺少 PREVIOUS_GTIDS');
+        }
+        $length = $event->checksum === Checksum::CRC32 ? -4 : null;
+        return self::decode(substr($event->raw, Event::HEADER_LENGTH, $length));
+    }
+
+    public static function decode(string $bytes): GtidSet
+    {
+        $reader = new Reader($bytes);
+        $set = new GtidSet();
         try {
             $header = $reader->take(8);
             $format = ord($header[7]);
             if ($format > 1 || ($format === 1 && ord($header[0]) !== 1)) {
-                return null;
+                throw new BinlogException('未知 GTID 集合格式');
             }
             $count = $format === 1 ? (new Reader($header, 1))->uint48() : unpack('P', $header)[1];
-            $found = false;
+            if ($count > intdiv($reader->remaining(), 24)) {
+                throw new BinlogException('GTID 来源数量与集合长度不符');
+            }
             $seen = [];
             for ($i = 0; $i < $count; ++$i) {
-                $sid = bin2hex($reader->take(16));
-                $label = '';
+                $key = Gtid::sid($reader->take(16));
                 if ($format === 1) {
                     $size = $reader->uint8();
                     if ($size & 1 || $size > 64) {
-                        return null;
+                        throw new BinlogException('GTID 标签长度无效');
                     }
-                    $label = strtolower($reader->take($size >> 1));
-                    if ($label !== '' && !preg_match('/^[a-z_][a-z_0-9]{0,31}$/D', $label)) {
-                        return null;
+                    if ($size !== 0) {
+                        $tag = strtolower($reader->take($size >> 1));
+                        if (!preg_match('/^[a-z_][a-z_0-9]{0,31}$/D', $tag)) {
+                            throw new BinlogException('GTID 标签无效');
+                        }
+                        $key .= ':' . $tag;
                     }
                 }
-                $key = $sid . ':' . $label;
-                if (isset($seen[$key])) {
-                    return null;
+                $intervals = $reader->uint64();
+                if (isset($seen[$key]) || !is_int($intervals) || !$intervals || $intervals > intdiv($reader->remaining(), 16)) {
+                    throw new BinlogException('GTID 来源重复或区间数量无效');
                 }
                 $seen[$key] = true;
-                $matches = $sid === $uuid && $tag === $label;
-                $intervals = $reader->uint64();
-                if (!is_int($intervals) || $intervals > intdiv($reader->remaining(), 16)) {
-                    return null;
-                }
                 $last = 1;
                 for ($j = 0; $j < $intervals; ++$j) {
                     $start = $reader->uint64();
                     $end = $reader->uint64();
                     if (!is_int($start) || !is_int($end) || $start < $last || $end <= $start) {
-                        return null;
+                        throw new BinlogException('GTID 区间无效');
                     }
+                    $set->insert($key, $start, $end);
                     $last = $end;
-                    if ($matches && $start <= $number && $number < $end) {
-                        $found = true;
-                    }
                 }
             }
-            return $reader->remaining() ? null : $found;
-        } catch (ProtocolException) {
-            return null;
+            if ($reader->remaining()) {
+                throw new BinlogException('GTID 集合尾部有多余字节');
+            }
+        } catch (ProtocolException $e) {
+            throw new BinlogException('GTID 集合截断', 0, $e);
         }
+        return $set;
+    }
+
+    public static function encode(GtidSet $set): string
+    {
+        $tagged = $set->hasTags();
+        $ranges = $set->ranges();
+        $count = count($ranges);
+        $data = $tagged ? "\1" . substr(pack('P', $count), 0, 6) . "\1" : pack('P', $count);
+        foreach ($ranges as $key => $intervals) {
+            $data .= hex2bin(str_replace('-', '', substr($key, 0, 36)));
+            if ($tagged) {
+                $tag = substr($key, 37);
+                $data .= chr(strlen($tag) << 1) . $tag;
+            }
+            $data .= pack('P', count($intervals));
+            foreach ($intervals as [$start, $end]) {
+                $data .= pack('PP', $start, $end);
+            }
+        }
+        return $data;
     }
 }

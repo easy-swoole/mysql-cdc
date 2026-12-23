@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
@@ -73,7 +75,7 @@ final class ContinuityTest extends SubscriptionTestCase
         $seen = [];
         (new SubscriptionSession())->run($this->initial, $complete, $this->store, $accept);
         self::assertSame($expected, $seen);
-        self::assertSame($recovered->historyDigest, $this->store->load()->historyDigest);
+        self::assertSame($recovered->lastGtid, $this->store->load()->lastGtid);
     }
 
     #[TestWith([false])]
@@ -109,16 +111,18 @@ final class ContinuityTest extends SubscriptionTestCase
         $start = $this->position = $format->nextPosition;
         $body = pack('VVCvv', 1, 0, 4, $error, 0) . "test\0" . $sql;
         $query = $this->nextEvent(EventType::QUERY, $body);
-        $stream = (function () use ($format, $query) {
-            yield $this->events[12];
+        $stream = (function () use ($format, $query, $start) {
+            yield self::event(EventType::ROTATE, pack('P', $start) . 'binlog.000003', 0, 32);
             yield $format;
             yield $query;
         })();
         if (!$safe) {
             $this->expectException(BootstrapException::class);
         }
-        [, , $anchor] = BinlogHistory::prefix($stream, 'binlog.000003', $start, $this->position, 1.0);
-        self::assertSame($format, $anchor);
+        $from = new Checkpoint('source', self::DATABASE, 'binlog.000003', $start, [], $this->initial->schemaMetadata, 0);
+        Bootstrap::verifySchema($from, [], $from->file, $start,
+            BinlogScanner::bounded($stream, $from->file, $from->file, $this->position, $start));
+        self::assertTrue($safe);
     }
 
     public function testRealRotateMustFollowLastPhysicalEvent(): void
@@ -190,7 +194,7 @@ final class ContinuityTest extends SubscriptionTestCase
         }
     }
 
-    public function testFormatInUseFlagDoesNotChangeCrcOrDigest(): void
+    public function testFormatInUseFlagDoesNotChangeCrc(): void
     {
         $raw = $this->events[13]->raw;
         $raw[17] = chr(ord($raw[17]) ^ 1);
@@ -198,9 +202,8 @@ final class ContinuityTest extends SubscriptionTestCase
         $history = new BinlogHistory();
         $prefix = array_slice($this->events, 0, 13);
         iterator_to_array($history->track($this->initial, [...$prefix, $other]));
-        $digest = $history->digest;
-        iterator_to_array($history->track($this->initial, [...$prefix, $this->events[13]]));
-        self::assertSame($digest, $history->digest);
+        self::assertSame($this->events[13]->checksum, $other->checksum);
+        self::assertSame('binlog.000003', $history->file);
     }
 
     public function testMissingSetDoesNotAbsorbFirstTransaction(): void
@@ -218,7 +221,6 @@ final class ContinuityTest extends SubscriptionTestCase
         }
         $saved = $this->store->load();
         self::assertSame(126, $saved->position);
-        self::assertSame(BinlogHistory::extend(null, $this->events[13]), $saved->historyDigest);
         self::assertSame([], $saved->tables);
         (new SubscriptionSession())->run($saved, [$first], $this->store, static fn() => true);
         self::assertArrayHasKey('first_row', $this->store->load()->tables);
@@ -236,7 +238,7 @@ final class ContinuityTest extends SubscriptionTestCase
             yield $this->events[13];
         })();
         try {
-            BinlogHistory::prefix($stream, 'binlog.000003', 126, 157, 1);
+            iterator_to_array(BinlogScanner::bounded($stream, 'binlog.000003', 'binlog.000003', 157));
             self::fail();
         } catch (CheckpointException $e) {
             self::assertSame(CheckpointError::HISTORY_MISMATCH, $e->reason);
@@ -260,14 +262,11 @@ final class ContinuityTest extends SubscriptionTestCase
         $this->session->run($this->initial, array_slice($this->events, 0, 15), $this->store, $accept);
         $start = $this->store->load();
         self::assertSame(157, $start->position);
-        $fde = BinlogHistory::extend(null, $this->events[13]);
-        self::assertSame(BinlogHistory::extend($fde, $this->events[14]), $start->historyDigest);
+        $rotate = self::event(EventType::ROTATE, pack('P', 157) . $start->file, 0, 32);
+        $first = self::event(EventType::IGNORABLE, '', 176);
+        $events = [$rotate, $this->events[13], $this->events[15], $first];
         $history = new BinlogHistory();
-        iterator_to_array($history->track($start, [$this->events[12], $this->events[13], $this->events[15]]));
-        self::assertSame($start->historyDigest, $history->digest);
-        $changed = self::event(EventType::PREVIOUS_GTIDS, str_repeat("a", 12), 157);
-        $events = (static function ($events) { yield from $events; })([$this->events[12], $this->events[13], $changed]);
-        [$digest] = BinlogHistory::prefix($events, $start->file, 157, 157, 1);
-        self::assertNotSame($start->historyDigest, $digest);
+        self::assertSame($events, iterator_to_array($history->track($start, $events), false));
+        self::assertNull($history->headerEnd);
     }
 }

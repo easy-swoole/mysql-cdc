@@ -8,11 +8,15 @@ use Closure;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
+use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\GtidBaseline;
+use EasySwoole\MysqlCdc\Binlog\GtidSet;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\GtidLocator;
+use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
 use EasySwoole\MysqlCdc\Binlog\SubscriptionSchema;
-use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\Binlog\ViewChangeGroup;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
@@ -26,10 +30,9 @@ final class Bootstrap
 {
     private const SNAPSHOT_SESSION = "SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''";
 
-    /** @param null|Closure(string, string, int): string $openStream 仅用于无并发写入的首次流式启动 */
     public static function initialize(
         Config $config, CheckpointStore $store, StartupMode $mode, ?BinlogHistory $history = null,
-        ?Closure $openStream = null, ?SubscriptionRetry $retry = null,
+        ?SubscriptionRetry $retry = null,
     ): StartupSnapshot {
         $snapshot = $store->loadSnapshot();
         if ($snapshot === null && $mode === StartupMode::RESUME) {
@@ -39,7 +42,20 @@ final class Bootstrap
             // 已见旧断点，即使本次建连失败也绝不能退回首次 AUTO。
             $retry?->checkpointSeen($snapshot->checkpoint);
         }
-        $result = self::start($config, $store, $snapshot, $history, $openStream, retry: $retry);
+        do {
+            if ($retry && $config->isGtidMode()) {
+                $retry->targetUuid = null;
+                $retry->sources->select($config, $snapshot?->checkpoint);
+            }
+            try {
+                $result = self::start($config, $store, $snapshot, $history, retry: $retry);
+                break;
+            } catch (CheckpointException $error) {
+                if ($error->reason !== CheckpointError::GTID_MISSING || !$retry?->sources->next(true)) {
+                    throw $error;
+                }
+            }
+        } while (true);
         if ($snapshot === null) {
             $retry?->checkpointSeen($result->checkpoint);
         }
@@ -59,13 +75,16 @@ final class Bootstrap
 
     private static function start(
         Config $config, CheckpointStore $store, ?StartupSnapshot $snapshot, ?BinlogHistory $history,
-        ?Closure $openStream = null, bool $replace = false, bool $refresh = false, ?GtidIdentifier $afterGtid = null,
+        bool $replace = false, bool $refresh = false, ?GtidIdentifier $afterGtid = null,
         ?SubscriptionRetry $retry = null,
     ): StartupSnapshot {
         if ($config->getDatabase() === '') {
             throw new \InvalidArgumentException('请指定订阅的 database');
         }
         $checkpoint = $snapshot?->checkpoint;
+        if ($checkpoint && ($checkpoint->gtidSet !== null) !== $config->isGtidMode()) {
+            throw new CheckpointException(CheckpointError::GTID_MODE_CHANGED, '断点与 GTID 模式不一致，请显式重建起点');
+        }
         // 恢复时目标库可能已被删除，需要先重放 DROP DATABASE 及其后的日志。
         $database = $config->getDatabase();
         $config = clone $config;
@@ -82,7 +101,8 @@ final class Bootstrap
             }
             $lowerCaseTableNames = (int) $source['lower_case_table_names'];
             if ($checkpoint !== null) {
-                if ($checkpoint->serverUuid !== $source['uuid']) {
+                $changed = $checkpoint->serverUuid !== $source['uuid'];
+                if ($changed && (!$config->isGtidMode() || !$retry)) {
                     throw new CheckpointException(CheckpointError::SERVER_CHANGED, '断点所属的 MySQL 实例与当前订阅不一致');
                 }
                 $database = IdentifierCase::databaseOrTable($database, $lowerCaseTableNames === 1);
@@ -92,13 +112,20 @@ final class Bootstrap
                 if ($checkpoint->lowerCaseTableNames !== $lowerCaseTableNames) {
                     throw new CheckpointException(CheckpointError::CASE_MODE_CHANGED, '源库 lower_case_table_names 与断点不一致');
                 }
-                $logs = self::checkPosition($connection, $checkpoint);
-                // 常驻复制流在同一连接上完成校验，独立 initialize() 则在返回前完成。
-                if ($history !== null) {
-                    $history->rememberFiles($logs);
-                } else {
-                    (new BinlogScanner($config, $checkpoint->serverUuid))->verify($checkpoint);
+                if ($changed) {
+                    $set = GtidSet::parse($checkpoint->gtidSet);
+                    if ($set->hasTags() && ServerVersion::number($source['version']) < 80300) {
+                        throw new BootstrapException('候选版本不支持带标签的 GTID 集合');
+                    }
+                    $state = $connection->query('SELECT @@GLOBAL.gtid_executed AS executed, @@GLOBAL.gtid_purged AS purged')[0];
+                    SubscriptionSources::verify($config->getHost() . ':' . $config->getPort(), $set,
+                        GtidSet::parse($state['executed']), GtidSet::parse($state['purged']));
+                    $history?->rememberFiles($connection->query('SHOW BINARY LOGS'));
+                    $retry->targetUuid = $source['uuid'];
+                    return $snapshot;
                 }
+                $logs = self::checkPosition($connection, $checkpoint);
+                $history?->rememberFiles($logs);
                 if (!$refresh) {
                     return $snapshot;
                 }
@@ -109,13 +136,14 @@ final class Bootstrap
             $sql = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
             // 专用采集连接使用固定引号和转义规则，避免受源库默认 SQL_MODE 影响。
             $connection->query(self::SNAPSHOT_SESSION);
+            $baseline = $config->isGtidMode() && !$refresh ? new GtidBaseline() : null;
             if ($afterGtid !== null) {
                 $scanner = new BinlogScanner($config, $source['uuid']);
                 $logs = $connection->query('SHOW BINARY LOGS');
                 $locator = new GtidLocator($scanner, $logs);
-                $boundary = $locator->locate($afterGtid);
+                $boundary = $locator->locate($afterGtid, baseline: $baseline);
             }
-            // 记录采集前的起点。结束时只允许同一文件内可验证的普通行事务。
+            // 记录采集前的起点。结束时只允许同一文件内可验证的普通行事务和独立视图变更。
             $before = self::position($connection, $sql);
             if ($config->isCheckCascadingForeignKeys()) {
                 $cascade = $connection->query("SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
@@ -146,19 +174,28 @@ final class Bootstrap
             if ($afterGtid !== null) {
                 $checkpoint = new Checkpoint(
                     $source['uuid'], $source['db_name'], $boundary->file, $boundary->end, $tables, $metadata,
-                    $lowerCaseTableNames, historyDigest: $boundary->afterDigest, lastGtid: (string) $afterGtid,
+                    $lowerCaseTableNames, lastGtid: (string) $afterGtid,
+                    gtidSet: $baseline?->value(), sourceAddress: $baseline ? $config->address() : null,
                 );
                 // 查找上限 H 不变，E 至 P1 只用最新清单判断相邻文件和旧文件最终长度。
                 self::verifyReset($connection, $scanner, $checkpoint, $logs[array_key_last($logs)], $file, $position, $end);
             } else {
-                // 有并发写入时临时连接必须读到 P1，正式连接仍从 P0 重放窗口内的事务。
-                $digest = $position === $end && $openStream !== null
-                    ? $openStream($source['uuid'], $file, $position)
-                    : (new ReplicationConnection($config, retry: $retry))->inspect($source['uuid'], $file, $position, $end);
                 $checkpoint = new Checkpoint(
                     $source['uuid'], $source['db_name'], $file, $position, $tables, $metadata, $lowerCaseTableNames,
-                    historyDigest: $digest,
                 );
+                if ($position < $end) {
+                    // 只验证采集期间的写入。发布 P0 后，正式流从 P0 交付这些事务。
+                    $scanner = new BinlogScanner($config, $source['uuid'], $retry);
+                    $events = $scanner->range($checkpoint, $file, $end, DecodeMode::SCHEMA);
+                    self::verifySchema($checkpoint, [], $file, $position, $events);
+                }
+                if ($baseline) {
+                    // 窗口内写入留在正式流。即使 P0 = P1 也要从文件头重建集合。
+                    $scanner = new BinlogScanner($config, $source['uuid'], $retry);
+                    $baseline->scan($scanner->file($file, $position, new BinlogHistory()), $file, $position);
+                    $checkpoint = new Checkpoint($source['uuid'], $source['db_name'], $file, $position,
+                        $tables, $metadata, $lowerCaseTableNames, gtidSet: $baseline->value(), sourceAddress: $config->address());
+                }
             }
         } catch (MySqlException $error) {
             throw new BootstrapException('启动时访问 MySQL 失败：' . $error->getMessage(), 0, $error);
@@ -194,7 +231,6 @@ final class Bootstrap
             throw BinlogHistory::mismatch($file, $position);
         }
         if ($checkpoint->file === $file && $checkpoint->position === $end) {
-            $scanner->verify($checkpoint);
             return;
         }
         $events = $scanner->range($checkpoint, $file, $end, DecodeMode::SCHEMA);
@@ -207,8 +243,9 @@ final class Bootstrap
     ): void {
         $history = new BinlogHistory();
         $history->rememberFiles($logs);
-        $schema = new SubscriptionSchema(new StartupSnapshot($from));
+        $schema = null;
         $version = null;
+        $view = new ViewChangeGroup();
         $reached = $from->file === $file && $from->position === $position;
         foreach ($history->track($from, $events) as $event) {
             $type = $event->type;
@@ -216,23 +253,28 @@ final class Bootstrap
                 $version = ServerVersion::number($event->data->serverVersion)
                     ?? throw new BootstrapException("无法识别源版本：{$event->data->serverVersion}");
             }
-            if ($type === EventType::ROTATE || $type->isHeartbeat()) {
+            if ($type->isHeartbeat()) {
                 continue;
             }
             $location = "{$history->file}:{$event->nextPosition}";
             try {
+                $viewChange = $view->accept($event);
+                if ($type === EventType::ROTATE) {
+                    continue;
+                }
                 if ($reached) {
-                    // E=P0 时前缀校验仍会输出起始文件的格式描述。
-                    if ($type !== EventType::FORMAT_DESCRIPTION) {
-                        BinlogHistory::checkConcurrentWrite($event);
+                    // 从 P0 直接读取时，源端仍会先发送起始格式描述。
+                    if (!$viewChange && $type !== EventType::FORMAT_DESCRIPTION) {
+                        self::checkConcurrentWrite($event);
                     }
                     continue;
                 }
                 if ($type === EventType::QUERY) {
+                    $schema ??= new SubscriptionSchema(new StartupSnapshot($from));
                     if ($schema->affectsStructure($event->data, $version)) {
                         throw new BootstrapException('目标 GTID 之后存在相关 DDL，当前表结构不适用于该位置');
                     }
-                } elseif (!in_array($type, [
+                } elseif (!$viewChange && !in_array($type, [
                     EventType::FORMAT_DESCRIPTION, EventType::GTID, EventType::GTID_TAGGED,
                     EventType::ANONYMOUS_GTID, EventType::STOP, EventType::PREVIOUS_GTIDS,
                     EventType::TABLE_MAP, EventType::ROWS_QUERY, EventType::WRITE_ROWS,
@@ -244,9 +286,30 @@ final class Bootstrap
                 throw new BootstrapException("{$location} " . $error->getMessage(), 0, $error);
             }
             $reached = $history->file === $file && $event->nextPosition === $position;
+            if ($reached) {
+                $view->finish();
+                $view = new ViewChangeGroup();
+            }
         }
+        $view->finish();
         if (!$reached || $history->file !== $file) {
             throw BinlogHistory::mismatch($file, $position);
+        }
+    }
+
+    /** 视图变更组另行检查，其他事件仅放行普通 ROW 事务。 */
+    private static function checkConcurrentWrite(Event $event): void
+    {
+        $safe = match ($event->type) {
+            EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID,
+            EventType::TABLE_MAP, EventType::ROWS_QUERY, EventType::WRITE_ROWS,
+            EventType::UPDATE_ROWS, EventType::DELETE_ROWS, EventType::XID => true,
+            EventType::QUERY => $event->data->errorCode === 0
+                && QueryClassifier::transactionControl($event->data->sql) !== null,
+            default => false,
+        };
+        if (!$safe) {
+            throw new BootstrapException('采集期间存在 DDL、XA 或无法确认的事件，请重新初始化');
         }
     }
 
@@ -264,6 +327,12 @@ final class Bootstrap
         if ($source['log_format'] !== 'ROW' || (!$config->isAllowPartialRowImages() && $source['row_image'] !== 'FULL')
             || $source['row_options'] !== '' || (int) $source['compression'] !== 0) {
             throw new BootstrapException('需要 ROW、完整行镜像、空 binlog_row_value_options 并关闭事务压缩');
+        }
+        if ($config->isGtidMode()) {
+            $mode = $connection->query('SELECT @@GLOBAL.gtid_mode AS mode, @@GLOBAL.log_slave_updates AS log_updates')[0];
+            if ($mode['mode'] !== 'ON' || !(int) $mode['log_updates']) {
+                throw new BootstrapException('GTID 模式要求 gtid_mode=ON 并记录上游事务');
+            }
         }
         return $source;
     }

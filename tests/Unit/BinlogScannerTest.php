@@ -48,30 +48,6 @@ final class BinlogScannerTest extends SubscriptionTestCase
         }
     }
 
-    #[TestWith(['valid'])]
-    #[TestWith(['different'])]
-    #[TestWith(['middle'])]
-    public function testProbeVerifiesExactlyAtCheckpoint(string $case): void
-    {
-        $head = $this->nextEvent(EventType::PREVIOUS_GTIDS, pack('P', 0));
-        $query = $this->query();
-        $digest = BinlogHistory::extend($this->initial->historyDigest, $head);
-        $from = new Checkpoint('source', 'test', self::FILE, $head->nextPosition + (int) ($case === 'middle'),
-            [], [], 0, historyDigest: $case === 'different' ? str_repeat('0', 64) : $digest);
-        $probe = new GtidProbe(GtidIdentifier::parse(self::UUID . ':1'), $from);
-        $history = new BinlogHistory();
-        try {
-            iterator_to_array($probe->read($history->track($this->initial, [$head, $query]), $history));
-            self::assertSame('valid', $case);
-            self::assertTrue($probe->verified());
-            self::assertFalse($probe->earlier());
-            self::assertNotSame($digest, $history->digest);
-        } catch (CheckpointException $error) {
-            self::assertNotSame('valid', $case);
-            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
-        }
-    }
-
     public function testBinarySearchMatchesEveryPossibleTransition(): void
     {
         // 最新文件头已命中，目标位于 0..98 或早于整个保留范围。
@@ -92,18 +68,17 @@ final class BinlogScannerTest extends SubscriptionTestCase
     {
         $history = new BinlogHistory();
         $target = GtidIdentifier::parse(self::UUID . ':1');
-        $probe = new GtidProbe($target, $this->initial);
+        $probe = new GtidProbe($target);
         $set = $this->nextEvent(EventType::PREVIOUS_GTIDS, pack('P', 1) . str_repeat("\xaa", 16) . pack('P*', 1, 1, 2));
         $source = (static function () use ($set) {
             yield $set;
             self::fail('文件头已命中，不应读取正文');
         })();
-        self::assertTrue($probe->header($history->trackFrom('new.log', $set->startPosition(), 'x', $source), $history));
-        self::assertFalse($probe->verified());
+        self::assertTrue($probe->header($history->trackFrom('new.log', $set->startPosition(), $source)));
         $unknown = $this->nextEvent(EventType::PREVIOUS_GTIDS, "\0");
         $query = $this->query();
-        $stream = $history->trackFrom('old.log', $unknown->startPosition(), 'x', [$unknown, $query]);
-        self::assertSame([$unknown, $query], iterator_to_array($probe->read($stream, $history), false));
+        $stream = $history->trackFrom('old.log', $unknown->startPosition(), [$unknown, $query]);
+        self::assertSame([$unknown, $query], iterator_to_array($probe->read($stream), false));
         self::assertNull($probe->earlier());
     }
 
@@ -222,20 +197,35 @@ final class BinlogScannerTest extends SubscriptionTestCase
         $history = new BinlogHistory();
         $stream = $history->track($this->initial, $expected->before($events, $history));
         self::assertSame([$first], iterator_to_array($stream, false));
-        self::assertSame($expected->beforeDigest, $history->digest);
+    }
+
+    public function testSecondReadUsesPhysicalBoundaryWithoutComparingPayload(): void
+    {
+        $events = $this->group(EventType::XID, pack('P', 11));
+        $target = $this->locate($events, $this->position);
+        $events[2] = self::event(EventType::XID, pack('P', 12), $this->position);
+        $history = new BinlogHistory();
+        $prefix = $history->track($this->initial, $target->before($events, $history));
+        self::assertSame([$events[0]], iterator_to_array($prefix, false));
     }
 
     #[TestWith(['gtid'])]
-    #[TestWith(['payload'])]
+    #[TestWith(['length'])]
+    #[TestWith(['terminal'])]
+    #[TestWith(['gap'])]
     #[TestWith(['truncated'])]
-    public function testSecondReadMustMatchEvenIfPrefixIdentical(string $fault): void
+    public function testSecondReadRechecksIdentityLengthAndBoundary(string $fault): void
     {
         $events = $this->group(EventType::XID, pack('P', 11));
         $target = $this->locate($events, $this->position);
         if ($fault === 'gtid') {
             $events[1] = self::event(EventType::GTID, self::gtid(999, substr($events[1]->raw, -1)), $events[1]->nextPosition);
-        } elseif ($fault === 'payload') {
-            $events[2] = self::event(EventType::XID, pack('P', 12), $this->position);
+        } elseif ($fault === 'length') {
+            $events[1] = self::event(EventType::GTID, self::gtid(105, "\x01"), $events[1]->nextPosition);
+        } elseif ($fault === 'terminal') {
+            $events[2] = self::event(EventType::IGNORABLE, pack('P', 12), $this->position);
+        } elseif ($fault === 'gap') {
+            $events[2] = self::event(EventType::IGNORABLE, '', $this->position);
         } else {
             array_pop($events);
         }
@@ -315,11 +305,11 @@ final class BinlogScannerTest extends SubscriptionTestCase
         $expected = null;
         foreach (DecodeMode::cases() as $mode) {
             $decoder = new EventDecoder(Checksum::CRC32);
-            $digest = null;
+            $boundaries = [];
             foreach ($lines as $line) {
                 $raw = hex2bin($line);
                 $event = $decoder->decode($raw, $mode);
-                $digest = BinlogHistory::extend($digest, $event);
+                $boundaries[] = [$event->type, $event->startPosition(), $event->nextPosition];
                 if (in_array($event->type, [EventType::QUERY, EventType::TABLE_MAP, EventType::WRITE_ROWS,
                     EventType::ANONYMOUS_GTID], true)) {
                     self::assertSame($mode === DecodeMode::FULL || match ($event->type) {
@@ -329,8 +319,8 @@ final class BinlogScannerTest extends SubscriptionTestCase
                     }, $event->data !== null);
                 }
             }
-            $expected ??= $digest;
-            self::assertSame($expected, $digest);
+            $expected ??= $boundaries;
+            self::assertSame($expected, $boundaries);
             foreach ([substr($raw, 0, -1), substr($raw, 0, -1) . ($raw[-1] ^ "\1")] as $bad) {
                 try {
                     $decoder->decode($bad, $mode);

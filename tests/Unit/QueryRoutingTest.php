@@ -70,7 +70,6 @@ final class QueryRoutingTest extends SubscriptionTestCase
         self::assertSame($this->position, $checkpoint->position);
         self::assertSame($this->initial->tables, $checkpoint->tables);
         self::assertSame($this->initial->schemaMetadata, $checkpoint->schemaMetadata);
-        self::assertNotSame($this->initial->historyDigest, $checkpoint->historyDigest);
         $seen = [];
         (new SubscriptionSession())->run($checkpoint, [$this->query('BEGIN'), ...$this->insert('t', 9),
             $this->query('COMMIT')], $this->store, static function (Transaction $tx) use (&$seen): void {
@@ -84,7 +83,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
     public function testSystemDatabaseDoesNotIgnoreGrants(): void
     {
         $this->initial = new Checkpoint('source', 'mysql', 'log.1', $this->position, $this->initial->tables,
-            $this->initial->schemaMetadata, 0, historyDigest: $this->initial->historyDigest);
+            $this->initial->schemaMetadata, 0);
         $this->store->initialize($this->initial, true);
         $this->expectException(BinlogException::class);
         $this->expectExceptionMessage('无法判断 QUERY');

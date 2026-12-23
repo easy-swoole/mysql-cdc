@@ -130,7 +130,7 @@ final class SeekTest extends SubscriptionTestCase
         $this->store->close();
         self::assertEquals($updated, $this->store->load());
         self::assertSame($old->position, $updated->position);
-        self::assertSame($old->historyDigest, $updated->historyDigest);
+        self::assertSame($old->lastGtid, $updated->lastGtid);
         self::assertSame($pending, $this->store->pendingXa());
         $rows = [];
         (new SubscriptionSession())->run($updated, [

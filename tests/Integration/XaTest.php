@@ -105,10 +105,10 @@ final class XaTest extends MySqlTestCase
 
     private function nextTransaction(): Transaction
     {
-        $this->cdc->subscribe(function (Transaction $tx) use (&$received): void {
+        $this->cdc->setOnTransaction(function (Transaction $tx) use (&$received): void {
             $received = $tx;
             $this->cdc->stop();
-        }, StartupMode::RESUME);
+        })->subscribe(StartupMode::RESUME);
         self::assertSame($received->getEndPosition(), $this->cdc->getCheckpoint()->position);
         return $received;
     }
@@ -152,7 +152,7 @@ final class XaTest extends MySqlTestCase
         $this->cdc = new MysqlCdc($this->config);
         $saved = $this->cdc->getCheckpoint();
         try {
-            $this->cdc->subscribe(static fn() => self::fail('严格模式不得交付部分行镜像'), StartupMode::RESUME);
+            $this->cdc->setOnTransaction(static fn() => self::fail('严格模式不得交付部分行镜像'))->subscribe(StartupMode::RESUME);
             self::fail('严格模式必须停止');
         } catch (BinlogException $error) {
             self::assertStringContainsString('行镜像不完整', $error->getMessage());
@@ -273,9 +273,9 @@ final class XaTest extends MySqlTestCase
                 BEGIN SELECT RAISE(ABORT, '模拟位点提交失败'); END";
             $db->exec($trigger);
             try {
-                $this->cdc->subscribe(static function (): void {
+                $this->cdc->setOnTransaction(static function (): void {
                     self::fail('准备段不能回调');
-                });
+                })->subscribe();
                 self::fail('PREPARE 的写入应当失败');
             } catch (CheckpointException $error) {
                 self::assertStringContainsString('模拟位点提交失败', $error->getMessage());
@@ -286,13 +286,13 @@ final class XaTest extends MySqlTestCase
 
             $failure = new RuntimeException('下游失败');
             try {
-                $this->cdc->subscribe(function (Transaction $tx) use ($db, $failure, &$failed): void {
+                $this->cdc->setOnTransaction(function (Transaction $tx) use ($db, $failure, &$failed): void {
                     $failed = $tx;
                     // 回调期间另一连接可以获得写锁，CDC 不应跨回调持有 SQLite 事务。
                     $db->exec('BEGIN IMMEDIATE');
                     $db->exec('ROLLBACK');
                     throw $failure;
-                });
+                })->subscribe();
                 self::fail('回调应当失败');
             } catch (RuntimeException $error) {
                 self::assertSame($failure, $error);
@@ -327,13 +327,13 @@ final class XaTest extends MySqlTestCase
             $blocked->connect();
             try {
                 $blocked->query('SET SESSION innodb_lock_wait_timeout=1');
-                $this->cdc->subscribe(function (Transaction $tx) use ($blocked, &$start): void {
+                $this->cdc->setOnTransaction(function (Transaction $tx) use ($blocked, &$start): void {
                     self::assertSame(2, $tx->getEvents()[0]->getAfter()['id']);
                     $start = $tx->getStartPosition();
                     // 模拟下游反查源库中被待决 XA 持锁的行。锁超时必须向上传递。
                     $blocked->query("SELECT * FROM {$this->table} WHERE id=1 FOR UPDATE");
                     self::fail('源库应该仍持有 XA 行锁');
-                });
+                })->subscribe();
             } catch (MySqlException $error) {
                 self::assertSame(1205, $error->getCode());
             } finally {
@@ -357,7 +357,7 @@ final class XaTest extends MySqlTestCase
             $this->prepare($this->a, 1);
             $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
             try {
-                $this->cdc->subscribe(function (Transaction $tx) use (&$start): void {
+                $this->cdc->setOnTransaction(function (Transaction $tx) use (&$start): void {
                     $start = $tx->getStartPosition();
                     $connections = [];
                     foreach ([10, 11] as $id) {
@@ -391,7 +391,7 @@ final class XaTest extends MySqlTestCase
                         }
                     }
                     self::fail('预期收到死锁异常');
-                });
+                })->subscribe();
             } catch (MySqlException $error) {
                 self::assertSame(1213, $error->getCode());
             }
@@ -430,6 +430,7 @@ final class XaTest extends MySqlTestCase
             if ($this->sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
                 self::markTestSkipped('需要 GTID');
             }
+            $this->config->setGtidMode(true);
             $this->prepare($this->a, 1);
             $this->cdc->initialize();
             $this->resolve($this->a, true);
@@ -448,6 +449,11 @@ final class XaTest extends MySqlTestCase
                 }
             }
             $old = $this->cdc->getCheckpoint();
+            $subscriptionCalls = 0;
+            $this->cdc->setOnMissingXa(static function () use (&$subscriptionCalls): bool {
+                ++$subscriptionCalls;
+                return true;
+            });
             try {
                 $this->cdc->seekToGtid($gtids[2]);
                 self::fail('缺失不应自动跳过');
@@ -455,7 +461,11 @@ final class XaTest extends MySqlTestCase
                 self::assertSame(CheckpointError::XA_NOT_FOUND, $error->reason);
             }
             self::assertEquals($old, $this->cdc->getCheckpoint());
-            $this->cdc->seekToGtid($gtids[2], fn(Transaction $end) => $end->getXaId() === $this->a);
+            $before = $this->cdc->seekToGtid($gtids[2], fn(Transaction $end) => $end->getXaId() === $this->a);
+            self::assertSame(0, $subscriptionCalls);
+            $set = \EasySwoole\MysqlCdc\Binlog\GtidSet::parse($before->gtidSet);
+            self::assertTrue($set->contains(\EasySwoole\MysqlCdc\Binlog\GtidIdentifier::parse($gtids[1])));
+            self::assertFalse($set->contains(\EasySwoole\MysqlCdc\Binlog\GtidIdentifier::parse($gtids[2])));
             self::assertSame([$this->b], $this->savedIds());
             $this->cdc->seekToGtid(strtoupper($gtids[5]));
             self::assertSame([$this->b], $this->savedIds());
@@ -463,7 +473,9 @@ final class XaTest extends MySqlTestCase
             self::assertSame($gtids[4], $tx->getPrepareGtid());
             self::assertSame(4, $tx->getEvents()[0]->getAfter()['id']);
             self::assertSame([], $this->savedIds());
-            $this->cdc->reset(afterGtid: $gtids[2]);
+            $after = $this->cdc->reset(afterGtid: $gtids[2]);
+            $set->add(\EasySwoole\MysqlCdc\Binlog\GtidIdentifier::parse($gtids[2]));
+            self::assertSame((string) $set, $after->gtidSet);
             self::assertSame([], $this->savedIds());
         });
     }
@@ -477,13 +489,14 @@ final class XaTest extends MySqlTestCase
             $this->sql->query("INSERT INTO {$this->table} VALUES (3,NULL)");
             $this->resolve($this->a, true);
             $seen = [];
-            $this->cdc->subscribe(static function (Transaction $tx) use (&$seen): void {
+            $this->cdc->setOnTransaction(static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->getEvents()[0]->getAfter()['id'];
-            }, StartupMode::RESUME, function (Transaction $end) use (&$seen): bool {
+            })
+            ->setOnMissingXa(function (Transaction $end) use (&$seen): bool {
                 $seen[] = $end->getXaId();
                 $this->cdc->stop();
                 return true;
-            });
+            })->subscribe(StartupMode::RESUME);
             self::assertSame([3, $this->a], $seen);
         });
     }
@@ -531,9 +544,9 @@ final class XaTest extends MySqlTestCase
             $this->resolve($this->a, $commit);
             $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
             try {
-                $this->cdc->subscribe(static function (): void {
+                $this->cdc->setOnTransaction(static function (): void {
                     self::fail('缺失准备段不能交付后续事务');
-                });
+                })->subscribe();
                 self::fail('缺失准备段必须停止');
             } catch (CheckpointException $error) {
                 self::assertSame(CheckpointError::XA_NOT_FOUND, $error->reason);
@@ -569,7 +582,7 @@ final class XaTest extends MySqlTestCase
             $actual = $applied = [];
             do {
                 $cdc = new MysqlCdc($this->config);
-                $cdc->subscribe(function (Transaction $tx) use ($cdc, &$actual, &$applied, $expected, $ids): void {
+                $cdc->setOnTransaction(function (Transaction $tx) use ($cdc, &$actual, &$applied, $expected, $ids): void {
                     self::assertCount(1, $tx->getEvents());
                     $event = $tx->getEvents()[0];
                     self::assertSame(EventType::INSERT, $event->getType());
@@ -584,7 +597,7 @@ final class XaTest extends MySqlTestCase
                     if (count($actual) % 4 === 0 || $id === 9999) {
                         $cdc->stop();
                     }
-                }, StartupMode::RESUME);
+                })->subscribe(StartupMode::RESUME);
                 if (count($actual) === 4) {
                     self::assertCount(32, $this->savedIds());
                 }

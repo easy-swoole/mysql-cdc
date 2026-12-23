@@ -48,7 +48,7 @@ final class FieldVolumeTest extends MySqlTestCase
                 $start = hrtime(true);
                 $timer = Timer::after(60000, $cdc->stop(...));
                 try {
-                    $cdc->subscribe(static function (Transaction $tx) use ($cdc, &$txCount, &$id, &$end): void {
+                    $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$txCount, &$id, &$end): void {
                         ++$txCount;
                         self::assertCount($txCount <= 10 ? 100 : 1, $tx->getEvents());
                         foreach ($tx->getEvents() as $event) {
@@ -63,7 +63,7 @@ final class FieldVolumeTest extends MySqlTestCase
                             $end = $tx->getEndPosition();
                             $cdc->stop();
                         }
-                    }, StartupMode::RESUME);
+                    })->subscribe(StartupMode::RESUME);
                 } finally {
                     if (Timer::exists($timer)) {
                         Timer::clear($timer);

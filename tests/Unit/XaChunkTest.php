@@ -8,6 +8,10 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
+use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -43,6 +47,75 @@ final class XaChunkTest extends SubscriptionTestCase
         $this->store->close();
         self::assertSame(3, $this->blocks());
         return $this->store->load();
+    }
+
+    /** S162。删除较大的 A 后手动回收空闲页，B 的块和确认位置必须保留。 */
+    public function testVacuumAndRestorePending(): void
+    {
+        $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->store->path]));
+        $batch = [$this->query("XA START X'62',X'',1")];
+        for ($id = 0; $id < 120; ++$id) {
+            array_push($batch, ...$this->insert('t', $id));
+        }
+        $batch[] = $this->query("XA END X'62',X'',1");
+        $batch[] = $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'b');
+        (new SubscriptionSession(buffer: new BufferOptions(1)))->run($this->base,
+            [...$batch, ...$this->prepare(), $this->query("XA COMMIT X'62',X'',1")], $this->store, null);
+        $this->store->close();
+        $before = $cdc->getCheckpoint();
+        $xa = $cdc->getPendingXaTransactions();
+        $pages = $this->db->query('PRAGMA freelist_count')->fetchColumn();
+        self::assertGreaterThan(0, $pages);
+        try {
+            $lock = new SubscriptionLock($this->store->path);
+            try {
+                $cdc->vacuum();
+                self::fail();
+            } catch (SubscriptionLockedException) {
+                self::assertEquals($before, $cdc->getCheckpoint());
+            } finally {
+                $lock->release();
+            }
+            $cdc->vacuum();
+            self::assertLessThan($pages, $this->db->query('PRAGMA freelist_count')->fetchColumn());
+            self::assertEquals($before, $cdc->getCheckpoint());
+            self::assertSame($xa, $cdc->getPendingXaTransactions());
+            self::assertSame(3, $this->blocks());
+            $this->session->run($before, [$this->query('XA COMMIT ' . self::XID)], $this->store,
+                static function (Transaction $tx) use (&$count): void {
+                    $count = count($tx->getEvents());
+                });
+            self::assertSame(3, $count);
+            self::assertSame([], $cdc->getPendingXaTransactions());
+            $cdc->clear();
+            $cdc->vacuum();
+            self::assertNull($cdc->getCheckpoint());
+        } finally {
+            @unlink($this->store->path . '.lock');
+        }
+    }
+
+    public function testVacuumWithoutDatabaseAndWithBrokenFile(): void
+    {
+        $path = $this->store->path . '.other';
+        $cdc = new MysqlCdc(new Config(['sqlitePath' => $path]));
+        try {
+            $cdc->vacuum();
+            self::assertFileDoesNotExist($path);
+            file_put_contents($path, 'broken database');
+            try {
+                $cdc->vacuum();
+                self::fail();
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
+            }
+            unlink($path);
+            $cdc->vacuum();
+            self::assertFileDoesNotExist($path);
+        } finally {
+            @unlink($path);
+            @unlink($path . '.lock');
+        }
     }
 
     private function blocks(): int

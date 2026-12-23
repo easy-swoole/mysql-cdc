@@ -49,7 +49,7 @@ final class XaTest extends TestCase
     {
         $rotate = $events[0]->data;
         return new Checkpoint('source', 'cdc_test', $rotate->file, $rotate->position, [],
-            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
+            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
     }
 
     #[TestWith(['xa80-anonymous'])]
@@ -82,7 +82,7 @@ final class XaTest extends TestCase
             } else {
                 self::assertTrue($tx->isCommitted());
             }
-            $store->advance($tx, $old->file, $old->position, 0, hash('sha256', (string) $tx->getEndPosition()));
+            $store->advance($tx, $old->file, $old->position, 0);
         }
         self::assertSame([null, null, XaPhase::PREPARE, XaPhase::ONE_PHASE, XaPhase::PREPARE, null], $phases);
         $store = new CheckpointStore($this->path);
@@ -97,7 +97,7 @@ final class XaTest extends TestCase
         $branch = $prepared[$rollback->getXaId()];
         self::assertSame($branch->getGtid(), $rollback->getPrepareGtid());
         self::assertEquals($branch->getEvents(), $rollback->getEvents());
-        $store->advance($rollback, $checkpoint->file, $checkpoint->position, 0, hash('sha256', (string) $rollback->getEndPosition()));
+        $store->advance($rollback, $checkpoint->file, $checkpoint->position, 0);
         $restored = $store->restoreXa($commit);
         self::assertSame("X'00ab',X'cdff',456", $restored->getXaId());
         self::assertSame($events[35]->nextPosition - strlen($events[35]->raw), $restored->getStartPosition());
@@ -106,7 +106,7 @@ final class XaTest extends TestCase
         self::assertSame($gtid->tag ? "{$gtid->sid}:order_1:6" : null, $restored->getGtid());
         self::assertSame(['id' => 0, 'value' => "\x01\xff"], $restored->getEvents()[0]->getAfter());
         self::assertNull($restored->getEvents()[0]->getSql());
-        $store->advance($restored, $rollback->getBinlogFile(), $rollback->getEndPosition(), 0, hash('sha256', (string) $restored->getEndPosition()));
+        $store->advance($restored, $rollback->getBinlogFile(), $rollback->getEndPosition(), 0);
         $this->expectException(CheckpointException::class);
         $store->restoreXa($commit);
     }
@@ -153,7 +153,7 @@ final class XaTest extends TestCase
         $store->initialize($initial);
         $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
         $prepare = $transactions[2];
-        $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
+        $store->advance($prepare, $initial->file, $initial->position, 0);
         $db = new PDO('sqlite:' . $this->path);
         $db->exec("UPDATE cdc_xa_transaction SET payload = X'11'");
         try {
@@ -165,7 +165,7 @@ final class XaTest extends TestCase
         self::assertSame($prepare->getEndPosition(), $store->load()->position);
         $store->initialize($initial, true);
         self::assertSame(0, $db->query('SELECT COUNT(*) FROM cdc_xa_transaction')->fetchColumn());
-        $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
+        $store->advance($prepare, $initial->file, $initial->position, 0);
         $store->clear();
         self::assertSame([], $store->pendingXa());
         self::assertNull($store->load());
@@ -183,7 +183,7 @@ final class XaTest extends TestCase
         $store->initialize($initial);
         $transactions = iterator_to_array((new SchemaDecoder($initial))->transactions($events));
         $prepare = $transactions[2];
-        $store->advance($prepare, $initial->file, $initial->position, 0, hash('sha256', (string) $prepare->getEndPosition()));
+        $store->advance($prepare, $initial->file, $initial->position, 0);
         $db = new PDO('sqlite:' . $this->path);
         $block = $db->query('SELECT payload FROM cdc_xa_chunk')->fetchColumn();
         if ($corruptBody) {

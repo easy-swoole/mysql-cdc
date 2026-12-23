@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use Closure;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\GtidHandoff;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\GtidSet;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
@@ -17,6 +20,9 @@ use Throwable;
 
 class MysqlCdc
 {
+    private ?Closure $onTransaction = null;
+    private ?Closure $onMissingXa = null;
+    private ?Closure $onDisconnect = null;
     private bool $running = false;
     private ?SubscriptionMonitor $monitor = null;
     private ?SubscriptionSession $subscription = null;
@@ -67,6 +73,12 @@ class MysqlCdc
     public function clear(): void
     {
         $this->manage(static fn(CheckpointStore $store) => $store->clear());
+    }
+
+    /** 在订阅锁内回收 SQLite 空闲页，不连接源端。 */
+    public function vacuum(): void
+    {
+        $this->manage(static fn(CheckpointStore $store) => $store->vacuum());
     }
 
     /** 仅完成启动检查与快照采集，返回后不再占用订阅。 */
@@ -133,16 +145,33 @@ class MysqlCdc
         }
     }
 
-    /**
-     * 有订阅事件的提交与回滚均串行回调。同步回调的返回值被忽略，正常返回后按配置合并确认。异常向外传播。
-     * @param callable(Transaction):mixed $callback
-     * @param null|callable(Transaction):bool $onMissingXa 只有返回 true 才放弃缺失的独立结束段。
-     * @param null|callable(DisconnectEvent):bool $onDisconnect 仅源端断线时调用，严格返回 true 才重连。
-     */
-    public function subscribe(
-        callable $callback, StartupMode $mode = StartupMode::AUTO, ?callable $onMissingXa = null,
-        ?callable $onDisconnect = null,
-    ): void {
+    /** @param callable(Transaction):mixed $callback 串行交付提交与回滚，忽略返回值。 */
+    public function setOnTransaction(callable $callback): static
+    {
+        $this->onTransaction = Closure::fromCallable($callback);
+        return $this;
+    }
+
+    /** @param null|callable(Transaction):bool $callback 仅授权本实例订阅，跳转需单独授权。 */
+    public function setOnMissingXa(?callable $callback): static
+    {
+        $this->onMissingXa = $callback === null ? null : Closure::fromCallable($callback);
+        return $this;
+    }
+
+    /** @param null|callable(DisconnectEvent):(bool|ReconnectAction) $callback 仅源端传输故障触发。 */
+    public function setOnDisconnect(?callable $callback): static
+    {
+        $this->onDisconnect = $callback === null ? null : Closure::fromCallable($callback);
+        return $this;
+    }
+
+    /** 在首次可能让出协程前固定本次订阅的回调，重连期间不重新取值。 */
+    public function subscribe(StartupMode $mode = StartupMode::AUTO): void
+    {
+        $callback = $this->onTransaction ?? throw new \LogicException('订阅前必须通过 setOnTransaction() 注册事务回调');
+        $onMissingXa = $this->onMissingXa;
+        $onDisconnect = $this->onDisconnect;
         $config = clone $this->config;
         $serverId = self::serverId($config);
         $store = new CheckpointStore($config->getSqlitePath());
@@ -154,15 +183,15 @@ class MysqlCdc
                 $session = $this->subscription = SubscriptionSession::fromConfig($config, $this->monitor);
                 try {
                     foreach (self::stream($config, $serverId, $store, $retry->mode(), $session, $retry)
-                        as [$snapshot, $events]) {
-                        $session->run($snapshot, $events, $store, $callback, $onMissingXa);
+                        as [$snapshot, $events, $durable]) {
+                        $session->run($snapshot, $events, $store, $callback, $onMissingXa, $durable, $config->address());
                     }
                     return;
                 } catch (Throwable $error) {
                     if ($onDisconnect === null) {
                         throw $error;
                     }
-                    unset($snapshot, $events);
+                    unset($snapshot, $events, $durable);
                     if (!$retry->retry($error, $session, $onDisconnect)) {
                         return;
                     }
@@ -210,34 +239,35 @@ class MysqlCdc
         ?SubscriptionSession $subscription = null, ?SubscriptionRetry $retry = null,
     ): \Generator {
         $history = $subscription?->history ?? new BinlogHistory();
-        $replica = clone $config;
-        $replica->setDatabase('');
-        $connection = new ReplicationConnection($replica, retry: $retry);
+        $connection = null;
         try {
             $heartbeat = $subscription === null ? 30.0 : $config->subscriptionHeartbeat();
-            $events = null;
-            $openStream = static function (string $uuid, string $file, int $position) use (
-                $connection, $serverId, $heartbeat, &$events,
-            ): string {
-                [$digest, $events] = $connection->open($uuid, $file, $position, $serverId, $heartbeat);
-                return $digest;
-            };
             try {
-                $snapshot = Bootstrap::initialize($config, $store, $mode, $history, $openStream, $retry);
+                $snapshot = Bootstrap::initialize($config, $store, $mode, $history, $retry);
             } catch (Throwable $error) {
                 $retry?->failed($error);
                 throw $error;
             }
-            $events ??= $connection->events($snapshot->checkpoint, $serverId, $heartbeat);
+            $replica = clone $config;
+            $replica->setDatabase('');
+            $connection = new ReplicationConnection($replica, retry: $retry);
+            if ($retry?->targetUuid !== null) {
+                $covered = GtidSet::parse($snapshot->checkpoint->gtidSet);
+                $events = $connection->dump($retry->targetUuid, '', 4, $serverId, $heartbeat, $covered);
+                yield from GtidHandoff::open($snapshot->checkpoint, $retry->targetUuid, $covered,
+                    $retry->watch($events), $subscription, $config->address());
+                return;
+            }
+            $events = $connection->events($snapshot->checkpoint, $serverId, $heartbeat);
             if ($subscription === null) {
                 $events = $history->track($snapshot->checkpoint, $events);
             } elseif ($retry !== null) {
                 $events = $retry->watch($events);
             }
-            yield [$snapshot, $events];
+            yield [$snapshot, $events, null];
         } finally {
             try {
-                $connection->close();
+                $connection?->close();
             } finally {
                 $store->close();
             }

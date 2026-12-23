@@ -61,7 +61,7 @@ final class TableFilterTest extends SubscriptionTestCase
     {
         $base = $this->tables();
         $checkpoint = new Checkpoint('source', 'test', self::FILE, $base->position, $base->tables,
-            $base->schemaMetadata, $mode, historyDigest: $base->historyDigest);
+            $base->schemaMetadata, $mode);
         $decoder = new SchemaDecoder($checkpoint, tables: ['T']);
         self::assertCount($count, iterator_to_array($decoder->decode($this->insert('t', 1))));
     }

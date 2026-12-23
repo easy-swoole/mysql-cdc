@@ -51,12 +51,12 @@ final class CheckpointStoreTest extends TestCase
         $schema = new SchemaRepository();
         $schema->apply('db', 'CREATE TABLE 表 (名称 TEXT)');
         $snapshot = $schema->snapshot('db');
-        $first = new Checkpoint('u', 'db', 'binlog.000001', 4, $snapshot['tables'], $snapshot['metadata'], 1, historyDigest: hash('sha256', 'initial'));
+        $first = new Checkpoint('u', 'db', 'binlog.000001', 4, $snapshot['tables'], $snapshot['metadata'], 1);
         $store->initialize($first);
 
         $this->expectException(CheckpointException::class);
         try {
-            $store->initialize(new Checkpoint('u', 'db', 'binlog.000002', 8, $snapshot['tables'], $snapshot['metadata'], 1, historyDigest: hash('sha256', 'initial')));
+            $store->initialize(new Checkpoint('u', 'db', 'binlog.000002', 8, $snapshot['tables'], $snapshot['metadata'], 1));
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
             self::assertInstanceOf(PDOException::class, $error->getPrevious());
@@ -74,7 +74,7 @@ final class CheckpointStoreTest extends TestCase
         $schema->apply('shop', OrdersSchema::ALTER);
         $snapshot = $schema->snapshot('shop');
         (new CheckpointStore($this->path))->initialize(new Checkpoint(
-            'source', 'shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata'], 0, historyDigest: hash('sha256', 'initial'),
+            'source', 'shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata'], 0,
         ));
         return $snapshot;
     }
@@ -92,25 +92,19 @@ final class CheckpointStoreTest extends TestCase
         }
     }
 
-    public function testInvalidHistoryDigestStopsLocalReadAndResume(): void
+    public function testCheckpointStoresNextPositionWithoutHistoryDigest(): void
     {
         $this->saveOrders();
         $db = new PDO('sqlite:' . $this->path);
-        $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop', 'serverId' => 12]));
-        foreach ([null, '', 'abc', str_repeat('g', 64), str_repeat('A', 64), str_repeat('f', 64) . "\n"] as $digest) {
-            $db->prepare('UPDATE cdc_checkpoint SET history_digest = ?')->execute([$digest]);
-            foreach ([fn() => $cdc->getCheckpoint(), fn() => $cdc->subscribe(
-                static fn() => self::fail('摘要损坏不能交付'), StartupMode::RESUME
-            )] as $read) {
-                try {
-                    $read();
-                    self::fail('摘要损坏不能继续');
-                } catch (CheckpointException $error) {
-                    self::assertSame(CheckpointError::INVALID_SCHEMA, $error->reason);
-                }
-            }
-            self::assertSame($digest, $db->query('SELECT history_digest FROM cdc_checkpoint')->fetchColumn());
-        }
+        $columns = $db->query('PRAGMA table_info(cdc_checkpoint)')->fetchAll(PDO::FETCH_COLUMN, 1);
+        self::assertNotContains('history_digest', $columns);
+        $store = new CheckpointStore($this->path);
+        $store->advancePosition('source', 'binlog.000031', 550, 'binlog.000031', 943718400, 123);
+        $store->close();
+        $checkpoint = $store->load();
+        self::assertSame(943718400, $checkpoint->position);
+        self::assertSame(123, $checkpoint->eventTimestamp);
+        self::assertFalse(property_exists($checkpoint, 'historyDigest'));
     }
 
     public function testRestoredSchemaRetainsKeysAndCharset(): void
@@ -178,21 +172,21 @@ final class CheckpointStoreTest extends TestCase
         $store = new CheckpointStore($this->path);
         $prepare = new Transaction(null, null, 1, 'source', 'binlog.000031', 550, 600, 123, [], [],
             XaPhase::PREPARE, "X'61',X'',1");
-        $store->advance($prepare, 'binlog.000031', 550, 0, hash('sha256', 'prepare'));
+        $store->advance($prepare, 'binlog.000031', 550, 0);
         $before = $store->load();
         $pending = $store->pendingXa();
         self::assertCount(1, $pending);
         $db = new PDO('sqlite:' . $this->path);
         self::assertSame('wal', $db->query('PRAGMA journal_mode')->fetchColumn());
         $replacement = new Checkpoint(
-            'new', 'shop', 'binlog.000099', 700, $snapshot['tables'], $snapshot['metadata'], 1, 123, 456, 444, hash('sha256', 'replacement'),
+            'new', 'shop', 'binlog.000099', 700, $snapshot['tables'], $snapshot['metadata'], 1, 123, 456, 444,
         );
         // 已重建三张表并写入新位点后，在写入列定义时触发 JSON 编码失败。
         $columns = $snapshot['tables'];
         $columns['orders'][0]['GENERATION_EXPRESSION'] = "\xff";
         try {
             $store->initialize(new Checkpoint('new', 'shop', 'binlog.000099', 700, $columns,
-                $snapshot['metadata'], 1, historyDigest: $replacement->historyDigest), true);
+                $snapshot['metadata'], 1), true);
             self::fail('重置不应成功');
         } catch (CheckpointException $error) {
             self::assertInstanceOf(\JsonException::class, $error->getPrevious());
@@ -211,8 +205,11 @@ final class CheckpointStoreTest extends TestCase
         $store = new CheckpointStore($this->path);
         $replacement = $store->load();
         $db = new PDO('sqlite:' . $this->path);
-        $db->exec("UPDATE cdc_checkpoint SET schema_json = '{\"version\":6}'");
-        $db->exec('ALTER TABLE cdc_checkpoint RENAME COLUMN history_digest TO legacy_digest');
+        $schema = json_decode($db->query('SELECT schema_json FROM cdc_checkpoint')->fetchColumn(), true);
+        self::assertSame(9, $schema['version']);
+        $schema['version'] = 7;
+        $db->prepare('UPDATE cdc_checkpoint SET schema_json = ?')->execute([json_encode($schema, JSON_THROW_ON_ERROR)]);
+        $db->exec("ALTER TABLE cdc_checkpoint ADD COLUMN history_digest TEXT DEFAULT 'legacy'");
         $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop']));
         foreach (StartupMode::cases() as $mode) {
             try {
@@ -221,11 +218,11 @@ final class CheckpointStoreTest extends TestCase
             } catch (CheckpointException $error) {
                 self::assertSame(CheckpointError::INVALID_SCHEMA, $error->reason);
             }
-            self::assertSame($replacement->historyDigest, $db->query('SELECT legacy_digest FROM cdc_checkpoint')->fetchColumn());
+            self::assertSame('legacy', $db->query('SELECT history_digest FROM cdc_checkpoint')->fetchColumn());
         }
         $store->initialize($replacement, true);
         self::assertEquals($replacement, $cdc->getCheckpoint());
-        self::assertNotContains('legacy_digest', $db->query('PRAGMA table_info(cdc_checkpoint)')->fetchAll(PDO::FETCH_COLUMN, 1));
+        self::assertNotContains('history_digest', $db->query('PRAGMA table_info(cdc_checkpoint)')->fetchAll(PDO::FETCH_COLUMN, 1));
     }
 
     public function testInvalidSnapshotCannotBePublishedOrRestored(): void
@@ -236,7 +233,7 @@ final class CheckpointStoreTest extends TestCase
         unset($snapshot['metadata']['tables']['orders']['indexes']);
         try {
             $store->initialize(new Checkpoint(
-                'source', 'shop', 'log', 4, $snapshot['tables'], $snapshot['metadata'], 0, historyDigest: hash('sha256', 'initial'),
+                'source', 'shop', 'log', 4, $snapshot['tables'], $snapshot['metadata'], 0,
             ), true);
             self::fail('不完整的表结构不应覆盖原断点');
         } catch (CheckpointException $error) {

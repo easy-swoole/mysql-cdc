@@ -151,8 +151,7 @@ final class BinaryMemberTest extends SubscriptionTestCase
         }
         $metadata = ['collation' => 'utf8mb4_0900_ai_ci', 'indexes' => []];
         $checkpoint = new Checkpoint('source', 'test', 'log.1', 300, ['t' => $rows],
-            ['collation' => $metadata['collation'], 'tables' => ['t' => $metadata]], 0,
-            historyDigest: $this->initial->historyDigest);
+            ['collation' => $metadata['collation'], 'tables' => ['t' => $metadata]], 0);
         $this->store->initialize($checkpoint, true);
         $this->store->close();
         $saved = $this->store->load();

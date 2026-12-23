@@ -53,7 +53,7 @@ final class RowStreamTest extends SubscriptionTestCase
             $this->position = $start->position;
             $batched = $this->measure($start, $transactions, $parts, 1000);
             self::assertSame($strict->position, $batched->position);
-            self::assertSame($strict->historyDigest, $batched->historyDigest);
+            self::assertSame($strict->lastGtid, $batched->lastGtid);
         }
     }
 

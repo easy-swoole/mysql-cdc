@@ -26,6 +26,11 @@ final class GtidIdentifier
         return new self($parts[1], $parts[2] === '' ? null : $parts[2], (int) $parts[3]);
     }
 
+    public function source(): string
+    {
+        return $this->uuid . ($this->tag === null ? '' : ':' . $this->tag);
+    }
+
     public function matches(Gtid $event): bool
     {
         return $this->uuid === $event->sid && $this->tag === $event->tag && $this->sequence === $event->gno;

@@ -25,7 +25,7 @@ final class TransactionTest extends TestCase
     private static function checkpoint(): Checkpoint
     {
         return new Checkpoint('source', 'cdc_test', 'binlog.000002', 157, [],
-            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
+            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
     }
 
     private static function stream(string $file = 'mysql80-crc32'): array
@@ -132,12 +132,12 @@ final class TransactionTest extends TestCase
             foreach ($transactions as $tx) {
                 $before = $store->load();
                 try {
-                    $store->advance($tx, $initial->file, 99, 0, hash('sha256', (string) $tx->getEndPosition()));
+                    $store->advance($tx, $initial->file, 99, 0);
                     self::fail('旧消费者不应覆盖当前断点');
                 } catch (CheckpointException) {
                     self::assertEquals($before, $store->load());
                 }
-                $store->advance($tx, $initial->file, $position, 0, hash('sha256', (string) $tx->getEndPosition()));
+                $store->advance($tx, $initial->file, $position, 0);
                 $position = $tx->getEndPosition();
             }
             self::assertCount(3, $tx->getEvents()[0]->getSchemaChanges());

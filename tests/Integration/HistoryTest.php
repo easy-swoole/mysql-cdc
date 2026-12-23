@@ -9,7 +9,9 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
+use EasySwoole\MysqlCdc\Bootstrap;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
@@ -49,10 +51,10 @@ final class HistoryTest extends MySqlTestCase
 
     private static function next(MysqlCdc $cdc): Transaction
     {
-        $cdc->subscribe(static function (Transaction $tx) use ($cdc, &$received): void {
+        $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$received): void {
             $received = $tx;
             $cdc->stop();
-        }, StartupMode::RESUME);
+        })->subscribe(StartupMode::RESUME);
         return $received;
     }
 
@@ -103,10 +105,10 @@ final class HistoryTest extends MySqlTestCase
                 }
             });
             $ids = [];
-            $cdc->subscribe(static function (Transaction $tx) use ($cdc, &$ids): void {
+            $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$ids): void {
                 $ids[] = $tx->getEvents()[0]->getAfter()['id'];
                 $cdc->stop();
-            });
+            })->subscribe();
             if ($error !== null) {
                 throw $error;
             }
@@ -398,7 +400,7 @@ final class HistoryTest extends MySqlTestCase
         });
     }
 
-    public function testConcurrentDmlPreservesInitialDigestButDdlStopsCapture(): void
+    public function testConcurrentDmlReplaysFromWindowStartButDdlStopsCapture(): void
     {
         $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
             $initial = $cdc->initialize();
@@ -407,13 +409,13 @@ final class HistoryTest extends MySqlTestCase
             $sql->query("INSERT INTO {$t} VALUES (1,37,8,1,1,3)");
             $sql->query("UPDATE {$t} SET 金额=38 WHERE id=1");
             $end = (int) $sql->query($status)[0]['Position'];
-            $reader = new ReplicationConnection($this->config);
-            self::assertSame($initial->historyDigest, $reader->inspect(
-                $initial->serverUuid, $initial->file, $initial->position, $end));
+            $scanner = new BinlogScanner($this->config, $initial->serverUuid);
+            $verify = static fn(int $limit) => Bootstrap::verifySchema($initial, [], $initial->file, $initial->position,
+                $scanner->range($initial, $initial->file, $limit, DecodeMode::SCHEMA));
+            $verify($end);
             $sql->query("ALTER TABLE {$t} ADD note TEXT");
             try {
-                $reader->inspect($initial->serverUuid, $initial->file, $initial->position,
-                    (int) $sql->query($status)[0]['Position']);
+                $verify((int) $sql->query($status)[0]['Position']);
                 self::fail('不能发布跨 DDL 的首次快照');
             } catch (BootstrapException $error) {
                 self::assertStringContainsString('DDL', $error->getMessage());
@@ -444,51 +446,18 @@ final class HistoryTest extends MySqlTestCase
         });
     }
 
-    public function testValidDigestWithChangedLastDigitCannotResume(): void
+    public function testResumeReadsOnlyRowsAfterLastCommit(): void
     {
         $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
-            $initial = $cdc->initialize();
-            $sql->query("INSERT INTO {$t} VALUES (9,37,8,1,1,3)");
-            $db = new PDO('sqlite:' . $this->config->getSqlitePath());
-            $update = $db->prepare('UPDATE cdc_checkpoint SET history_digest=?');
-            $changed = $initial->historyDigest;
-            $changed[-1] = $changed[-1] === '0' ? '1' : '0';
-            $update->execute([$changed]);
-            self::assertSame($changed, $cdc->getCheckpoint()->historyDigest);
-            try {
-                $cdc->subscribe(static fn() => self::fail('摘要不符不能交付'), StartupMode::RESUME);
-                self::fail('应拒绝恢复');
-            } catch (CheckpointException $error) {
-                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
-            }
-            self::assertSame($changed, $cdc->getCheckpoint()->historyDigest);
-            $update->execute([$initial->historyDigest]);
-            self::assertSame(9, self::next($cdc)->getEvents()[0]->getAfter()['id']);
-        });
-    }
-
-    public function testReusedPositionStopsBeforeAnyCallback(): void
-    {
-        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
-            $initial = $cdc->initialize();
+            $cdc->initialize();
             $sql->query("INSERT INTO {$t} VALUES (1,37,8,1,1,3)");
-            self::next($cdc);
+            $first = self::next($cdc);
             $sql->query("INSERT INTO {$t} VALUES (2,38,9,2,2,1)");
-            $db = new PDO('sqlite:' . $this->config->getSqlitePath());
-            $db->prepare('UPDATE cdc_checkpoint SET binlog_position=?')->execute([$initial->position]);
-            foreach ([true, false] as $initialize) {
-                try {
-                    if ($initialize) {
-                        $cdc->initialize(StartupMode::RESUME);
-                    } else {
-                        $cdc->subscribe(static fn() => self::fail('错误历史不得交付'));
-                    }
-                    self::fail('位点与摘要不匹配');
-                } catch (CheckpointException $error) {
-                    self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
-                }
-            }
-            self::assertSame($initial->position, $cdc->getCheckpoint()->position);
+            $start = $cdc->initialize(StartupMode::RESUME);
+            self::assertSame($first->getEndPosition(), $start->position);
+            $next = self::next($cdc);
+            self::assertSame(2, $next->getEvents()[0]->getAfter()['id']);
+            self::assertSame($next->getEndPosition(), $cdc->getCheckpoint()->position);
         });
     }
 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
@@ -138,6 +139,27 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         self::assertSame($this->position, $this->store->load()->position);
     }
 
+    /** S160。停机期间正常记录的同类型列重排必须在两条行事件之间生效。 */
+    public function testResumeUsesTheColumnOrderAtEachLoggedChange(): void
+    {
+        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT, a INT, b INT)')], $this->store, null);
+        $this->store->close();
+        $insert = function (int $id, int $first, int $second): array {
+            $map = pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x03\x03\x03\x03\x00\x07";
+            $row = pack('VvvvCCCV3', 1, 0, 1, 2, 3, 7, 0, $id, $first, $second);
+            return [$this->query('BEGIN'), $this->nextEvent(EventType::TABLE_MAP, $map),
+                $this->nextEvent(EventType::WRITE_ROWS, $row), $this->query('COMMIT')];
+        };
+        $events = [...$insert(1, 10, 20), $this->query('ALTER TABLE t MODIFY b INT AFTER id'), ...$insert(2, 30, 40)];
+        $rows = [];
+        (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
+            static function (Transaction $tx) use (&$rows): void {
+                $rows[] = $tx->isDdl() ? 'ALTER' : $tx->getEvents()[0]->getAfter();
+            });
+        self::assertSame([['id' => 1, 'a' => 10, 'b' => 20], 'ALTER', ['id' => 2, 'b' => 30, 'a' => 40]], $rows);
+        self::assertSame($this->position, $this->store->load()->position);
+    }
+
     public function testWrongByteOrderCannotAcknowledgeAndCorrectMapCanRetry(): void
     {
         $this->session->run($this->initial, [$this->query(
@@ -227,7 +249,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         $run($retry);
         $confirmed = $this->position;
         try {
-            $this->store->advancePosition('source', self::FILE, $ddl, 'log.2', 4, null, hash('sha256', 'rotate'));
+            $this->store->advancePosition('source', self::FILE, $ddl, 'log.2', 4, null);
             self::fail('旧位点不能覆盖已确认的位点');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
@@ -266,7 +288,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
             self::assertSame([$empty->nextPosition], $this->writes());
         })());
         self::assertSame($empty->nextPosition, $this->store->load()->position);
-        self::assertSame(hash('sha256', $this->initial->historyDigest . $empty->raw), $this->store->load()->historyDigest);
+        self::assertSame($empty->nextPosition, $this->store->load()->position);
     }
 
     public function testIdleHeartbeatsDoNotWriteAndAllowStop(): void
@@ -296,10 +318,12 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
             yield from $events;
             self::fail('不应预读下一条事件');
         };
-        $scan = static fn(array $events, int $end) => BinlogHistory::prefix(
-            $stream($events), 'binlog.000003', $end, $end, 1.0
-        )[0];
-        self::assertSame($scan([$rotate, $format], 4), $scan([$rotate, $beat, $format], 4));
+        $scan = static function (array $events, int $end) use ($stream): array {
+            $file = 'binlog.000003';
+            $range = BinlogScanner::bounded($stream($events), $file, $file, $end);
+            return iterator_to_array((new BinlogHistory())->trackFrom($file, 4, $range), false);
+        };
+        self::assertSame([$rotate, $format], $scan([$rotate, $beat, $format], $format->nextPosition));
         self::assertSame($scan([$rotate, $format, $first, $last], 500),
             $scan([$rotate, $format, $first, $beat, $v2, $last], 500));
         try {
@@ -317,7 +341,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         })();
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('物理事件停在 300');
-        BinlogHistory::prefix($stalled, 'binlog.000003', 500, 500, 0.001);
+        iterator_to_array(BinlogScanner::bounded($stalled, 'binlog.000003', 'binlog.000003', 500, 4, 0.001));
     }
 
     public function testStopDuringAssemblyOnlyFlushesPreviousEmptyTransaction(): void
@@ -333,7 +357,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         })());
         self::assertSame([$empty->nextPosition], $this->writes());
         self::assertSame([], $this->store->load()->tables);
-        self::assertSame(hash('sha256', $this->initial->historyDigest . $empty->raw), $this->store->load()->historyDigest);
+        self::assertSame($empty->nextPosition, $this->store->load()->position);
     }
 
     public function testCallbackAndDdlAbsorbPriorEmptyTransactionsAtomically(): void
@@ -367,7 +391,6 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         self::assertSame([157], $this->writes());
         self::assertSame('binlog.000003', $this->store->load()->file);
         self::assertSame(123, $this->store->load()->eventTimestamp);
-        self::assertNotNull($this->store->load()->historyDigest);
     }
 
     public function testSyntheticJumpWithoutEvidenceCannotAdvance(): void
@@ -380,7 +403,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         }
     }
 
-    public function testRotationCannotSkipUnverifiedPrefix(): void
+    public function testRotationMustStartAtFilePositionFour(): void
     {
         $this->expectException(CheckpointException::class);
         $this->consume([$this->nextEvent(EventType::ROTATE, pack('P', 27) . 'log.2')]);

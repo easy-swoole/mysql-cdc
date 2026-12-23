@@ -29,7 +29,7 @@ abstract class SubscriptionTestCase extends TestCase
         $this->session = new SubscriptionSession();
         $this->store = new CheckpointStore(tempnam(sys_get_temp_dir(), 'cdc-session-'));
         $this->initial = new Checkpoint('source', static::DATABASE, static::FILE, $this->position, [],
-            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0, historyDigest: hash('sha256', 'initial'));
+            ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
         $this->store->initialize($this->initial);
         $this->trackPositions();
     }

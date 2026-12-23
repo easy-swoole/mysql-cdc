@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
+use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 
-/** @internal 一次会话的完整事务边界。只保留标量，不延长行镜像的生命周期。 */
+/** @internal 一次会话的完整事务边界。只保留标量和可选的 GTID 集合，不延长行镜像的生命周期。 */
 final class CheckpointTracker
 {
     private const EMPTY_BATCH = 1000;
@@ -17,11 +18,12 @@ final class CheckpointTracker
     private int $processed;
     private ?int $timestamp;
     private ?string $lastGtid;
-    private ?string $pendingDigest = null;
     private int $emptyCount = 0;
     private int $businessCount = 0;
     private int $deadline = 0;
-    private readonly string $uuid;
+    private string $durableFile;
+    private string $uuid;
+    public readonly ?GtidProgress $progress;
     private readonly int $caseMode;
 
     public function __construct(
@@ -29,11 +31,16 @@ final class CheckpointTracker
         private readonly CheckpointStore $store,
         private readonly int $batchSize,
         private readonly int $intervalMs,
+        ?Checkpoint $durable = null, ?array $address = null,
     ) {
-        $this->uuid = $start->serverUuid;
+        $this->progress = GtidProgress::from($start, $address);
+        $durable ??= $start;
+        $this->uuid = $durable->serverUuid;
+        $this->durableFile = $durable->file;
         $this->caseMode = $start->lowerCaseTableNames;
         $this->file = $start->file;
-        $this->durable = $this->processed = $start->position;
+        $this->durable = $durable->position;
+        $this->processed = $start->position;
         $this->timestamp = $start->eventTimestamp;
         $this->lastGtid = $start->lastGtid;
     }
@@ -45,12 +52,12 @@ final class CheckpointTracker
 
     public function durablePosition(): BinlogPosition
     {
-        return new BinlogPosition($this->file, $this->durable);
+        return new BinlogPosition($this->durableFile, $this->durable, $this->progress ? $this->uuid : null);
     }
 
     public function processedPosition(): BinlogPosition
     {
-        return new BinlogPosition($this->file, $this->processed);
+        return new BinlogPosition($this->file, $this->processed, $this->progress?->uuid);
     }
 
     public function pendingCount(): int
@@ -69,17 +76,20 @@ final class CheckpointTracker
     }
 
     /** 已完成交付或无需交付。缺失 XA 只推进位置，绝不删除准备段。 */
-    public function record(Transaction $tx, string $digest, bool $missingXa = false): void
+    public function record(Transaction $tx, bool $missingXa, ?GtidIdentifier $id): void
     {
+        if ($id !== null) {
+            $this->progress->set->add($id);
+        }
         $this->timestamp = $tx->getTimestamp();
         $this->lastGtid = $tx->getGtid();
         $this->processed = $tx->getEndPosition();
         if ($missingXa) {
-            $this->savePosition($this->file, $this->processed, $digest);
+            $this->savePosition($this->file, $this->processed);
             return;
         }
         if ($tx->isXa() || $tx->isDdl()) {
-            $this->store->advance($tx, $this->file, $this->durable, $this->caseMode, $digest);
+            $this->store->advance($tx, $this->durableFile, $this->durable, $this->caseMode, $this->progress, $this->uuid);
             $this->committed($this->file, $this->processed);
             return;
         }
@@ -87,7 +97,6 @@ final class CheckpointTracker
         if ($this->store->isStaging()) {
             return;
         }
-        $this->pendingDigest = $digest;
         $business = $tx->hasEvents();
         $count = $business ? ++$this->businessCount : ++$this->emptyCount;
         if ($count >= ($business ? $this->batchSize : self::EMPTY_BATCH)) {
@@ -108,35 +117,35 @@ final class CheckpointTracker
 
     public function flushIfDue(): void
     {
-        if ($this->pendingDigest !== null && hrtime(true) >= $this->deadline) {
+        if ($this->pendingCount() > 0 && hrtime(true) >= $this->deadline) {
             $this->flush();
         }
     }
 
     public function flush(): void
     {
-        if ($this->pendingDigest !== null) {
-            $this->savePosition($this->file, $this->processed, $this->pendingDigest);
+        if ($this->pendingCount() > 0) {
+            $this->savePosition($this->file, $this->processed);
         }
     }
 
-    public function rotate(string $file, int $position, string $digest): void
+    public function rotate(string $file, int $position): void
     {
-        $this->savePosition($file, $position, $digest);
+        $this->savePosition($file, $position);
     }
 
-    private function savePosition(string $file, int $position, string $digest): void
+    private function savePosition(string $file, int $position): void
     {
-        $this->store->advancePosition($this->uuid, $this->file, $this->durable, $file, $position,
-            $this->timestamp, $digest, $this->lastGtid);
+        $this->store->advancePosition($this->uuid, $this->durableFile, $this->durable, $file, $position,
+            $this->timestamp, $this->lastGtid, $this->progress);
         $this->committed($file, $position);
     }
 
     private function committed(string $file, int $position): void
     {
-        $this->file = $file;
+        $this->uuid = $this->progress?->uuid ?? $this->uuid;
+        $this->durableFile = $this->file = $file;
         $this->durable = $this->processed = $position;
-        $this->pendingDigest = null;
         $this->businessCount = $this->emptyCount = 0;
         $this->deadline = 0;
     }

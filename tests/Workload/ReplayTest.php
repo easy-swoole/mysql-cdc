@@ -45,7 +45,7 @@ final class ReplayTest extends MySqlTestCase
                     $cdc = new MysqlCdc($this->config);
                     $timer = Timer::after(60000, $cdc->stop(...));
                     try {
-                        $cdc->subscribe(static function (Transaction $tx) use ($cdc, $limit, &$count, &$txCount, &$ddl): void {
+                        $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, $limit, &$count, &$txCount, &$ddl): void {
                             if ($tx->isDdl()) {
                                 self::assertSame(5000, $count);
                                 ++$ddl;
@@ -61,7 +61,7 @@ final class ReplayTest extends MySqlTestCase
                             if ($count >= $limit) {
                                 $cdc->stop();
                             }
-                        }, StartupMode::RESUME);
+                        })->subscribe(StartupMode::RESUME);
                     } finally {
                         if (Timer::exists($timer)) {
                             Timer::clear($timer);

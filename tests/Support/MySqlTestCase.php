@@ -46,14 +46,14 @@ Swoole\Coroutine\run(function () use ($argv) {
     $config = new EasySwoole\MysqlCdc\Config(json_decode($argv[1], true));
     $config->setPassword((string) getenv('CDC_TEST_PASSWORD'));
     $cdc = new EasySwoole\MysqlCdc\MysqlCdc($config);
-    $cdc->subscribe(function ($tx) use ($argv) {
+    $cdc->setOnTransaction(function ($tx) use ($argv) {
         $id = $tx->getEvents()[0]->getAfter()['id'];
         echo json_encode([$id, $tx->getEndPosition(), $tx->getGtid()]), "\n";
         if ($id === (int) $argv[2]) {
             // 卡在指定回调内，等待父进程强杀。
             fgets(STDIN);
         }
-    }, EasySwoole\MysqlCdc\StartupMode::RESUME);
+    })->subscribe(EasySwoole\MysqlCdc\StartupMode::RESUME);
 });
 PHP;
         $config = [
