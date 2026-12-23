@@ -5,10 +5,10 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Workload;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
-use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\Mysqli\Protocol\Connection;
 

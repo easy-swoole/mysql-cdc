@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
-use EasySwoole\MysqlCdc\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use PHPUnit\Framework\Attributes\TestWith;
 

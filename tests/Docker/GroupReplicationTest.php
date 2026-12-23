@@ -4,14 +4,14 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Docker;
 
-use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\GtidSet;
-use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\MysqlCdc;
-use EasySwoole\MysqlCdc\SchemaSnapshotReader;
+use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
+use EasySwoole\MysqlCdc\Runtime\SchemaSnapshotReader;
+use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;

@@ -2,12 +2,13 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
-use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\Binlog\GtidLocator;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 
@@ -17,7 +18,7 @@ final class GtidSeek
     public static function run(
         Config $config, CheckpointStore $store, SubscriptionLock $lock, GtidIdentifier $gtid, ?callable $onMissingXa,
     ): Checkpoint {
-        $session = SubscriptionSession::fromConfig($config);
+        $session = SubscriptionSession::fromConfig($config, mode: ConsumptionMode::SEEK);
         $start = Bootstrap::initialize($config, $store, StartupMode::RESUME);
         $session->history->rememberFiles($start->files);
         $snapshot = $start->snapshot;

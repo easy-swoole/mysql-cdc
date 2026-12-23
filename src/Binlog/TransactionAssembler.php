@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Binlog;
 
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
 use EasySwoole\MysqlCdc\EventType as ChangeType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\Table;
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
-use EasySwoole\MysqlCdc\Storage\EventBuffer;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
 use EasySwoole\MysqlCdc\TransactionStatus;
@@ -31,7 +31,7 @@ final class TransactionAssembler
 
     public function __construct(
         private readonly string $serverUuid, private readonly ?TransactionLimits $limits,
-        BufferOptions $buffer, private readonly bool $staging,
+        BufferOptions $buffer, private readonly bool $collectOrdinaryRows,
     ) {
         $this->changes = new EventBuffer($buffer);
     }
@@ -40,7 +40,7 @@ final class TransactionAssembler
     public function collectRow(string $file): bool
     {
         $this->countEvent($file);
-        return !$this->staging || $this->xaId !== null;
+        return $this->collectOrdinaryRows || $this->xaId !== null;
     }
 
     private function countEvent(string $file): void

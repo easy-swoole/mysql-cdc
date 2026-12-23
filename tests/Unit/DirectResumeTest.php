@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
-use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
@@ -18,15 +17,61 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
-use EasySwoole\MysqlCdc\SchemaVerifier;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
+use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
+use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\SourceInspector;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\ReplicaTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\Mysqli\Protocol\Connection;
 use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
 
 final class DirectResumeTest extends ReplicaTestCase
 {
+    /** S225。在回调外保留对象，验证连接释放不依赖对象析构。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testQueryConnectionsCloseAfterUse(bool $fail): void
+    {
+        $this->withSource([null, null], static function (Config $config) use ($fail): void {
+            $connections = [];
+            $connecting = 0;
+            $transport = new TransportFailure(static function (callable $connect) use (&$connecting): void {
+                ++$connecting;
+                $connect();
+            });
+            $identity = null;
+            $error = new \RuntimeException('读取字典失败');
+            foreach ([0, 1] as $index) {
+                $operation = static function (Connection $db, array $source) use (
+                    &$connections, &$identity, $error, $fail,
+                ): int {
+                    $connections[] = $db;
+                    $identity = $source;
+                    self::assertTrue($db->isConnected());
+                    $logs = $db->query('SHOW BINARY LOGS');
+                    if ($fail) {
+                        throw $error;
+                    }
+                    return count($logs);
+                };
+                try {
+                    $count = SourceInspector::withConnection(clone $config, $operation, $transport, $identity);
+                    self::assertFalse($fail);
+                    self::assertSame(1, $count);
+                } catch (\RuntimeException $caught) {
+                    self::assertTrue($fail);
+                    self::assertSame($error, $caught);
+                }
+                self::assertFalse($connections[$index]->isConnected());
+            }
+            self::assertNotSame($connections[0], $connections[1]);
+            self::assertSame(1, $connecting);
+        });
+    }
+
     public function testResumeAndRetrySendOnlyTheLastDurablePosition(): void
     {
         $first = [$this->query('BEGIN'), ...$this->insert('t', 1), $this->query('COMMIT')];

@@ -2,9 +2,10 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use Closure;
+use EasySwoole\MysqlCdc\Config;
 
 /** @internal 一次显式 subscribe 的配置和回调。候选只修改单次连接的配置副本。 */
 final class SubscriptionOptions

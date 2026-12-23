@@ -2,19 +2,20 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
-use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DdlScope;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
 use EasySwoole\MysqlCdc\Binlog\ViewChangeGroup;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\ServerVersion;
 
 /** @internal 共用连续性检查，分段判断历史结构适用性和采集窗口安全性。 */
 final class SchemaVerifier

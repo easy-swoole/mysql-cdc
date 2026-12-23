@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use Closure;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;

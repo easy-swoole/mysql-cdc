@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Workload;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
-use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use Generator;

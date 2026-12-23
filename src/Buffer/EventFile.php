@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Storage;
+namespace EasySwoole\MysqlCdc\Buffer;
 
 use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
@@ -16,6 +16,12 @@ final class EventFile
     private $handle;
     private int $length = 0;
     private array $ddl = [];
+
+    /** @var list<Event> 下标访问只保留一个块，迭代器有各自的局部位置。 */
+    private array $cached = [];
+    private int $first = 0;
+    private int $start = 0;
+    private int $end = 0;
 
     public function __construct(BufferOptions $options)
     {
@@ -67,9 +73,9 @@ final class EventFile
     }
 
     /** 每次按局部偏移定位，支持交错遍历同一集合。 */
-    private function blocks(bool $reverse): Generator
+    private function blocks(bool $reverse, ?int $pos = null): Generator
     {
-        $pos = $reverse ? $this->length : 0;
+        $pos ??= $reverse ? $this->length : 0;
         while ($reverse ? $pos > 0 : $pos < $this->length) {
             $header = $this->read($reverse ? $pos - 8 : $pos, 8);
             $size = unpack('P', $header)[1];
@@ -80,7 +86,7 @@ final class EventFile
             if ($this->read($reverse ? $start : $start + 8 + $size, 8) !== $header) {
                 throw new TransactionBufferException('事务缓存块首尾长度不一致');
             }
-            yield $this->read($start + 8, $size);
+            yield $start => $this->read($start + 8, $size);
             $pos = $reverse ? $start : $start + 16 + $size;
         }
     }
@@ -98,14 +104,55 @@ final class EventFile
         }
     }
 
+    /** @return list<Event> */
+    private function decode(string $block): array
+    {
+        try {
+            return EventCodec::decode($block, $this->ddl);
+        } catch (\Throwable $error) {
+            throw new TransactionBufferException('事务缓存解码失败', 0, $error);
+        }
+    }
+
+    /** 集合已检查下标。以最近块为界，从目标所在区间较近的一端开始读。 */
+    public function at(int $index, int $count): Event
+    {
+        $offset = $index - $this->first;
+        if (isset($this->cached[$offset])) {
+            return $this->cached[$offset];
+        }
+
+        if ($offset < 0) {
+            $reverse = $this->first - 1 - $index <= $index;
+            $cursor = $reverse ? $this->first : 0;
+            $position = $reverse ? $this->start : 0;
+        } else {
+            $after = $this->first + count($this->cached);
+            $reverse = $count - 1 - $index < $index - $after;
+            $cursor = $reverse ? $count : $after;
+            $position = $reverse ? $this->length : $this->end;
+        }
+
+        foreach ($this->blocks($reverse, $position) as $start => $block) {
+            $events = $this->decode($block);
+            $first = $reverse ? $cursor - count($events) : $cursor;
+            if (isset($events[$index - $first])) {
+                $this->first = $first;
+                $this->start = $start;
+                $this->end = $start + strlen($block) + 16;
+                $this->cached = $events;
+                return $events[$index - $first];
+            }
+            $cursor = $reverse ? $first : $first + count($events);
+            unset($events);
+        }
+        throw new TransactionBufferException('事务缓存事件数量不一致');
+    }
+
     public function events(bool $reverse): Generator
     {
         foreach ($this->blocks($reverse) as $block) {
-            try {
-                $events = EventCodec::decode($block, $this->ddl);
-            } catch (\Throwable $error) {
-                throw new TransactionBufferException('事务缓存解码失败', 0, $error);
-            }
+            $events = $this->decode($block);
             if ($reverse) {
                 for ($i = count($events) - 1; $i >= 0; --$i) {
                     yield $events[$i];

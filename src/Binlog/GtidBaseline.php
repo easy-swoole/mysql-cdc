@@ -38,7 +38,7 @@ final class GtidBaseline
                     }
                     throw new BinlogException("{$file}:{$end} 无法识别完整 GTID 组");
                 }
-                $id = GtidIdentifier::parse($event->data->identifier());
+                $id = GtidIdentifier::fromGtid($event->data);
                 if ($this->set->contains($id)) {
                     throw new BinlogException("{$file}:{$end} 重复 GTID {$id}");
                 }

@@ -2,13 +2,19 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\GtidHandoff;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
+use EasySwoole\MysqlCdc\ReconnectAction;
+use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\SubscriptionState;
 use Throwable;
 
 /** @internal 一次订阅持有同一把锁。每轮先关闭连接，再执行用户的重连决策。 */

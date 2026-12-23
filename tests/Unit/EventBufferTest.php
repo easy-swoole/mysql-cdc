@@ -5,16 +5,23 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
+use EasySwoole\MysqlCdc\Buffer\EventFile;
 use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\Event;
+use EasySwoole\MysqlCdc\EventCollection;
+use EasySwoole\MysqlCdc\EventType as ChangeType;
 use EasySwoole\MysqlCdc\Exception\EventReversalException;
 use EasySwoole\MysqlCdc\Exception\TransactionBufferException;
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
+use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
+use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
-use EasySwoole\MysqlCdc\Storage\EventFile;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
-use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use PHPUnit\Framework\Attributes\TestWith;
 
 final class EventBufferTest extends SubscriptionTestCase
 {
@@ -46,6 +53,77 @@ final class EventBufferTest extends SubscriptionTestCase
     {
         return [$this->query('BEGIN'), ...$this->insert('t', 1), ...$this->insert('t', 2),
             ...$this->insert('t', 3), $this->query('COMMIT')];
+    }
+
+    private function rows(int $bytes, int $count): EventCollection
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', 'CREATE TABLE t (id INT PRIMARY KEY)');
+        $table = $schema->getTable('test', 't');
+        $buffer = new EventBuffer(new BufferOptions($bytes, $this->directory));
+        for ($i = 0; $i < $count; ++$i) {
+            $buffer->append(Event::dml(ChangeType::INSERT, 'test', 't', $table, null, ['id' => $i], 1, null));
+        }
+        return $buffer->finish();
+    }
+
+    #[TestWith([1])]
+    #[TestWith([16384])]
+    #[TestWith([262144])]
+    public function testBidirectionalOffsetsAndIndependentIterators(int $bytes): void
+    {
+        $events = $this->rows($bytes, 2000);
+        $forward = $back = $stream = 0;
+        for ($i = 0; $i < 2000; ++$i) {
+            $forward += $events[$i]->getAfter()['id'];
+        }
+        for ($i = 1999; $i >= 0; --$i) {
+            $back += $events[$i]->getAfter()['id'];
+        }
+        $reverse = $events->reverse();
+        $jumps = [1999, 0, 1001, 499, 500, 1500, 1499, 30, 1590];
+        foreach ($events as $i => $event) {
+            $stream += $event->getAfter()['id'];
+            if (isset($jumps[$i])) {
+                $index = $jumps[$i];
+                self::assertSame($index, $events[$index]->getAfter()['id']);
+                self::assertSame(1999 - $i, $reverse->current()->getAfter()['id']);
+                $reverse->next();
+            }
+        }
+        self::assertSame([1999000, 1999000, 1999000], [$forward, $back, $stream]);
+        foreach ([-1, 2000] as $index) {
+            try {
+                $events[$index];
+                self::fail('越界下标不能命中缓存');
+            } catch (\OutOfBoundsException $error) {
+                self::assertFalse(isset($events[$index]));
+            }
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSequentialOffsetsNeverReadAPreviousBlockAgain(bool $reverse): void
+    {
+        $events = $this->rows(1024, 23);
+        $file = (new \ReflectionProperty($events, 'events'))->getValue($events);
+        $handle = (new \ReflectionProperty($file, 'handle'))->getValue($file);
+        // 每次命中新块就破坏其载荷。后续相邻访问必须复用已解码块或直接读下一块。
+        $last = null;
+        foreach ($reverse ? range(22, 0) : range(0, 22) as $i) {
+            self::assertSame($i, $events[$i]->getAfter()['id']);
+            $start = (new \ReflectionProperty($file, 'start'))->getValue($file);
+            if ($start !== $last) {
+                fseek($handle, $start + 8);
+                $byte = fread($handle, 1);
+                fseek($handle, $start + 8);
+                fwrite($handle, $byte ^ "\xff");
+                $last = $start;
+            }
+        }
+        $this->expectException(TransactionBufferException::class);
+        $events[$reverse ? 22 : 0];
     }
 
     public function testRepeatedAndReverseReadsSurviveCallback(): void
@@ -133,14 +211,16 @@ final class EventBufferTest extends SubscriptionTestCase
         try {
             $stage->stage($this->store->path);
             $events = $this->input();
-            $tracker = $this->session(1, '/missing')->run($start, $events, $stage, null);
+            $seek = new SubscriptionSession(buffer: new BufferOptions(1, $this->directory . '/missing'),
+                mode: ConsumptionMode::SEEK);
+            $tracker = $seek->run($start, $events, $stage, null);
             $next = $stage->stagedCheckpoint($start, $tracker->freeze(self::FILE, $this->position));
             self::assertSame($start->tables, $next->tables);
             self::assertSame($this->position, $next->position);
             $this->position = $start->position;
             $xa = "X'61',X'',1";
             $this->expectException(TransactionBufferException::class);
-            $this->session(1, '/missing')->run($start, [$this->query("XA START {$xa}"),
+            $seek->run($start, [$this->query("XA START {$xa}"),
                 ...$this->insert('t', 1), $this->query("XA END {$xa}"),
                 $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')], $stage, null);
         } finally {
@@ -150,19 +230,28 @@ final class EventBufferTest extends SubscriptionTestCase
         }
     }
 
-    public function testShortReadDuringDeliveryLeavesPreviousPosition(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testShortReadDuringDeliveryLeavesPreviousPosition(bool $byIndex): void
     {
         $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $before = $this->store->load();
         try {
-            $this->session()->run($before, $this->input(), $this->store, static function (Transaction $tx): void {
+            $this->session()->run($before, $this->input(), $this->store, static function (Transaction $tx) use ($byIndex): void {
                 $events = $tx->getEvents();
+                if ($byIndex) {
+                    self::assertSame(1, $events[0]->getAfter()['id']);
+                }
                 // 匿名文件没有路径，直接对测试事务的句柄注入截断。
                 $file = (new \ReflectionProperty($events, 'events'))->getValue($events);
                 self::assertInstanceOf(EventFile::class, $file);
                 $handle = (new \ReflectionProperty($file, 'handle'))->getValue($file);
                 self::assertTrue(ftruncate($handle, 8));
-                iterator_to_array($events);
+                if ($byIndex) {
+                    $events[1];
+                } else {
+                    iterator_to_array($events);
+                }
             });
             self::fail();
         } catch (TransactionBufferException $error) {

@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Storage;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\CheckpointProgress;
@@ -26,7 +27,7 @@ final class CheckpointStore
         updated_at = ?, event_timestamp = ?, last_gtid = ?, server_uuid = ?, gtid_set = ?, source_host = ?, source_port = ?';
     private const WHERE_POSITION = ' WHERE id = 1 AND server_uuid = ? AND binlog_file = ? AND binlog_position = ?';
     private ?PDO $writer = null;
-    private bool $staging = false;
+    private ?SeekWorkspace $workspace = null;
     private ?PDOStatement $positionUpdate = null;
     public readonly string $path;
 
@@ -46,6 +47,7 @@ final class CheckpointStore
     public function close(): void
     {
         $this->positionUpdate = null;
+        $this->workspace = null;
         $this->writer = null;
     }
 
@@ -69,11 +71,6 @@ final class CheckpointStore
         return $db;
     }
 
-    public function isStaging(): bool
-    {
-        return $this->staging;
-    }
-
     /** 工作库仅复制起点记录，表结构和待决分支按需读取。 */
     public function stage(string $source): void
     {
@@ -81,14 +78,14 @@ final class CheckpointStore
             XaStore::create($db);
             SeekWorkspace::inherit($db, $source);
         });
-        $this->staging = true;
+        $this->workspace = new SeekWorkspace($this->writer);
     }
 
     /** 以复核后的 B 和内存进度为准。无结构变化时直接复用起点的表定义。 */
     public function stagedCheckpoint(Checkpoint $old, CheckpointProgress $progress): Checkpoint
     {
         try {
-            $schema = self::hasTable($this->writer, 'cdc_schema') ? $this->load() : $old;
+            $schema = $this->workspace->hasSchema() ? $this->load() : $old;
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }
@@ -279,12 +276,12 @@ final class CheckpointStore
 
     /** 在回调之前取出准备段，回调期间不持有 SQLite 写事务。 */
     public function restoreXa(
-        Transaction $end, ?TransactionLimits $limits = null, BufferOptions $buffer = new BufferOptions(),
+        Transaction $end, ?EventBuffer $events, ?TransactionLimits $limits = null,
         bool $allowPartialRowImages = false,
     ): Transaction {
         try {
             $db = $this->writer ??= $this->open(false);
-            return XaStore::restore($db, $end, $this->staging, $limits, $buffer, $allowPartialRowImages);
+            return XaStore::restore($db, $end, $events, $limits, $allowPartialRowImages, $this->workspace);
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }
@@ -300,15 +297,13 @@ final class CheckpointStore
                 return;
             }
             if ($transaction->xaPhase === XaPhase::PREPARE) {
-                if ($this->staging) {
-                    SeekWorkspace::checkPrepare($db, $transaction->getXaId());
-                }
+                $this->workspace?->checkPrepare($transaction->getXaId());
                 XaStore::prepare($db, $transaction);
             } elseif ($transaction->xaPhase?->usesPreparedBranch()) {
-                XaStore::forget($db, $transaction->getXaId(), $this->staging);
+                XaStore::forget($db, $transaction->getXaId(), $this->workspace);
             }
-            if ($this->staging && $transaction->isDdl() && !self::hasTable($db, 'cdc_schema')) {
-                SeekWorkspace::copySchema($db);
+            if ($transaction->isDdl()) {
+                $this->workspace?->ensureSchema();
             }
             $metadata = SchemaStore::apply($db, $transaction->getDdlEvents(), $caseMode);
             $this->updatePosition($db, $previous, $next, $metadata);

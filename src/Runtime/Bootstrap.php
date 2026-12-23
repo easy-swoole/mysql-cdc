@@ -2,11 +2,16 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
+use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\Mysqli\Protocol\Connection;
 

@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Runtime\SchemaSnapshotReader;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
-use EasySwoole\MysqlCdc\SchemaSnapshotReader;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\Mysqli\Protocol\Connection;

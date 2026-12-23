@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Storage;
 
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
+use EasySwoole\MysqlCdc\Buffer\EventCodec;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -105,8 +107,8 @@ final class XaStore
     }
 
     public static function restore(
-        PDO $db, Transaction $end, bool $staging = false, ?TransactionLimits $limits = null,
-        BufferOptions $buffer = new BufferOptions(), bool $allowPartialRowImages = false,
+        PDO $db, Transaction $end, ?EventBuffer $events, ?TransactionLimits $limits = null,
+        bool $allowPartialRowImages = false, ?SeekWorkspace $workspace = null,
     ): Transaction {
         $xid = $end->getXaId();
         $select = $db->prepare('SELECT * FROM main.cdc_xa_transaction WHERE xid = ?');
@@ -114,8 +116,8 @@ final class XaStore
         $record = $select->fetch(PDO::FETCH_ASSOC);
         $select->closeCursor();
         $source = 'main';
-        if (!$record && $staging) {
-            $record = SeekWorkspace::inherited($db, $xid);
+        if (!$record && $workspace !== null) {
+            $record = $workspace->inherited($xid);
             $source = 'original';
         }
         if (!$record) {
@@ -135,8 +137,6 @@ final class XaStore
         $hash = self::digest($xid, $gtid, $file, $start, $record['binlog_position']);
         $bytes = self::HEADER_SIZE;
         $sequence = $count = 0;
-        // 跳转没有业务接收方，逐块核验后即可释放，不创建交付集合或事件文件。
-        $events = $staging ? null : new EventBuffer($buffer);
         $partial = null;
         while ($row = $read->fetch(PDO::FETCH_ASSOC)) {
             if ($row['sequence'] !== $sequence++ || $sequence > $info['chunk_count']) {
@@ -176,11 +176,11 @@ final class XaStore
         return $events === null ? $end : $end->withPreparedEvents($events->finish(), $gtid);
     }
 
-    public static function forget(PDO $db, string $xid, bool $staging = false): void
+    public static function forget(PDO $db, string $xid, ?SeekWorkspace $workspace = null): void
     {
         $delete = $db->prepare('DELETE FROM cdc_xa_transaction WHERE xid = ?');
         $delete->execute([$xid]);
-        if ($delete->rowCount() !== 1 && !($staging && SeekWorkspace::markRemoved($db, $xid))) {
+        if ($delete->rowCount() !== 1 && !$workspace?->markRemoved($xid)) {
             throw new CheckpointException(CheckpointError::XA_NOT_FOUND, "缺少 XA PREPARE {$xid}");
         }
     }

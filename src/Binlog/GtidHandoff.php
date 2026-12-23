@@ -70,7 +70,7 @@ final class GtidHandoff
                 continue;
             }
             if (!$format || !in_array($type, [EventType::GTID, EventType::GTID_TAGGED], true)
-                || $covered->contains(GtidIdentifier::parse($event->data->identifier()))) {
+                || $covered->contains(GtidIdentifier::fromGtid($event->data))) {
                 throw BinlogHistory::mismatch($file, $floor);
             }
             $position = new BinlogPosition($file, $event->startPosition(), $uuid);

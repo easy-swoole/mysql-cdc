@@ -9,7 +9,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\SubscriptionSession;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionStatus;

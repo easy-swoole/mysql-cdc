@@ -9,12 +9,14 @@ use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
-use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\FileProgress;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionStatus;
@@ -94,7 +96,7 @@ final class XaTest extends TestCase
         $tail = iterator_to_array((new SchemaDecoder($checkpoint))->transactions(array_slice($events, 29)));
         [$rollback, $commit] = $tail;
         self::assertSame(XaPhase::ROLLBACK, $rollback->xaPhase);
-        $rollback = $store->restoreXa($rollback);
+        $rollback = $store->restoreXa($rollback, new EventBuffer(new BufferOptions()));
         self::assertTrue($rollback->isRolledBack());
         self::assertFalse($rollback->isCommitted());
         $branch = $prepared[$rollback->getXaId()];
@@ -102,7 +104,7 @@ final class XaTest extends TestCase
         self::assertEquals($branch->getEvents(), $rollback->getEvents());
         $store->advance(new BinlogPosition($checkpoint->file, $checkpoint->position, $rollback->getServerUuid()),
             FileProgress::fromTransaction($rollback), $rollback);
-        $restored = $store->restoreXa($commit);
+        $restored = $store->restoreXa($commit, new EventBuffer(new BufferOptions()));
         self::assertSame("X'00ab',X'cdff',456", $restored->getXaId());
         self::assertSame($events[35]->nextPosition - strlen($events[35]->raw), $restored->getStartPosition());
         self::assertSame($events[36]->nextPosition, $restored->getEndPosition());
@@ -113,7 +115,7 @@ final class XaTest extends TestCase
         $store->advance(new BinlogPosition($rollback->getBinlogFile(), $rollback->getEndPosition(), $restored->getServerUuid()),
             FileProgress::fromTransaction($restored), $restored);
         $this->expectException(CheckpointException::class);
-        $store->restoreXa($commit);
+        $store->restoreXa($commit, new EventBuffer(new BufferOptions()));
     }
 
     #[TestWith(['xa80-anonymous'])]
@@ -163,7 +165,7 @@ final class XaTest extends TestCase
         $db = new PDO('sqlite:' . $this->path);
         $db->exec("UPDATE cdc_xa_transaction SET payload = X'11'");
         try {
-            $store->restoreXa($transactions[7]);
+            $store->restoreXa($transactions[7], new EventBuffer(new BufferOptions()));
             self::fail('损坏的 XA 记录不能继续交付');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::INVALID_XA, $error->reason);
@@ -208,7 +210,7 @@ final class XaTest extends TestCase
         $update->bindValue(1, $header . $digest, PDO::PARAM_LOB);
         $update->execute();
         try {
-            $store->restoreXa($transactions[7]);
+            $store->restoreXa($transactions[7], new EventBuffer(new BufferOptions()));
             self::fail('未知版本、行数错误或无法解包的 XA 不得交付');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::INVALID_XA, $error->reason);

@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
+
+use EasySwoole\MysqlCdc\StartupSnapshot;
 
 /** @internal 一次源端检查的结果。换源首次提交前，快照仍表示原节点已确认的状态。 */
 final class StreamStart

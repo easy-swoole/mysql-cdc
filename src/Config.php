@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\Mysqli\Config as MysqliConfig;
 
 class Config extends MysqliConfig

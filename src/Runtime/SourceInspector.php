@@ -2,13 +2,18 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\GtidSet;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
+use EasySwoole\MysqlCdc\ServerVersion;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use EasySwoole\Mysqli\Protocol\Connection;
 
@@ -27,16 +32,27 @@ final class SourceInspector
             // 订阅库可能已删除，需要先重放 DROP DATABASE。
             $client->setDatabase('');
         }
+        try {
+            return self::withConnection($client, $operation, $transport);
+        } catch (MySqlException $error) {
+            throw new BootstrapException('启动时访问 MySQL 失败：' . $error->getMessage(), 0, $error);
+        }
+    }
+
+    /** 字典工作连接必须与主查询指向同一实例。只有主查询对外显示建连阶段。 */
+    public static function withConnection(
+        Config $client, callable $operation, ?TransportFailure $transport, ?array $expectedSource = null,
+    ): mixed {
         $connection = new Connection($client);
         try {
-            TransportFailure::connect($transport, $connection->connect(...));
+            TransportFailure::connect($transport, $connection->connect(...), worker: $expectedSource !== null);
             $source = self::source($connection, $client);
-            if ($config->getServerId() === (int) $source['source_id']) {
+            if ($expectedSource !== null) {
+                self::checkWorkerSource($expectedSource, $source);
+            } elseif ($client->getServerId() === (int) $source['source_id']) {
                 throw new \InvalidArgumentException('复制客户端 serverId 不能与源库相同');
             }
             return $operation($connection, $source, $client);
-        } catch (MySqlException $error) {
-            throw new BootstrapException('启动时访问 MySQL 失败：' . $error->getMessage(), 0, $error);
         } finally {
             $connection->close();
         }
@@ -97,7 +113,7 @@ final class SourceInspector
         }
     }
 
-    public static function source(Connection $connection, Config $config): array
+    private static function source(Connection $connection, Config $config): array
     {
         $source = $connection->query('SELECT VERSION() AS version, DATABASE() AS db_name,
             @@server_uuid AS uuid, @@server_id AS source_id, @@global.log_bin AS enabled,

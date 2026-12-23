@@ -12,6 +12,10 @@ use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
+use EasySwoole\MysqlCdc\Runtime\Bootstrap;
+use EasySwoole\MysqlCdc\Runtime\GtidSeek;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionRunner;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 

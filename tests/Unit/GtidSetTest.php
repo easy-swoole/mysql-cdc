@@ -12,8 +12,8 @@ use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
-use EasySwoole\MysqlCdc\SourceInspector;
-use EasySwoole\MysqlCdc\SubscriptionSources;
+use EasySwoole\MysqlCdc\Runtime\SourceInspector;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
 use PHPUnit\Framework\TestCase;
 
 final class GtidSetTest extends TestCase

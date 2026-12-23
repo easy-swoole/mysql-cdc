@@ -2,7 +2,12 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
+
+use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\SubscriptionState;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 
 /** @internal 订阅内共享。重连保留本地活动时间和计数，断开时释放本轮跟踪器。 */
 final class SubscriptionMonitor

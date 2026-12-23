@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Workload;
 
 use Closure;
-use EasySwoole\MysqlCdc\SourceInspector;
-use EasySwoole\MysqlCdc\SchemaSnapshotReader;
+use EasySwoole\MysqlCdc\Runtime\SchemaSnapshotReader;
+use EasySwoole\MysqlCdc\Runtime\SourceInspector;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\Mysqli\Protocol\Connection;

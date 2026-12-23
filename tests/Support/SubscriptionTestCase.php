@@ -9,8 +9,8 @@ use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
-use EasySwoole\MysqlCdc\SubscriptionSession;
 use PDO;
 use PHPUnit\Framework\TestCase;
 

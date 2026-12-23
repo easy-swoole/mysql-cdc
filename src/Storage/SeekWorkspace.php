@@ -11,6 +11,10 @@ use PDO;
 /** @internal 演进期间只写工作库，发布期间只写正式库。删除标记遮蔽已结束的旧 XID。 */
 final class SeekWorkspace
 {
+    public function __construct(private readonly PDO $db)
+    {
+    }
+
     public static function inherit(PDO $db, string $source): void
     {
         $db->prepare('ATTACH DATABASE ? AS original')->execute([$source]);
@@ -21,16 +25,25 @@ final class SeekWorkspace
         WHERE NOT EXISTS (SELECT 1 FROM main.removed WHERE xid = x.xid)');
     }
 
-    /** 首条相关 DDL 与复制在同一事务内，失败时连建表一起撤回。 */
-    public static function copySchema(PDO $db): void
+    public function hasSchema(): bool
     {
-        SchemaStore::create($db);
-        $db->exec('INSERT INTO main.cdc_schema SELECT * FROM original.cdc_schema ORDER BY rowid');
+        return (bool) $this->db->query("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'cdc_schema'")
+            ->fetchColumn();
     }
 
-    public static function checkPrepare(PDO $db, string $xid): void
+    /** 首条相关 DDL 与复制在同一事务内，失败时连建表一起撤回。 */
+    public function ensureSchema(): void
     {
-        $exists = $db->prepare('SELECT 1 FROM inherited_xa WHERE xid = ?');
+        if ($this->hasSchema()) {
+            return;
+        }
+        SchemaStore::create($this->db);
+        $this->db->exec('INSERT INTO main.cdc_schema SELECT * FROM original.cdc_schema ORDER BY rowid');
+    }
+
+    public function checkPrepare(string $xid): void
+    {
+        $exists = $this->db->prepare('SELECT 1 FROM inherited_xa WHERE xid = ?');
         $exists->execute([$xid]);
         if ($exists->fetchColumn()) {
             throw new CheckpointException(CheckpointError::XA_ALREADY_EXISTS,
@@ -38,16 +51,16 @@ final class SeekWorkspace
         }
     }
 
-    public static function inherited(PDO $db, string $xid): ?array
+    public function inherited(string $xid): ?array
     {
-        $select = $db->prepare('SELECT * FROM inherited_xa WHERE xid = ?');
+        $select = $this->db->prepare('SELECT * FROM inherited_xa WHERE xid = ?');
         $select->execute([$xid]);
         return $select->fetch(PDO::FETCH_ASSOC) ?: null;
     }
 
-    public static function markRemoved(PDO $db, string $xid): bool
+    public function markRemoved(string $xid): bool
     {
-        $mark = $db->prepare('INSERT INTO removed SELECT xid FROM inherited_xa WHERE xid = ?');
+        $mark = $this->db->prepare('INSERT INTO removed SELECT xid FROM inherited_xa WHERE xid = ?');
         $mark->execute([$xid]);
         return $mark->rowCount() === 1;
     }

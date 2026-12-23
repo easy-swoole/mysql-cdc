@@ -2,17 +2,18 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use Closure;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
-use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\GtidBaseline;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\Binlog\GtidLocator;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
+use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\Mysqli\Protocol\Connection;
 
 /** @internal 在同一实例固定起点，采集结构、验证窗口并重建起始集合。 */
@@ -84,15 +85,10 @@ final class SnapshotBuilder
         }
         $reader = new SchemaSnapshotReader($connection->query(...),
             static function (Closure $read) use ($config, $source, $transport): void {
-                $worker = new Connection(clone $config);
-                try {
-                    TransportFailure::connect($transport, $worker->connect(...), worker: true);
-                    SourceInspector::checkWorkerSource($source, SourceInspector::source($worker, $config));
+                SourceInspector::withConnection(clone $config, static function (Connection $worker) use ($read): void {
                     $worker->query(self::SNAPSHOT_SESSION);
                     $read($worker->query(...));
-                } finally {
-                    $worker->close();
-                }
+                }, $transport, $source);
             });
         return $reader->read($version);
     }

@@ -4,15 +4,15 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\Binlog\BinlogScanner;
-use EasySwoole\MysqlCdc\Binlog\DecodeMode;
-use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
+use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;

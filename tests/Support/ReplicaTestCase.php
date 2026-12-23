@@ -62,7 +62,8 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
         self::send($socket, 1, self::OK);
         if ($metadata) {
             self::assertStringStartsWith("\x03SELECT VERSION()", self::read($socket));
-            self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'version' => '8.4.0', 'source_id' => '1', 'enabled' => '1', 'log_format' => 'ROW',
+            self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'version' => '8.4.0', 'db_name' => 'test',
+                'source_id' => '1', 'enabled' => '1', 'log_format' => 'ROW',
                 'row_image' => 'FULL', 'lower_case_table_names' => '0', 'row_options' => '', 'compression' => '0']);
             if ($stream !== null) {
                 self::assertStringStartsWith("\x03SELECT @@GLOBAL.gtid_mode", self::read($socket));

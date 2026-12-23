@@ -6,6 +6,9 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
+use EasySwoole\MysqlCdc\Buffer\EventCodec;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
@@ -15,14 +18,12 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\StartupSnapshot;
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
-use EasySwoole\MysqlCdc\Storage\EventBuffer;
-use EasySwoole\MysqlCdc\Storage\EventCodec;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 use EasySwoole\MysqlCdc\Storage\XaStore;
-use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
@@ -206,7 +207,8 @@ final class XaChunkTest extends SubscriptionTestCase
         try {
             $stage->stage($this->store->path);
             $end = $this->query('XA ' . $decision . ' ' . self::XID);
-            $session = new SubscriptionSession(buffer: new BufferOptions(1, $stage->path . '/missing'));
+            $session = new SubscriptionSession(buffer: new BufferOptions(1, $stage->path . '/missing'),
+                mode: ConsumptionMode::SEEK);
             $tracker = $session->run($start, [$end], $stage, null, static fn() => self::fail('损坏不能跳过'));
             self::assertFalse($damaged);
             $next = $stage->stagedCheckpoint($start, $tracker->freeze(self::FILE, $this->position));
@@ -255,7 +257,9 @@ final class XaChunkTest extends SubscriptionTestCase
             $store->stage($this->store->path);
         }
         try {
-            (new SubscriptionSession(buffer: new BufferOptions(1)))->run($this->base, [$end], $store, $seek ? null : $reject, $reject);
+            $mode = $seek ? ConsumptionMode::SEEK : ConsumptionMode::SUBSCRIBE;
+            (new SubscriptionSession(buffer: new BufferOptions(1), mode: $mode))
+                ->run($this->base, [$end], $store, $reject, $reject);
             self::fail('严格模式必须中止');
         } catch (CheckpointException $error) {
             self::assertTrue($broken);

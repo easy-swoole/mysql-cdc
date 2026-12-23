@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Storage;
+namespace EasySwoole\MysqlCdc\Buffer;
 
 use EasySwoole\MysqlCdc\Exception\TransactionBufferException;
 

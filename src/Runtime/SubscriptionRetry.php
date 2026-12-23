@@ -2,11 +2,14 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\DisconnectEvent;
+use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
+use EasySwoole\MysqlCdc\ReconnectAction;
 use Generator;
 use Throwable;
 

@@ -6,10 +6,10 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use Closure;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Runtime\SchemaSnapshotReader;
+use EasySwoole\MysqlCdc\Runtime\SourceInspector;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
-use EasySwoole\MysqlCdc\SchemaSnapshotReader;
 use EasySwoole\MysqlCdc\ServerVersion;
-use EasySwoole\MysqlCdc\SourceInspector;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;

@@ -2,7 +2,10 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
+
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Config;
 
 /** @internal 单次订阅的候选列表。只选择地址，不建立或持有连接。 */
 final class SubscriptionSources

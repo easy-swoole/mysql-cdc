@@ -17,10 +17,10 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
-use EasySwoole\MysqlCdc\SchemaVerifier;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\StartupSnapshot;
-use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
@@ -42,6 +42,22 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $body .= pack('CPP', 2, 0, 1) . str_repeat("\0", 7) . chr($length);
         }
         return $this->nextEvent($n ? EventType::GTID : EventType::ANONYMOUS_GTID, $body);
+    }
+
+    public function testDecodedIdentifiersMatchTextWithoutMergingTags(): void
+    {
+        $plain = $this->gtid(7)->data;
+        // MySQL serialization，UUID 的每个 aa 字节用两个字节表示，编号 7 使用 ZigZag。
+        $fields = "\0\0\2" . str_repeat("\xa9\2", 16) . "\4\x1c\6\x08Blue"
+            . "\x08\0\x0a\0\x0c\0\x10\x70\x12\0";
+        $tagged = $this->nextEvent(EventType::GTID_TAGGED, "\2" . chr((strlen($fields) + 3) * 2) . "\0" . $fields)->data;
+        $set = new GtidSet();
+        foreach ([$plain, $tagged] as $data) {
+            $id = GtidIdentifier::fromGtid($data);
+            self::assertEquals(GtidIdentifier::parse($data->identifier()), $id);
+            $set->add($id);
+        }
+        self::assertSame(self::A . ':7,' . self::A . ':blue:7', (string) $set);
     }
 
     private function largeCheckpoint(): Checkpoint

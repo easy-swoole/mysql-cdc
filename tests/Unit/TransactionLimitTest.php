@@ -8,9 +8,10 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
+use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
-use EasySwoole\MysqlCdc\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
@@ -27,10 +28,11 @@ final class TransactionLimitTest extends SubscriptionTestCase
         $this->start = $this->store->load();
     }
 
-    private static function limited(int $events = 0, int $bytes = 0): SubscriptionSession
-    {
+    private static function limited(
+        int $events = 0, int $bytes = 0, ConsumptionMode $mode = ConsumptionMode::SUBSCRIBE,
+    ): SubscriptionSession {
         $limits = TransactionLimits::fromConfig(new Config(['maxTransactionEvents' => $events, 'maxTransactionBytes' => $bytes]));
-        return new SubscriptionSession(limits: $limits);
+        return new SubscriptionSession(limits: $limits, mode: $mode);
     }
 
     /** 同一个 WRITE_ROWS 内多行。 */
@@ -132,7 +134,7 @@ final class TransactionLimitTest extends SubscriptionTestCase
         $stage = new CheckpointStore($lock->createWorkFile());
         try {
             $stage->stage($this->store->path);
-            self::limited(2)->run($base, [$this->query('CREATE TABLE u (id INT)'),
+            self::limited(2, mode: ConsumptionMode::SEEK)->run($base, [$this->query('CREATE TABLE u (id INT)'),
                 $this->query("XA COMMIT {$xa}")], $stage, null);
             self::fail();
         } catch (TransactionLimitException $error) {

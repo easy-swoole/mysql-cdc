@@ -17,6 +17,12 @@ final class GtidIdentifier
     ) {
     }
 
+    /** 组头解码已校验编号并规范化 UUID 和标签。 */
+    public static function fromGtid(Gtid $gtid): self
+    {
+        return new self($gtid->sid, $gtid->tag, $gtid->gno);
+    }
+
     public static function parse(string $value): self
     {
         $pattern = '/^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):(?:([a-z_][a-z_0-9]{0,31}):)?([1-9][0-9]{0,18})$/D';

@@ -8,7 +8,7 @@
 
 **恢复的基本要求**是从上一次本地提交继续时，能解释下一条日志，也能完成所有已经读过但尚未结束的 XA 分支。为此，位点、有序表结构和待决 XA 必须一起恢复。
 
-调用契约见 [RFC 第 1 节](RFC.md#scope)。公开入口负责参数类型、协议范围和订阅互斥。组件不推测调用意图，不为错误顺序补做操作，也不为内部类的任意组合维护兼容行为。数据完整性检查覆盖实际的源端事件和本地恢复状态。
+调用契约见 [RFC 第 1 节](RFC.md#scope)。调用方负责配置类型和备用地址结构，组件负责协议范围和订阅互斥。组件不推测调用意图，不为错误顺序补做操作，也不为内部类的任意组合维护兼容行为。数据完整性检查覆盖实际的源端事件和本地恢复状态。
 
 ### 三阶段设计总览
 
@@ -61,9 +61,9 @@ flowchart TD
 | 模块 | 职责和状态 |
 |---|---|
 | MysqlCdc | 管理锁、会话和公开入口，保存实例的回调注册并在订阅开始时固定本次回调 |
-| Bootstrap、[SourceInspector](src/SourceInspector.php) | 前者选择采集或恢复，后者检查源端身份、日志和候选资格 |
+| Bootstrap、[SourceInspector](src/Runtime/SourceInspector.php) | 前者选择采集或恢复，后者检查源端身份、日志和候选资格 |
 | SnapshotBuilder、SchemaSnapshotReader、SchemaVerifier | 按顺序固定采集窗口、读取字典及索引、验证结构适用范围和窗口内事件 |
-| [SubscriptionRunner](src/SubscriptionRunner.php) | 管理一次订阅内各轮尝试的启动模式、候选选择、停止和重连 |
+| [SubscriptionRunner](src/Runtime/SubscriptionRunner.php) | 管理一次订阅内各轮尝试的启动模式、候选选择、停止和重连 |
 | ReplicationConnection、EventDecoder | 前者管理复制报文，后者按文件校验并解码物理事件 |
 | BinlogHistory | 维护文件、已读位置、轮转证据，向三个入口提供连续事件 |
 | QueryClassifier、DdlParser | 分类器识别控制、XA、运维和对象类别。解析器只处理结构语法 |
@@ -126,7 +126,7 @@ flowchart TD
 
 ### 为什么保存 P0
 
-[SnapshotBuilder](src/SnapshotBuilder.php) 在读表结构前后各采样一次。采集连接克隆调用方配置，固定使用 utf8mb4，并设置会话引号和转义规则。由 [SchemaSnapshotReader](src/SchemaSnapshotReader.php) 在主连接读取字典，并在同一采集窗口内用 `SHOW CREATE TABLE` 取得列序、类型、字符集、生成列、索引顺序、引擎与库表排序规则。
+[SnapshotBuilder](src/Runtime/SnapshotBuilder.php) 在读表结构前后各采样一次。采集连接克隆调用方配置，固定使用 utf8mb4，并设置会话引号和转义规则。由 [SchemaSnapshotReader](src/Runtime/SchemaSnapshotReader.php) 在主连接读取字典，并在同一采集窗口内用 `SHOW CREATE TABLE` 取得列序、类型、字符集、生成列、索引顺序、引擎与库表排序规则。
 
 若 P0 至 P1 只有可识别的普通 ROW 事务，窗口内表结构未改变。保存 P0 可以交付采集期间的写入。保存 P1 会漏掉这些写入。SchemaVerifier 使用 [BinlogHistory](src/Binlog/BinlogHistory.php) 检查物理连续性，对整个实例的窗口做保守判断，遇到 DDL、XA、未知事件、跨文件或回退就停止此次采集。失败后需重新尝试。
 
@@ -138,7 +138,7 @@ flowchart TD
 
 组复制兼容性按事件验证。CDC 只使用当前节点的复制流，不增加集群配置、成员查询或额外权限。视图变化描述成员关系，不能据此推断复制连接已经换源。每条采集连接和扫描连接仍须核对实际源 UUID。换源沿用[第 9 节](#failover)的独立准入流程。
 
-**实现位置**　当前 [SchemaVerifier::verifySchema()](src/SchemaVerifier.php) 在目标组结束位置 E 至采集起点 P0 之间检查结构适用性，在 P0 至 P1 之间检查采集窗口。两个区间在同一遍 SCHEMA 扫描中通过 [ViewChangeGroup](src/Binlog/ViewChangeGroup.php) 识别完整的独立视图变更组，保留各区间原有的 DDL、XA 和轮转规则。无需解码行值或开启额外复制流。
+**实现位置**　当前 [SchemaVerifier::verifySchema()](src/Runtime/SchemaVerifier.php) 在目标组结束位置 E 至采集起点 P0 之间检查结构适用性，在 P0 至 P1 之间检查采集窗口。两个区间在同一遍 SCHEMA 扫描中通过 [ViewChangeGroup](src/Binlog/ViewChangeGroup.php) 识别完整的独立视图变更组，保留各区间原有的 DDL、XA 和轮转规则。无需解码行值或开启额外复制流。
 
 ```mermaid
 flowchart TD
@@ -209,7 +209,7 @@ flowchart TD
 
 **实例注册。** [MysqlCdc](src/MysqlCdc.php) 分别保存事务处理、缺失 XA 决策和断线决策。三个 setter 接收 callable，内部使用 `Closure::fromCallable()` 统一保存，返回 `$this`，声明返回类型 `static`。每种回调只有一个位置，后一次设置覆盖前一次。`setOnMissingXa(null)` 和 `setOnDisconnect(null)` 清除对应注册。回调不进入 Config 或 SQLite，不引入监听器列表或事件分发器。
 
-**一次订阅。** `subscribe(StartupMode $mode = StartupMode::AUTO): void` 进入时先检查 `setOnTransaction()` 是否已注册。缺失则抛 `LogicException`，不取锁、不打开存储或连接、不进入重连决策。随后在首次可能让出协程前复制配置，并把三个回调引用和配置保存在本次订阅的 [SubscriptionOptions](src/SubscriptionOptions.php) 中。固定的是回调选择，闭包引用的业务对象仍可自行更新状态。
+**一次订阅。** `subscribe(StartupMode $mode = StartupMode::AUTO): void` 进入时先检查 `setOnTransaction()` 是否已注册。缺失则抛 `LogicException`，不取锁、不打开存储或连接、不进入重连决策。随后在首次可能让出协程前复制配置，并把三个回调引用和配置保存在本次订阅的 [SubscriptionOptions](src/Runtime/SubscriptionOptions.php) 中。固定的是回调选择，闭包引用的业务对象仍可自行更新状态。
 
 | 调用位置 | 使用的回调 | 生命周期 |
 |---|---|---|
@@ -249,7 +249,7 @@ flowchart TD
 ```
 
 - 一次 subscribe 占用一次实例标记和文件锁。每次尝试独立创建复制连接、SubscriptionSession、历史跟踪、结构映射、事务组装和 CheckpointTracker。断线时先关闭本轮连接及 SQLite 句柄，回调等待期间继续持锁。stop 在决策前后检查，不强行打断协程等待。没有后台重连任务。
-- [TransportFailure](src/Protocol/TransportFailure.php) 负责驱动异常分类。[SubscriptionRetry](src/SubscriptionRetry.php) 只在启动访问源库及复制流取包范围内登记可重试故障。启动包装保留 BootstrapException 和 mysqli 前因。底层通用异常只识别已知传输错误和明确的服务端断连。mysqli 的 PacketStream 可能用通用异常和错误码 0 表示连接关闭，因此按驱动生成的 I/O 操作前缀识别，升级驱动时需复测。对端发送合法 EOF 时，常驻复制流抛出 `ReplicationEndedException`，有限扫描允许在目标处正常结束，未到目标即结束按历史不连续处理。未知响应直接报错。认证、证书、协议、解码、历史、存储和用户回调失败不重试。网络中断不执行尾部刷新。
+- [TransportFailure](src/Protocol/TransportFailure.php) 负责驱动异常分类。[SubscriptionRetry](src/Runtime/SubscriptionRetry.php) 只在启动访问源库及复制流取包范围内登记可重试故障。启动包装保留 BootstrapException 和 mysqli 前因。底层通用异常只识别已知传输错误和明确的服务端断连。mysqli 的 PacketStream 可能用通用异常和错误码 0 表示连接关闭，因此按驱动生成的 I/O 操作前缀识别，升级驱动时需复测。对端发送合法 EOF 时，常驻复制流抛出 `ReplicationEndedException`，有限扫描允许在目标处正常结束，未到目标即结束按历史不连续处理。未知响应直接报错。认证、证书、协议、解码、历史、存储和用户回调失败不重试。网络中断不执行尾部刷新。
 - CONNECT 对应连接和握手。INITIALIZE 包括字典查询、源和位点检查与正式复制会话建立。起始格式描述交还订阅层后进入 SUBSCRIBE。失败次数只在随后首次收到物理事件或正常心跳时清零。起始控制包和仅建立 TCP 都不表示恢复成功。
 - 读取到已有快照时立即固定后续模式为 RESUME，首次 AUTO 发布快照后也固定为 RESUME。每轮重新读取 SQLite，保持原 serverId，同源时核对位点后从持久化的 C 重新请求。GTID 模式按[切换准入](#gtid-handoff)处理不同 UUID。若断点丢失按 NOT_FOUND 停止。未完成首次建点时仍使用原启动模式。`events()` 和 `rows()` 不参加重连。
 
@@ -491,7 +491,7 @@ flowchart TD
 
 `subscribe()` 按 binlog 结束段顺序交付包含订阅库事件的事务。提交和回滚共用一个回调，**不提供回滚过滤开关**。CDC 保留日志中实际出现的行及原顺序，调用方根据事务结果、事件类型和历史表结构决定是否处理。
 
-[TransactionAssembler](src/Binlog/TransactionAssembler.php) 保留本段行并判断结束方式。[SubscriptionSession](src/SubscriptionSession.php) 和 [CheckpointStore](src/Storage/CheckpointStore.php) 共用 `XaPhase::usesPreparedBranch()`，只对独立的两阶段结束段执行恢复与清理。含 DDL 的普通事务如果出现回滚，内存结构已发生变化，当前会停止并保留旧断点。
+[TransactionAssembler](src/Binlog/TransactionAssembler.php) 保留本段行并判断结束方式。[SubscriptionSession](src/Runtime/SubscriptionSession.php) 和 [CheckpointStore](src/Storage/CheckpointStore.php) 共用 `XaPhase::usesPreparedBranch()`，只对独立的两阶段结束段执行恢复与清理。含 DDL 的普通事务如果出现回滚，内存结构已发生变化，当前会停止并保留旧断点。
 
 组装器保留完整的事件顺序，并单独收集其中的 DDL 引用。`isDdl()` 直接判断列表是否为空。确认时仅遍历 DDL 列表，混合事务保持一次交付和一次原子确认。严格订阅在 ROWS 事件进入行循环前检查列位图，NULL 位图仍逐行读取。外库行和只读 `rows()` 不套用严格订阅策略。`rows()` 构造 NamedRow，订阅直接构造业务 Event，二者共用列名映射。恢复 XA 时仍按当前配置逐行重新检查。两处都只检查实际存在的那一侧镜像，INSERT 缺少前镜像、DELETE 缺少后镜像均属正常。行事件的语句结束标志统一决定表映射和原始 SQL 的清理时机。
 
@@ -584,10 +584,10 @@ flowchart TD
     G --> A
 ```
 
-1. [SubscriptionSession](src/SubscriptionSession.php) 处理顺序交付。回调或显式缺失决策完成前，不登记该笔。停止请求在当前回调返回后生效。异常直接离开，不在 finally 中刷新。
-2. [CheckpointTracker](src/CheckpointTracker.php) 只保存位置、事务时间、末笔 GTID、计数和单调时钟期限，不持有待写事务对象。普通非空事务按配置计数，空事务独立计数。取两组首笔到期时间的较早值，任一组达到条件都只写一次，随后清空两组。心跳或半笔事务只能触发检查，不提供新的确认位置。回调期间不持有写事务，不使用后台协程。
+1. [SubscriptionSession](src/Runtime/SubscriptionSession.php) 处理顺序交付。回调或显式缺失决策完成前，不登记该笔。停止请求在当前回调返回后生效。异常直接离开，不在 finally 中刷新。
+2. [CheckpointTracker](src/Runtime/CheckpointTracker.php) 只保存位置、事务时间、末笔 GTID、计数和单调时钟期限，不持有待写事务对象。普通非空事务按配置计数，空事务独立计数。取两组首笔到期时间的较早值，任一组达到条件都只写一次，随后清空两组。心跳或半笔事务只能触发检查，不提供新的确认位置。回调期间不持有写事务，不使用后台协程。
 3. DDL、XA 各阶段、批准跳过的缺失结束段及已确认文件头直接从最后落盘位置推进。写入前不单独刷新前序 DML。已有准备段与位点同事务删除，批准缺失时只更新断点，保留其他准备段。使用 WAL 和 FULL 同步级别。批次扩大故障后的重复交付范围，不提供下游恰好一次保证。
-4. 跳转工作库由 CheckpointStore 标识。只读普通 DML 和空事务时不写工作库断点，也不因计时和正常结束补写。DDL、XA 和轮转仍按顺序提交工作状态。会话把最后完整事务的时间和 GTID 交给 [GtidSeek](src/GtidSeek.php)，正式断点取目标前 B。只有第二次读完并复核目标组后才允许发布，工作库的中间位置不作为正式起点。验证结果见 [S111 至 S120](RFC.md#checkpoint-results)。
+4. 跳转工作库由 CheckpointStore 标识。只读普通 DML 和空事务时不写工作库断点，也不因计时和正常结束补写。DDL、XA 和轮转仍按顺序提交工作状态。会话把最后完整事务的时间和 GTID 交给 [GtidSeek](src/Runtime/GtidSeek.php)，正式断点取目标前 B。只有第二次读完并复核目标组后才允许发布，工作库的中间位置不作为正式起点。验证结果见 [S111 至 S120](RFC.md#checkpoint-results)。
 
 仅同步已提交事务的调用方可以直接过滤回滚。下面的示例假设业务允许忽略所有回滚段。涉及非事务表时，应根据实际业务规则逐行判断。
 
@@ -873,7 +873,7 @@ flowchart TD
 
 复用复制连接、物理事件校验、轮转连续性和 GTID 解码。定位按 GTID 中的 UUID、可选标签和序号完整匹配，不能假设所有组都由当前实例产生。GTID 标识日志组，XA 准备与终态分别定位。匿名事务仍按原顺序参与扫描。查找上限依据文件及位置判断，心跳不能代替物理事件或证明一组已结束。
 
-[GtidLocator](src/Binlog/GtidLocator.php) 从目标 GTID 事件的物理起点 B 加上 `transaction_length` 得到 E，校验 E 不超过本次读取上限，并读到恰好结束在 E 的事件。长度缺失、越界或提前遇到下一组均停止。普通与带标签的组分别读取长度字段，格式参见 [MySQL GTID 事件](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/control_events.cpp#L437-L545)。不能把遇到的第一条 QUERY 当成整组结束，尤其要覆盖 DDL 和行混合的组。不能证明完整边界、日志断档或目标不可达时停止。定位结果是 完整 GTID 及其物理边界 B、E。
+[GtidLocator](src/Runtime/GtidLocator.php) 从目标 GTID 事件的物理起点 B 加上 `transaction_length` 得到 E，校验 E 不超过本次读取上限，并读到恰好结束在 E 的事件。长度缺失、越界或提前遇到下一组均停止。普通与带标签的组分别读取长度字段，格式参见 [MySQL GTID 事件](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/control_events.cpp#L437-L545)。不能把遇到的第一条 QUERY 当成整组结束，尤其要覆盖 DDL 和行混合的组。不能证明完整边界、日志断档或目标不可达时停止。定位结果是 完整 GTID 及其物理边界 B、E。
 
 ### 8.2 从既有状态前移
 
@@ -926,7 +926,7 @@ flowchart LR
 
 ### 8.6 有限范围扫描与发布边界
 
-[BinlogScanner](src/Binlog/BinlogScanner.php) 负责按文件和位置截取复制流。由 ReplicationConnection 直接请求区间起点，复用 BinlogHistory 的连续性和轮转规则。有限范围到达终点就停止，不预取下一条业务事件。正常 EOF 未到终点报 HISTORY_MISMATCH，网络故障向上传递。心跳只表示连接活动。实时订阅沿用无限流。验收见 [S91 至 S100](RFC.md#scan-cases)。
+[BinlogScanner](src/Runtime/BinlogScanner.php) 负责按文件和位置截取复制流。由 ReplicationConnection 直接请求区间起点，复用 BinlogHistory 的连续性和轮转规则。有限范围到达终点就停止，不预取下一条业务事件。正常 EOF 未到终点报 HISTORY_MISMATCH，网络故障向上传递。心跳只表示连接活动。实时订阅沿用无限流。验收见 [S91 至 S100](RFC.md#scan-cases)。
 
 | 内部模式 | 解析的事件体 | 使用位置 |
 |---|---|---|
@@ -1054,7 +1054,7 @@ flowchart TD
 
 | 职责 | 设计落点 |
 |---|---|
-| 地址和决策 | Config 保存主地址和有序 standby。SubscriptionRetry 将布尔值和枚举转为重试当前地址、选择下一候选或放弃。[SubscriptionSources](src/SubscriptionSources.php) 维护当前下标和本轮已尝试地址数，仅修改本轮尝试的 Config 副本 |
+| 地址和决策 | Config 保存主地址和有序 standby。SubscriptionRetry 将布尔值和枚举转为重试当前地址、选择下一候选或放弃。[SubscriptionSources](src/Runtime/SubscriptionSources.php) 维护当前下标和本轮已尝试地址数，仅修改本轮尝试的 Config 副本 |
 | 源端核对 | SourceInspector 区分逻辑订阅、配置地址与实际 UUID，核对库、大小写、日志参数、serverId 和集合。选源过程不修改正式断点 |
 | 集合运算 | [GtidSet](src/Binlog/GtidSet.php) 负责区间合并、差集和包含关系。协议编码与业务比较分开，复用 GtidIdentifier 的标识规则和 PREVIOUS_GTIDS 的读取逻辑 |
 | 复制与物理边界 | ReplicationConnection 根据当前尝试选择普通或 GTID dump。[GtidHandoff](src/Binlog/GtidHandoff.php) 在首个未覆盖的组头交回连续流。BinlogHistory 只跟踪本连接所属节点的文件与位置，不比较两个节点的文件名和偏移 |
@@ -1091,7 +1091,7 @@ flowchart TD
 
 **共用的重建规则**　令 T 为指定文件中的下一读取位置。首次建点和无参重置取 T = P0。指定 GTID 重置取 T = 目标组末尾 E。两者复用同一套文件头解析、完整组校验和集合累加逻辑。
 
-1. 复用 [BinlogScanner](src/Binlog/BinlogScanner.php) 的 GTID 模式，在同一 UUID 上用普通 `COM_BINLOG_DUMP` 从目标文件位置 4 开始。按 BinlogHistory 规则检查格式、位置和 CRC。只计算实际物理事件，模拟轮转和心跳不推进位置。
+1. 复用 [BinlogScanner](src/Runtime/BinlogScanner.php) 的 GTID 模式，在同一 UUID 上用普通 `COM_BINLOG_DUMP` 从目标文件位置 4 开始。按 BinlogHistory 规则检查格式、位置和 CRC。只计算实际物理事件，模拟轮转和心跳不推进位置。
 2. 将 [PreviousGtids](src/Binlog/PreviousGtids.php) 的区间读取逻辑复用于完整解码。以目标文件的 [PREVIOUS_GTIDS](https://dev.mysql.com/doc/refman/8.4/en/replication-gtids-lifecycle.html) 作为初值，合法空集有效。只有文件头时，集合就是初值。头部缺失、截断或编码不可信时停止，不能沿用查找目标时跳过加速的策略，也不回扫更早文件。
 3. 对每个普通或带标签的 GTID，复用 GtidLocator 的组长检查和 [GtidBoundary](src/Binlog/GtidBoundary.php) 的组尾规则。读到标识时只暂存，确认实际组尾与声明长度相符且不越过 T 后才合入集合。外库、被过滤、空组、DDL、XA 准备和终态按各自 GTID 计入。匿名组、无所属组的业务事件、无法验证组长或 T 落在组中均停止。
 4. 到达 T 即结束，不读取从 T 开始的下一组。全过程不解析历史行、不执行历史 DDL、不创建 XA 载荷、不调用业务回调。只保留集合区间和当前组边界，无逐组 SQLite 写入。首次建点时，先关闭窗口检查流，再打开重建流。只有重建流关闭且断点提交成功后才能打开正式流。
@@ -1103,7 +1103,7 @@ flowchart TD
 
 v9 在两种模式下使用相同的表定义。`cdc_checkpoint` 继续保存物理位置、源 UUID、库、时间、`last_gtid` 和结构元数据，另记录恢复模式、最后确认的配置地址和规范化的 `gtid_set`。地址只含 host、port，不存口令或证书。文件模式集合为 `NULL`，GTID 模式下空集是有效值。直接续读不重新引入摘要、头尾抽样或文件前缀扫描。
 
-- D 为已提交集合。[GtidProgress](src/GtidProgress.php) 在会话内维护 D ∪ Δ，Δ 表示已处理但未落盘的完整组。组头先检查匿名与重复，交付前核对标识及源端声明的结束位置。已完成回调、无需回调或获准跳过缺失 XA 的完整组才进入 Δ。外库、被过滤、空组及回滚都必须覆盖。业务回调抛错不登记该组。
+- D 为已提交集合。[GtidProgress](src/Runtime/GtidProgress.php) 在会话内维护 D ∪ Δ，Δ 表示已处理但未落盘的完整组。组头先检查匿名与重复，交付前核对标识及源端声明的结束位置。已完成回调、无需回调或获准跳过缺失 XA 的完整组才进入 Δ。外库、被过滤、空组及回滚都必须覆盖。业务回调抛错不登记该组。
 - 到达原确认边界时冻结 `D ∪ Δ`、最后完整位置、事务时间及 GTID。仅在实际提交时序列化集合。与 DDL、XA 准备和终态变化一并写入。保持原批量策略，不因读取单条事件或收到心跳增加 SQLite 写入。普通轮转不添加 GTID。
 - SQLite 更新条件核对**原持久化状态**的源 UUID、文件和位置，写入值取本次完成组的真实节点及文件坐标。不能用 B 的 UUID 匹配仍属于 A 的旧记录。提交成功后工作集合即为新的 D。提交失败或断线保留上次完整状态，下游按原始结束段 GTID 去重。
 - [XA 准备和终态使用独立 GTID](https://dev.mysql.com/doc/refman/8.4/en/xa-restrictions.html)。跨节点时按 XID 恢复已保存的行、列序和准备 GTID，不能要求两个日志段的文件位置或来源 UUID 一致。终态回调成功后，删除分支和纳入终态 GTID 同时提交。恢复缺失与载荷损坏沿用不同错误路径。
@@ -1185,7 +1185,7 @@ flowchart TD
 ```
 
 1. **进度和快照。** BinlogPosition 描述物理边界。[CheckpointProgress](src/CheckpointProgress.php) 在确认时冻结新位置、结束时间、最近 GTID、集合文本及地址。SQLite 始终用旧 UUID、文件和位置作更新条件。[StartupSnapshot](src/StartupSnapshot.php) 保存已验证的库表映射和已解析集合。切换起始坐标复用两者，结构演进及 GTID 增量各自使用写时复制的工作对象。GtidProgress 在回调前验证事务边界，在交付成功、无需交付或明确授权跳过后才将该组计入工作集合。任何未确认状态都不回写启动快照。
-2. **启动。** SourceInspector 负责元数据查询和准入，SchemaVerifier 只验证事件和范围。SnapshotBuilder 复用 SchemaSnapshotReader，先验证窗口，再建立起始集合。[Bootstrap](src/Bootstrap.php) 分开处理已有断点、建点、重置与同步结构。拉流入口用 [StreamStart](src/StreamStart.php) 区分断点来源和当前节点。管理操作和只读流不选择候选。
+2. **启动。** SourceInspector 负责元数据查询和准入，SchemaVerifier 只验证事件和范围。SnapshotBuilder 复用 SchemaSnapshotReader，先验证窗口，再建立起始集合。[Bootstrap](src/Runtime/Bootstrap.php) 分开处理已有断点、建点、重置与同步结构。拉流入口用 [StreamStart](src/Runtime/StreamStart.php) 区分断点来源和当前节点。管理操作和只读流不选择候选。
 3. **订阅。** 一次 subscribe 固定配置和注册，SubscriptionRunner 在各次尝试之间保留监控、选源和重试状态。收到停止请求后不再开始下一轮。协议适配层识别传输故障，SubscriptionRetry 取得重连决策。SubscriptionSources 只维护地址顺序。候选检查结束、连接下一节点及正式拉流前都观察停止状态。每次尝试有独立的历史和组装状态。GtidHandoff 只需日志历史和停止判定，与常规恢复共用轮转和文件相邻关系判断。只有自动定位的已覆盖前段允许跳跃。
 4. **存储。** CheckpointStore 独占正式 SQLite 事务。[SchemaStore](src/Storage/SchemaStore.php) 管理表定义、库元数据及增量变化。[SeekWorkspace](src/Storage/SeekWorkspace.php) 管理 ATTACH、继承和合并，正式库在一次事务中核对旧位置并发布。XaStore 在解码块时记录首个不完整镜像，先完成整段校验再报告镜像错误。超过缓存阈值时，先写出此前留在内存的事件，再直接复制触发溢出的块和后续已校验块。回调开始时不持有 SQLite 写事务，事件集合脱离数据库仍能正反向遍历。
 
@@ -1223,3 +1223,42 @@ flowchart TD
 协议层按异常对象标记实际建连失败，集中维护驱动错误码、异常类型与 I/O 前缀规则。连接、采集和有限扫描不接收重试决策对象。SubscriptionRetry 只在源端访问边界登记故障并解释用户决策，传递原始异常。SubscriptionMonitor 独占阶段、时间、次数、跟踪器和退回落盘位置的更新，暴露只读快照。工作连接不切换主会话状态。不添加错误调用顺序检查。
 
 正式进度由 CheckpointTracker 冻结，或由已验证的 Checkpoint 提取。仅从 Transaction 构造文件模式进度的辅助逻辑放在测试目录。
+
+<a id="access-design"></a>
+
+## 12. 事务读取与运行编排
+
+验收见 [S219 至 S226](RFC.md#access-cases)。本节沿用第 11 节的发布协议和错误归因。
+
+### 12.1 第一批 · 按块读取与标识转换
+
+[EventFile](src/Buffer/EventFile.php) 复用首尾长度定位块。下标读取记录最近解码块的首下标、起止字节位置和事件列表。命中时直接取值，未命中按目标下标到文件头、尾及缓存相邻边界的事件数选择方向。逐块核验长度和载荷，成功后替换缓存。每个迭代器保留自己的字节位置，顺序读、逆向读和 XA 原块校验不移动下标游标。只有下标读取增加一块常驻开销，不承诺随机访问为常数时间。匿名文件随最后引用释放。
+
+普通和带标签的组头已由协议层验证。[GtidIdentifier](src/Binlog/GtidIdentifier.php) 直接使用 sid、tag 和 gno，供 GtidProgress、GtidBaseline、GtidHandoff 共用。外部指定的 GTID、持久化文本和集合文本仍走文本解析。
+
+### 12.2 第二批 · 消费目的与工作库
+
+```mermaid
+flowchart TD
+    S[SubscriptionSession] --> M{ConsumptionMode}
+    M -->|SUBSCRIBE| A[收集普通行并按批次确认]
+    M -->|SEEK| B[校验普通行并保留目标前进度]
+    A --> X[XA 结束段]
+    B --> X
+    X --> L[先查本地头，再由工作库查未删除的继承头]
+    L --> V[读取同源块并完整校验]
+    V -->|提供 EventBuffer| D[组装交付集合]
+    V -->|无 EventBuffer| E[保留结束段]
+```
+
+运行层创建会话时选择消费目的，向事务组装器只传递是否收集普通行。两种模式都校验完整日志、应用 DDL、保存 XA PREPARE。CheckpointTracker 根据消费目的决定是否累计普通批次。XA 终态由会话决定是否提供缓冲区，XaStore 始终检查限额、分块顺序、摘要和镜像。只有完整通过后才可交付或清理分支。
+
+CheckpointStore 持有可选的 SeekWorkspace。它与工作库写连接同寿命，管理继承视图、删除标记、重复准备检查及首次结构复制。先检查本地记录，命中后即使块损坏也不能回退查询旧分支。结束继承分支后其标记保留到发布，允许 XID 在本地重用。写入仍由 CheckpointStore 统一控制事务。
+
+### 12.3 第三批 · 目录与连接
+
+- Runtime 组织启动、消费、跟踪、重试、有限扫描和 GTID 定位。BinlogScanner 与 GtidLocator 同属运行层，Protocol 可使用 Binlog 解码，Binlog 不依赖 Protocol、Runtime 和 Storage。
+- Buffer 管理事件估算、编解码、内存与文件。Storage 管理 SQLite、订阅锁及工作库。两者共用事件块格式。跨层共享的 StartupSnapshot、CheckpointProgress、TransactionLimits 和 ServerVersion 保留在根目录。
+- 主查询和并行采集复用同一段查询连接管理逻辑，独立建连并在 finally 关闭。工作连接只标记自身异常，不覆盖主连接阶段。ReplicationConnection 独立控制复制会话，继续复用 TransportFailure。
+
+**待决**　BinlogHistory 的文件头确认是否改为显式信号，留到引入预读前独立评估。当前同步逐条处理，先校验 PREVIOUS_GTIDS，再确认文件头。缺少集合时保留紧随其后的第一条业务事件，心跳仅允许刷新旧文件已完成批次。

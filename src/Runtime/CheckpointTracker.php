@@ -2,10 +2,15 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\Event as BinlogEvent;
+use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointProgress;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\Transaction;
 
 /** @internal 一次会话的完整事务边界。只保留标量和可选的 GTID 集合，不延长行镜像的生命周期。 */
 final class CheckpointTracker
@@ -31,6 +36,7 @@ final class CheckpointTracker
         private readonly CheckpointStore $store,
         private readonly int $batchSize,
         private readonly int $intervalMs,
+        private readonly ConsumptionMode $mode,
         ?Checkpoint $durable = null, ?array $address = null,
     ) {
         $start = $snapshot->checkpoint;
@@ -92,7 +98,7 @@ final class CheckpointTracker
             return;
         }
         // 跳转只发布验证过的目标边界，普通事务仅需保留末笔时间及标识。
-        if ($this->store->isStaging()) {
+        if ($this->mode === ConsumptionMode::SEEK) {
             return;
         }
         $business = $tx->hasEvents();

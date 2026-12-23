@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
-use EasySwoole\MysqlCdc\Storage\EventBuffer;
-use EasySwoole\MysqlCdc\Storage\EventCodec;
-use EasySwoole\MysqlCdc\Storage\EventFile;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
+use EasySwoole\MysqlCdc\Buffer\EventCodec;
+use EasySwoole\MysqlCdc\Buffer\EventFile;
 use Generator;
 
 /**
@@ -82,11 +82,7 @@ final class EventCollection implements \IteratorAggregate, \Countable, \ArrayAcc
             if (is_array($this->events)) {
                 return $this->events[$offset];
             }
-            foreach ($this as $i => $event) {
-                if ($offset === $i) {
-                    return $event;
-                }
-            }
+            return $this->events->at($offset, $this->count);
         }
         throw new \OutOfBoundsException('事务事件下标越界');
     }

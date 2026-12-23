@@ -2,16 +2,23 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc;
+namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
+use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\MysqlCdc\TransactionLimits;
 
 /** @internal 一次串行订阅。顺序交付完成后，交由 CheckpointTracker 决定何时提交。 */
 final class SubscriptionSession
@@ -30,16 +37,18 @@ final class SubscriptionSession
         private readonly array $tables = [],
         private readonly array $excludeTables = [],
         private readonly BufferOptions $buffer = new BufferOptions(),
+        private readonly ConsumptionMode $mode = ConsumptionMode::SUBSCRIBE,
     ) {
         $this->history = new BinlogHistory();
     }
 
-    public static function fromConfig(Config $config, ?SubscriptionMonitor $monitor = null): self
-    {
+    public static function fromConfig(
+        Config $config, ?SubscriptionMonitor $monitor = null, ConsumptionMode $mode = ConsumptionMode::SUBSCRIBE,
+    ): self {
         return new self($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
             $config->getCheckpointBatchSize(), $config->getCheckpointInterval(), $monitor,
             TransactionLimits::fromConfig($config), $config->getTables(), $config->getExcludeTables(),
-            new BufferOptions($config->getTransactionBufferBytes(), $config->getTempDir()));
+            new BufferOptions($config->getTransactionBufferBytes(), $config->getTempDir()), $mode);
     }
 
     public function isStopping(): bool
@@ -62,7 +71,7 @@ final class SubscriptionSession
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
-        $tracker = new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs, $durable, $address);
+        $tracker = new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs, $this->mode, $durable, $address);
         if ($this->stopping) {
             return $tracker;
         }
@@ -72,7 +81,8 @@ final class SubscriptionSession
             ? $history->track($checkpoint, $events)
             : $target->before($history->byFile($checkpoint, $events));
         $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->tables, $this->excludeTables);
-        $items = $decoder->stream($stream, $this->allowPartialRowImages, $this->limits, $this->buffer, $store->isStaging());
+        $items = $decoder->stream($stream, $this->allowPartialRowImages, $this->limits, $this->buffer,
+            collectOrdinaryRows: $this->mode === ConsumptionMode::SUBSCRIBE);
         foreach ($items as $item) {
             if ($this->stopping) {
                 break;
@@ -110,7 +120,8 @@ final class SubscriptionSession
     ): ?Transaction {
         if ($tx->xaPhase?->usesPreparedBranch()) {
             try {
-                $tx = $store->restoreXa($tx, $this->limits, $this->buffer, $this->allowPartialRowImages);
+                $events = $this->mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
+                $tx = $store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
             } catch (CheckpointException $error) {
                 if ($error->reason !== CheckpointError::XA_NOT_FOUND || $onMissingXa === null || $onMissingXa($tx) !== true) {
                     throw $error;
@@ -119,7 +130,8 @@ final class SubscriptionSession
                 return null;
             }
         }
-        if ($callback !== null && $tx->xaPhase !== XaPhase::PREPARE && $tx->hasEvents()) {
+        if ($this->mode === ConsumptionMode::SUBSCRIBE && $callback !== null
+            && $tx->xaPhase !== XaPhase::PREPARE && $tx->hasEvents()) {
             $callback($tx);
         }
         return $tx;

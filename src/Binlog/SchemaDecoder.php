@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Binlog;
 
 use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\StartupSnapshot;
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
 use Generator;
@@ -55,9 +55,9 @@ final class SchemaDecoder
      */
     public function stream(
         iterable $events, bool $allowPartialRowImages = true, ?TransactionLimits $limits = null,
-        BufferOptions $buffer = new BufferOptions(), bool $staging = false,
+        BufferOptions $buffer = new BufferOptions(), bool $collectOrdinaryRows = true,
     ): Generator {
-        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $limits, $buffer, $staging);
+        $assembler = new TransactionAssembler($this->snapshot->checkpoint->serverUuid, $limits, $buffer, $collectOrdinaryRows);
         return $this->read($events, $assembler, $allowPartialRowImages);
     }
 

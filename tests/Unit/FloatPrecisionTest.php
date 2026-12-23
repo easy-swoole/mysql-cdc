@@ -6,12 +6,12 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\Field\BinaryJson;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
+use EasySwoole\MysqlCdc\Buffer\EventBuffer;
 use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
-use EasySwoole\MysqlCdc\Storage\BufferOptions;
-use EasySwoole\MysqlCdc\Storage\EventBuffer;
 use EasySwoole\MysqlCdc\Storage\XaStore;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
@@ -52,7 +52,7 @@ final class FloatPrecisionTest extends TestCase
             self::assertSame(3, XaStore::pending($db)[0]['version']);
             $end = new Transaction(null, null, 1, 's', 'log.1', 104, 204, 2, [], [], XaPhase::COMMIT, 'a');
             self::assertSame(count($changes), $db->query('SELECT count(*) FROM cdc_xa_chunk')->fetchColumn());
-            $restored = XaStore::restore($db, $end, buffer: new BufferOptions(1), allowPartialRowImages: true)->getEvents();
+            $restored = XaStore::restore($db, $end, new EventBuffer(new BufferOptions(1)), allowPartialRowImages: true)->getEvents();
             self::assertCount(count($changes), $restored);
             foreach ($changes as $i => $event) {
                 self::assertSame(['v'], $restored[$i]->getChangedColumns());
