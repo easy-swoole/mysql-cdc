@@ -18,7 +18,10 @@ use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -271,19 +274,23 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $commit = $this->query('COMMIT');
         $address = ['host' => 'b', 'port' => 3306];
         $deliver = function (array $body) use ($old, $rotate, $format, $previous, $address): void {
-            $session = new SubscriptionSession();
-            $stream = (static function () use ($rotate, $format, $previous, $body): \Generator {
-                yield $rotate;
-                yield $format;
-                yield $previous;
-                yield from $body;
-            })();
+            $monitor = new SubscriptionMonitor();
+            $session = new SubscriptionSession(monitor: $monitor);
+            $retry = new SubscriptionRetry($monitor, new TransportFailure($monitor->connecting(...)));
+            $stream = $retry->watch([$rotate, $format, $previous, ...$body], handoff: true);
             [$position, $events] = GtidHandoff::open('b', GtidSet::parse($old->gtidSet), $stream,
                 $session->history, $session->isStopping(...));
             self::assertSame(900, $position->position);
             $snapshot = StartupSnapshot::from($old)->withPosition($position, $address);
             $session->run($snapshot, $events, $this->store, static fn() => self::fail('视图变更不能交付'),
                 durable: $old);
+            // 自动定位已读取首个 GTID，交还连续流时不能二次计量。
+            $state = $monitor->snapshot();
+            self::assertSame(1 + count($body), $state->getReceivedEvents());
+            self::assertSame(strlen($previous->raw) + array_sum(array_map(static fn(Event $e) => strlen($e->raw), $body)),
+                $state->getReceivedBytes());
+            self::assertSame(1, $state->getProcessedTransactions());
+            self::assertSame(0, $state->getDeliveredTransactions());
         };
         $this->position = 900;
         $duplicate = $this->gtid(100);

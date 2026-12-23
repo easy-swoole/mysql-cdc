@@ -108,6 +108,14 @@ final class XaTest extends TestCase
         self::assertSame("X'00ab',X'cdff',456", $restored->getXaId());
         self::assertSame($events[35]->nextPosition - strlen($events[35]->raw), $restored->getStartPosition());
         self::assertSame($events[36]->nextPosition, $restored->getEndPosition());
+        $terminal = $events[35]->data;
+        self::assertNotNull($terminal->originalCommitTimestamp);
+        self::assertNotSame($gtid->originalCommitTimestamp, $terminal->originalCommitTimestamp);
+        self::assertSame($terminal->originalCommitTimestamp, $restored->getOriginalCommitTimestamp());
+        self::assertSame($terminal->immediateCommitTimestamp, $restored->getImmediateCommitTimestamp());
+        self::assertSame($terminal->lastCommitted, $restored->getLastCommitted());
+        self::assertSame($terminal->sequenceNumber, $restored->getSequenceNumber());
+        self::assertSame(strlen($events[35]->raw) + strlen($events[36]->raw), $restored->getBinlogBytes());
         self::assertSame($gtid->tag ? "{$gtid->sid}:order_1:1" : null, $restored->getPrepareGtid());
         self::assertSame($gtid->tag ? "{$gtid->sid}:order_1:6" : null, $restored->getGtid());
         self::assertSame(['id' => 0, 'value' => "\x01\xff"], $restored->getEvents()[0]->getAfter());

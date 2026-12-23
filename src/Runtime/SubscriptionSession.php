@@ -6,8 +6,9 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Event;
-use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\Binlog\SeekTarget;
+use EasySwoole\MysqlCdc\Binlog\TableFilter;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Buffer\EventBuffer;
@@ -34,8 +35,7 @@ final class SubscriptionSession
         private readonly int $intervalMs = 1000,
         private readonly ?SubscriptionMonitor $monitor = null,
         private readonly ?TransactionLimits $limits = null,
-        private readonly array $tables = [],
-        private readonly array $excludeTables = [],
+        private readonly TableFilter $filter = new TableFilter(),
         private readonly BufferOptions $buffer = new BufferOptions(),
         private readonly ConsumptionMode $mode = ConsumptionMode::SUBSCRIBE,
     ) {
@@ -47,7 +47,7 @@ final class SubscriptionSession
     ): self {
         return new self($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
             $config->getCheckpointBatchSize(), $config->getCheckpointInterval(), $monitor,
-            TransactionLimits::fromConfig($config), $config->getTables(), $config->getExcludeTables(),
+            TransactionLimits::fromConfig($config), TableFilter::fromConfig($config),
             new BufferOptions($config->getTransactionBufferBytes(), $config->getTempDir()), $mode);
     }
 
@@ -67,7 +67,7 @@ final class SubscriptionSession
      */
     public function run(
         Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa = null,
-        ?Checkpoint $durable = null, ?array $address = null, ?GtidBoundary $target = null,
+        ?Checkpoint $durable = null, ?array $address = null, ?SeekTarget $target = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
         $checkpoint = $snapshot->checkpoint;
@@ -80,7 +80,7 @@ final class SubscriptionSession
         $stream = $target === null
             ? $history->track($checkpoint, $events)
             : $target->before($history->byFile($checkpoint, $events));
-        $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->tables, $this->excludeTables);
+        $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->filter);
         $items = $decoder->stream($stream, $this->allowPartialRowImages, $this->limits, $this->buffer,
             collectOrdinaryRows: $this->mode === ConsumptionMode::SUBSCRIBE);
         foreach ($items as $item) {
@@ -104,7 +104,7 @@ final class SubscriptionSession
             $this->monitor?->processing();
             $delivered = $this->deliver($item, $store, $callback, $onMissingXa);
             $tracker->record($delivered ?? $item, $delivered === null);
-            $this->monitor?->processed();
+            $this->monitor?->processed($delivered ?? $item, (int) round(microtime(true) * 1_000_000));
             unset($delivered, $item);
             if ($this->stopping) {
                 break;
@@ -132,7 +132,9 @@ final class SubscriptionSession
         }
         if ($this->mode === ConsumptionMode::SUBSCRIBE && $callback !== null
             && $tx->xaPhase !== XaPhase::PREPARE && $tx->hasEvents()) {
+            $started = hrtime(true);
             $callback($tx);
+            $this->monitor?->delivered($tx, intdiv(hrtime(true) - $started, 1000));
         }
         return $tx;
     }

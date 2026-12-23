@@ -21,6 +21,10 @@ final class Gtid implements EventData
         public readonly string $extension,
         public readonly ?string $tag = null,
         private readonly ?int $taggedLength = null,
+        /** Unix 微秒，0 表示源端没有提供有效时间。 */
+        public readonly ?int $immediateCommitTimestamp = null,
+        public readonly ?int $originalCommitTimestamp = null,
+        private readonly int $lengthOffset = 0,
     ) {
     }
 
@@ -36,15 +40,11 @@ final class Gtid implements EventData
         if ($this->tag !== null) {
             return $this->taggedLength;
         }
-        if (strlen($this->extension) < 8) {
-            return null;
-        }
-        $offset = (ord($this->extension[6]) & 0x80) ? 14 : 7;
-        if (strlen($this->extension) <= $offset) {
+        if (strlen($this->extension) <= $this->lengthOffset) {
             return null;
         }
         try {
-            return (new Reader(substr($this->extension, $offset)))->length();
+            return (new Reader($this->extension, $this->lengthOffset))->length();
         } catch (ProtocolException $error) {
             throw new BinlogException('GTID 事务长度编码损坏', 0, $error);
         }
@@ -66,7 +66,21 @@ final class Gtid implements EventData
             $last = $body->uint64();
             $sequence = $body->uint64();
         }
-        return new self($flags, $sid, $gno, $last, $sequence, $body->rest());
+        $extension = $body->rest();
+        $immediate = $original = null;
+        $offset = 0;
+        if ($extension !== '') {
+            $tail = new Reader($extension);
+            $immediate = $tail->uint56();
+            // 第 56 位仅指示是否单独编码原始时间，不属于当前节点时间。
+            $separate = ($immediate & (1 << 55)) !== 0;
+            $immediate &= (1 << 55) - 1;
+            $original = $separate ? $tail->uint56() : $immediate;
+            $offset = $tail->position();
+        }
+        return new self($flags, $sid, $gno, $last, $sequence, $extension,
+            immediateCommitTimestamp: $immediate ?: null, originalCommitTimestamp: $original ?: null,
+            lengthOffset: $offset);
     }
 
     public static function sid(string $uuid): string
@@ -110,7 +124,7 @@ final class Gtid implements EventData
         $extension = $body->rest();
         $tail = new Reader($extension);
         $previous = 5;
-        $transactionLength = null;
+        $immediate = $original = $transactionLength = null;
         $required = [6 => true, 8 => true, 9 => true];
         while ($tail->remaining()) {
             $id = self::number($tail);
@@ -121,7 +135,11 @@ final class Gtid implements EventData
                 break;
             }
             $value = self::number($tail);
-            if ($id === 8) {
+            if ($id === 6) {
+                $immediate = $value;
+            } elseif ($id === 7) {
+                $original = $value;
+            } elseif ($id === 8) {
                 $transactionLength = $value;
             }
             unset($required[$id]);
@@ -130,7 +148,8 @@ final class Gtid implements EventData
         if ($required) {
             throw new BinlogException('GTID 缺少必要的扩展字段');
         }
-        return new self($flags, self::sid($uuid), $gno, $last, $sequence, $extension, strtolower($tag), $transactionLength);
+        return new self($flags, self::sid($uuid), $gno, $last, $sequence, $extension, strtolower($tag),
+            $transactionLength, $immediate ?: null, ($original ?? $immediate) ?: null);
     }
 
     private static function field(Reader $reader, int $id): void

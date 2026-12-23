@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\Binlog\Data\Gtid;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Buffer\EventBuffer;
@@ -20,6 +21,7 @@ final class TransactionAssembler
 {
     private ?int $start = null;
     private ?string $gtid = null;
+    private ?Gtid $group = null;
     private bool $begun = false;
     private ?string $xaId = null;
     private bool $xaEnded = false;
@@ -75,7 +77,7 @@ final class TransactionAssembler
     {
         $type = match ($event->type) {
             EventType::WRITE_ROWS => ChangeType::INSERT,
-            EventType::UPDATE_ROWS => ChangeType::UPDATE,
+            EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS => ChangeType::UPDATE,
             EventType::DELETE_ROWS => ChangeType::DELETE,
         };
         $this->changes->append(ChangeEvent::dml($type, $map->database, $map->table, $table,
@@ -143,6 +145,7 @@ final class TransactionAssembler
             case EventType::ANONYMOUS_GTID:
                 $this->finish();
                 $this->start = self::position($event);
+                $this->group = $data;
                 if ($event->type !== EventType::ANONYMOUS_GTID) {
                     $this->gtid = $data->identifier();
                 }
@@ -157,6 +160,7 @@ final class TransactionAssembler
                 break;
             case EventType::WRITE_ROWS:
             case EventType::UPDATE_ROWS:
+            case EventType::PARTIAL_UPDATE_ROWS:
             case EventType::DELETE_ROWS:
                 if ($data->endsStatement()) {
                     $this->sql = null;
@@ -208,12 +212,19 @@ final class TransactionAssembler
         Event $end, string $file, int|string|null $xid, ?XaPhase $phase = null,
         TransactionStatus $status = TransactionStatus::COMMITTED,
     ): Transaction {
+        if ($end->payloadLast === false) {
+            throw new BinlogException('事务在压缩载荷内部提前结束');
+        }
         if ($end->nextPosition <= $this->start) {
             throw new BinlogException('无效的事务结束位置');
         }
         $transaction = new Transaction($this->gtid, $xid, $end->serverId, $this->serverUuid,
             $file, $this->start, $end->nextPosition, $end->timestamp, $this->changes->finish(),
-            $this->ddlEvents, $phase, $this->xaId, status: $status);
+            $this->ddlEvents, $phase, $this->xaId, status: $status,
+            originalCommitTimestamp: $this->group?->originalCommitTimestamp,
+            immediateCommitTimestamp: $this->group?->immediateCommitTimestamp,
+            lastCommitted: $this->group?->lastCommitted, sequenceNumber: $this->group?->sequenceNumber);
+        $this->group = null;
         $this->xaId = null;
         $this->xaEnded = false;
         $this->start = $this->gtid = $this->sql = null;

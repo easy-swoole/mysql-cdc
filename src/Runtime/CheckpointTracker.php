@@ -26,6 +26,7 @@ final class CheckpointTracker
     private int $emptyCount = 0;
     private int $businessCount = 0;
     private int $deadline = 0;
+    private ?int $checkpointDuration = null;
     private readonly string $uuid;
     private readonly ?array $address;
     private readonly ?GtidProgress $progress;
@@ -65,6 +66,12 @@ final class CheckpointTracker
     public function processedPosition(): BinlogPosition
     {
         return new BinlogPosition($this->file, $this->processed, $this->progress ? $this->uuid : null);
+    }
+
+    /** 最近一次成功写入的耗时，含 SQLite 提交，单位微秒。 */
+    public function checkpointDuration(): ?int
+    {
+        return $this->checkpointDuration;
     }
 
     public function pendingCount(): int
@@ -147,7 +154,9 @@ final class CheckpointTracker
     private function savePosition(string $file, int $position, ?Transaction $transaction = null): void
     {
         $next = $this->freeze($file, $position);
+        $started = hrtime(true);
         $this->store->advance($this->durable, $next, $transaction, $this->caseMode);
+        $this->checkpointDuration = intdiv(hrtime(true) - $started, 1000);
         $this->durable = $next->position;
         $this->file = $file;
         $this->processed = $position;

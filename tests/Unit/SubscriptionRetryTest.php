@@ -46,6 +46,29 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $this->retry = new SubscriptionRetry($this->monitor, $this->transport);
     }
 
+    public function testReceivedCountersExcludeHandshakeHeartbeatsAndSyntheticRotations(): void
+    {
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $decoder = new EventDecoder(Checksum::CRC32);
+        $prefix = [$decoder->decode(hex2bin($lines[0])), $decoder->decode(hex2bin($lines[1])),
+            self::event(EventType::HEARTBEAT, self::FILE, $this->position)];
+        $physical = [$this->query('BEGIN'), $this->query('COMMIT'),
+            $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2'),
+            $decoder->decode(hex2bin($lines[13])), $decoder->decode(hex2bin($lines[14]))];
+        $stream = $this->retry->watch([...$prefix, ...$physical,
+            self::event(EventType::ROTATE, pack('P', 4) . 'log.3', 0)]);
+        foreach ($stream as $i => $event) {
+            if ($i === 2) {
+                self::assertSame(0, $this->monitor->snapshot()->getReceivedEvents());
+                self::assertNotNull($this->monitor->snapshot()->getLastHeartbeatTime());
+            }
+        }
+        $state = $this->monitor->snapshot();
+        self::assertSame(count($physical), $state->getReceivedEvents());
+        self::assertSame(array_sum(array_map(static fn($event) => strlen($event->raw), $physical)),
+            $state->getReceivedBytes());
+    }
+
     private function retry(Throwable $error, callable $callback): bool
     {
         $action = $this->retry->decide($error, $this->session->isStopping(...), $callback);

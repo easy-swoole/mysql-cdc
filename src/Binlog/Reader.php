@@ -86,6 +86,12 @@ final class Reader
         return $low | ($this->uint16() << 32);
     }
 
+    public function uint56(): int
+    {
+        $low = $this->uint48();
+        return $low | ($this->uint8() << 48);
+    }
+
     public function uint64(): int|string
     {
         return Codec::int8($this->bytes, $this->offset);

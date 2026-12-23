@@ -10,10 +10,11 @@ use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\Binlog\TableFilter;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Runtime\Bootstrap;
-use EasySwoole\MysqlCdc\Runtime\GtidSeek;
+use EasySwoole\MysqlCdc\Runtime\Seek;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRunner;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -103,7 +104,15 @@ class MysqlCdc
     {
         $target = GtidIdentifier::parse($gtid);
         return $this->manage(static fn(CheckpointStore $store, Config $config, SubscriptionLock $lock) =>
-            GtidSeek::run($config, $store, $lock, $target, $onMissingXa));
+            Seek::run($config, $store, $lock, $target, $onMissingXa));
+    }
+
+    /** 从已有断点向前跳到同一源的事务组头，目标组由下次订阅处理。 */
+    public function seekToPosition(string $file, int $position, ?callable $onMissingXa = null): Checkpoint
+    {
+        $target = new BinlogPosition($file, $position);
+        return $this->manage(static fn(CheckpointStore $store, Config $config, SubscriptionLock $lock) =>
+            Seek::run($config, $store, $lock, $target, $onMissingXa));
     }
 
     /** 管理操作与复制流使用同一把订阅锁。 */
@@ -141,7 +150,7 @@ class MysqlCdc
         $config = clone $this->config;
         foreach ($this->session($mode, $config) as [$snapshot, $events]) {
             yield from (new SchemaDecoder($snapshot, $config->isCheckCascadingForeignKeys(),
-                $config->getTables(), $config->getExcludeTables()))->decode($events);
+                TableFilter::fromConfig($config)))->decode($events);
         }
     }
 

@@ -167,8 +167,9 @@ final class SchemaDecoderTest extends TestCase
         yield '版本缺失' => [[self::query('/*!80400 DROP TABLE t */')], '源 MySQL 版本'];
         yield '非 UTF8 字符集' => [[self::query("ALTER TABLE t RENAME COLUMN a TO `\xe9`", charset: 8)], 'UTF-8'];
         yield '语句格式写入' => [[self::query('INSERT INTO t VALUES (1,2)')], '数据变更'];
-        yield '压缩事务' => [[self::event(EventType::TRANSACTION_PAYLOAD)], '事件类型'];
-        yield '增量 JSON' => [[self::event(EventType::PARTIAL_UPDATE_ROWS)], '事件类型'];
+        yield '压缩事务缺少组头' => [[self::event(EventType::TRANSACTION_PAYLOAD)], '组头'];
+        yield '增量 JSON 缺映射' => [[self::event(EventType::PARTIAL_UPDATE_ROWS,
+            pack('VvvvC', 1, 0, 1, 2, 1) . "\1\1\0")], 'TABLE_MAP'];
     }
 
     #[DataProvider('invalidStreams')]

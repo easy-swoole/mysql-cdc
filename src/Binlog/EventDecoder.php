@@ -61,7 +61,7 @@ final class EventDecoder
         $trailer = $format ? 5 : ($checksum === Checksum::CRC32 ? 4 : 0);
         $data = null;
         try {
-            if ($mode->reads($type)) {
+            if ($type !== EventType::TRANSACTION_PAYLOAD && $mode->reads($type)) {
                 $body = new Reader(substr($raw, Event::HEADER_LENGTH, $size - Event::HEADER_LENGTH - $trailer));
                 $data = $this->decodeBody($type, $body);
             }
@@ -89,8 +89,8 @@ final class EventDecoder
             EventType::QUERY => Query::decode($body),
             EventType::ROWS_QUERY => $this->rowsQuery($body),
             EventType::TABLE_MAP => TableMap::decode($body),
-            EventType::WRITE_ROWS, EventType::UPDATE_ROWS, EventType::DELETE_ROWS
-                => Rows::decode($body, $type === EventType::UPDATE_ROWS),
+            EventType::WRITE_ROWS, EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS, EventType::DELETE_ROWS
+                => Rows::decode($body, $type === EventType::UPDATE_ROWS || $type === EventType::PARTIAL_UPDATE_ROWS),
             // 未解码的事件照常交给原始流调用方，不推断其事务语义。
             default => null,
         };

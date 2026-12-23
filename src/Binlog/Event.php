@@ -19,12 +19,15 @@ final class Event
         public readonly int $flags,
         public readonly Checksum $checksum,
         public readonly ?EventData $data,
+        /** 内部事件沿用外层物理跨度。普通事件的两个字段均为空。 */
+        private readonly ?int $payloadStart = null,
+        public readonly ?bool $payloadLast = null,
     ) {
     }
 
     /** 仅用于文件中的物理事件，心跳和模拟轮转不占文件位置。 */
     public function startPosition(): int
     {
-        return $this->nextPosition - strlen($this->raw);
+        return $this->payloadStart ?? ($this->nextPosition - strlen($this->raw));
     }
 }

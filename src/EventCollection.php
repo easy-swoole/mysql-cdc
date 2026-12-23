@@ -25,6 +25,12 @@ final class EventCollection implements \IteratorAggregate, \Countable, \ArrayAcc
     ) {
     }
 
+    /** @internal 只检查存储介质，不打开迭代器。 */
+    public function isFileBacked(): bool
+    {
+        return $this->events instanceof EventFile;
+    }
+
     public function count(): int
     {
         return $this->count;

@@ -11,6 +11,9 @@
         <testsuite name="integration">
             <directory>tests/Integration</directory>
         </testsuite>
+        <testsuite name="compatibility">
+            <directory>tests/Compatibility</directory>
+        </testsuite>
     </testsuites>
     <source>
         <include>

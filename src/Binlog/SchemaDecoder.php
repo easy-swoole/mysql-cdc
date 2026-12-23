@@ -22,7 +22,7 @@ final class SchemaDecoder
 
     public function __construct(
         Checkpoint|StartupSnapshot $checkpoint, private readonly bool $checkCascades = false,
-        private readonly array $tables = [], private readonly array $excludeTables = [],
+        private readonly TableFilter $filter = new TableFilter(),
     ) {
         $this->snapshot = StartupSnapshot::from($checkpoint);
     }
@@ -64,11 +64,11 @@ final class SchemaDecoder
     private function read(
         iterable $events, ?TransactionAssembler $assembler, bool $allowPartialRowImages = true,
     ): Generator {
-        $schema = new SubscriptionSchema($this->snapshot, $this->checkCascades, $this->tables, $this->excludeTables);
+        $schema = new SubscriptionSchema($this->snapshot, $this->checkCascades, $this->filter);
         $file = $this->snapshot->checkpoint->file;
         $version = null;
         $maps = [];
-        foreach ($events as $event) {
+        foreach (TransactionPayload::expand($events) as $event) {
             $data = $event->data;
             try {
                 $assembler?->checkSize($event, $file);
@@ -87,7 +87,11 @@ final class SchemaDecoder
                         $maps = [];
                         $query = $schema->apply($data, $version, $event->timestamp);
                         if ($assembler !== null) {
-                            yield $assembler->query($event, $file, $query) ?? $event;
+                            $tx = $assembler->query($event, $file, $query);
+                            if ($event->payloadLast && !$tx) {
+                                throw new BinlogException('压缩事务未在最后的 QUERY 结束');
+                            }
+                            yield $tx ?? $event;
                         }
                         continue 2;
                     case EventType::TABLE_MAP:
@@ -98,6 +102,7 @@ final class SchemaDecoder
                         break;
                     case EventType::WRITE_ROWS:
                     case EventType::UPDATE_ROWS:
+                    case EventType::PARTIAL_UPDATE_ROWS:
                     case EventType::DELETE_ROWS:
                         if (!array_key_exists($data->tableId, $maps)) {
                             throw new BinlogException("缺少表 ID {$data->tableId} 的 TABLE_MAP");

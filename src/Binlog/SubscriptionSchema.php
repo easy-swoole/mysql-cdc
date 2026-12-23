@@ -24,19 +24,17 @@ final class SubscriptionSchema
     private readonly SchemaContext $context;
     private readonly DdlScope $scope;
 
-    private readonly array $included;
-    private readonly array $excluded;
+    private readonly TableFilter $filter;
 
     public function __construct(
         StartupSnapshot $snapshot, private readonly bool $checkCascades = false,
-        array $tables = [], array $excludeTables = [],
+        TableFilter $filter = new TableFilter(),
     ) {
         $checkpoint = $snapshot->checkpoint;
         $this->repository = $snapshot->repository();
         $this->context = new SchemaContext($checkpoint->database, $checkpoint->lowerCaseTableNames === 1);
         $this->scope = new DdlScope($this->context);
-        $this->included = array_fill_keys(array_map($this->context->normalize(...), $tables), true);
-        $this->excluded = array_fill_keys(array_map($this->context->normalize(...), $excludeTables), true);
+        $this->filter = $filter->normalized($this->context);
     }
 
     public function table(TableMap $map): ?Table
@@ -46,7 +44,7 @@ final class SubscriptionSchema
         }
         // 只在 TABLE_MAP 选择行。未选表仍可参与 LIKE、改名和分区交换。
         $name = $this->context->normalize($map->table);
-        if (isset($this->excluded[$name]) || ($this->included && !isset($this->included[$name]))) {
+        if (!$this->filter->accepts($name)) {
             return null;
         }
         return $this->repository->getTable($map->database, $map->table);

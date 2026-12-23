@@ -19,6 +19,7 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -48,6 +49,31 @@ final class XaChunkTest extends SubscriptionTestCase
         return [$this->query('XA START ' . self::XID), ...$this->insert('t', 1),
             ...$this->insert('t', 2), ...$this->insert('t', 3),
             $this->query('XA END ' . self::XID), $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
+    }
+
+    public function testSpillAndDeliveryAreCountedPerPhysicalGroup(): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $session = new SubscriptionSession(monitor: $monitor, buffer: new BufferOptions(1));
+        $input = [...$this->prepare(), $this->query('XA ROLLBACK ' . self::XID),
+            $this->query('XA COMMIT ' . self::XID)];
+        $ref = null;
+        $session->run($this->base, $input, $this->store,
+            static function (Transaction $tx) use ($monitor, &$ref): void {
+                $state = $monitor->snapshot();
+                self::assertSame(1, $state->getProcessedTransactions());
+                self::assertSame(1, $state->getSpilledTransactions());
+                self::assertSame(0, $state->getDeliveredTransactions());
+                self::assertTrue($tx->isRolledBack());
+                $ref = \WeakReference::create($tx->getEvents());
+            }, static fn() => true);
+        self::assertInstanceOf(\WeakReference::class, $ref);
+        self::assertNull($ref->get());
+        $state = $monitor->snapshot();
+        self::assertSame(3, $state->getProcessedTransactions());
+        self::assertSame(2, $state->getSpilledTransactions());
+        self::assertSame(1, $state->getDeliveredTransactions());
+        self::assertSame(3, $state->getDeliveredRows());
     }
 
     private function save(): Checkpoint

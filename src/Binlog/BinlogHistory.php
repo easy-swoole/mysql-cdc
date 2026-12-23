@@ -17,17 +17,10 @@ final class BinlogHistory
     /** 只在确认文件头结束的事件上提供该边界，不含后续业务字节。 */
     public ?int $headerEnd = null;
     private array $successors = [];
-    private array $files = [];
-
-    public function files(): array
-    {
-        return $this->files;
-    }
 
     /** 崩溃恢复时可能没有 STOP。只接受启动时已关闭的文件及其紧邻的后继文件。 */
     public function rememberFiles(array $logs): void
     {
-        $this->files = $logs;
         $this->successors = [];
         for ($i = 1; $i < count($logs); ++$i) {
             $old = $logs[$i - 1];

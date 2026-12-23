@@ -10,22 +10,28 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 /** @internal 输出 JSON 文本，避免把大整数、DECIMAL 转为浮点数，区分 JSON null 与 SQL NULL。 */
 final class BinaryJson
 {
-    private const ENCODE = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR;
+    public const ENCODE = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR;
 
     public static function decode(string $bytes): string
     {
+        return self::parse($bytes, false);
+    }
+
+    /** 差异更新时才保留容器树。叶子始终是精确的 JSON 文本。 */
+    public static function parse(string $bytes, bool $tree = true): string|JsonContainer
+    {
         $input = new Reader($bytes);
-        $json = self::value($input->uint8(), $input, 0);
+        $json = self::value($input->uint8(), $input, 0, $tree);
         if ($input->remaining()) {
             throw new BinlogException('JSON 根节点长度不匹配');
         }
         return $json;
     }
 
-    private static function value(int $type, Reader $input, int $depth): string
+    private static function value(int $type, Reader $input, int $depth, bool $tree): string|JsonContainer
     {
         return match ($type) {
-            0, 1, 2, 3 => self::container($type, $input, $depth + 1),
+            0, 1, 2, 3 => self::container($type, $input, $depth + 1, $tree),
             4 => match ($input->uint8()) {
                 0 => 'null', 1 => 'true', 2 => 'false',
                 default => throw new BinlogException('JSON 字面量无效'),
@@ -83,7 +89,7 @@ final class BinaryJson
         return $value;
     }
 
-    private static function container(int $type, Reader $input, int $depth): string
+    private static function container(int $type, Reader $input, int $depth, bool $tree): string|JsonContainer
     {
         if ($depth > 100) {
             throw new BinlogException('JSON 嵌套超过 100 层');
@@ -111,22 +117,26 @@ final class BinaryJson
                 if ($start < $header || $start + $length > $size) {
                     throw new BinlogException('JSON 键偏移越界');
                 }
-                $key = json_encode(substr($bytes, $start - $offset, $length), self::ENCODE) . ':';
+                $key = substr($bytes, $start - $offset, $length);
             }
             $tag = $entries->uint8();
             // 字面量、16 位数及大容器内的 32 位数直接存放于偏移槽。
             if (in_array($tag, [4, 5, 6], true) || ($width === 4 && ($tag === 7 || $tag === 8))) {
-                $value = self::value($tag, new Reader($entries->take($width)), $depth);
+                $value = self::value($tag, new Reader($entries->take($width)), $depth, $tree);
             } else {
                 $start = $entries->unsigned($width);
                 if ($start < $header || $start >= $size || isset($ranges[$start])) {
                     throw new BinlogException('JSON 值偏移无效');
                 }
                 $reader = new Reader($bytes, $start - $offset);
-                $value = self::value($tag, $reader, $depth);
+                $value = self::value($tag, $reader, $depth, $tree);
                 $ranges[$start] = $reader->position() + $offset;
             }
-            $values[] = $key . $value;
+            if ($tree) {
+                $values[$object ? $key : $i] = $value;
+            } else {
+                $values[] = $object ? json_encode($key, self::ENCODE) . ':' . $value : $value;
+            }
         }
         // 原地更新可能改变值的物理顺序，各值仍须互不重叠。
         ksort($ranges);
@@ -136,6 +146,9 @@ final class BinaryJson
                 throw new BinlogException('JSON 值发生重叠');
             }
             $end = $limit;
+        }
+        if ($tree) {
+            return new JsonContainer($object, $values);
         }
         return ($object ? '{' : '[') . implode(',', $values) . ($object ? '}' : ']');
     }

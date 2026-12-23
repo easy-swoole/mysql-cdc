@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\Binlog\TableFilter;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
@@ -17,6 +18,31 @@ use PHPUnit\Framework\Attributes\TestWith;
 
 final class TableFilterTest extends SubscriptionTestCase
 {
+    public function testPatternsShareExactNamePrecedenceAndExcludeOnlyDefaults(): void
+    {
+        $config = new Config(['tables' => ['users'], 'tablePatterns' => ['/^orders_[0-9]{6}$/'],
+            'excludeTablePatterns' => ['/^orders_2024/'], 'excludeTables' => ['orders_202602']]);
+        $filter = TableFilter::fromConfig($config);
+        self::assertTrue($filter->accepts('users'));
+        self::assertTrue($filter->accepts('orders_202601'));
+        foreach (['orders_202602', 'orders_202412', 'orders_1', 'xorders_202601'] as $name) {
+            self::assertFalse($filter->accepts($name));
+        }
+        $config->setTablePatterns([]);
+        $config->setTables([]);
+        $config->setExcludeTablePatterns(['/^tmp_/']);
+        self::assertTrue(TableFilter::fromConfig($config)->accepts('anything'));
+        self::assertFalse(TableFilter::fromConfig($config)->accepts('tmp_u'));
+        $this->expectException(\InvalidArgumentException::class);
+        new Config(['tablePatterns' => ['/[invalid/']]);
+    }
+
+    public function testPatternRuntimeFailureCannotSilentlySkip(): void
+    {
+        $this->expectException(BinlogException::class);
+        (new TableFilter(patterns: ['/^./u']))->accepts("\xff");
+    }
+
     private function tables(): Checkpoint
     {
         $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)'),
@@ -30,7 +56,7 @@ final class TableFilterTest extends SubscriptionTestCase
         $input = [$this->query('BEGIN'), ...$this->insert('t', 1), ...$this->insert('u', 2),
             ...$this->insert('tt', 3), $this->query('ROLLBACK')];
         $policy = new Config(['tables' => ['t', 'u'], 'excludeTables' => ['u'], 'maxTransactionEvents' => 1]);
-        $rows = iterator_to_array((new SchemaDecoder($base, tables: ['t', 'u'], excludeTables: ['u']))->decode($input));
+        $rows = iterator_to_array((new SchemaDecoder($base, filter: new TableFilter(tables: ['t', 'u'], excludeTables: ['u'])))->decode($input));
         self::assertCount(1, $rows);
         self::assertSame(['id' => 1], $rows[0]->after);
         self::assertCount(3, iterator_to_array((new SchemaDecoder($base))->decode($input)));
@@ -62,7 +88,7 @@ final class TableFilterTest extends SubscriptionTestCase
         $base = $this->tables();
         $checkpoint = new Checkpoint('source', 'test', self::FILE, $base->position, $base->tables,
             $base->schemaMetadata, $mode);
-        $decoder = new SchemaDecoder($checkpoint, tables: ['T']);
+        $decoder = new SchemaDecoder($checkpoint, filter: new TableFilter(tables: ['T']));
         self::assertCount($count, iterator_to_array($decoder->decode($this->insert('t', 1))));
     }
 
@@ -73,7 +99,7 @@ final class TableFilterTest extends SubscriptionTestCase
             $this->query('COMMIT'), $this->query('RENAME TABLE t TO u'),
             $this->query('BEGIN'), ...$this->insert('u', 8), $this->query('COMMIT')];
         $seen = [];
-        (new SubscriptionSession(tables: ['t']))->run($this->initial, $input, $this->store,
+        (SubscriptionSession::fromConfig(new Config(['tablePatterns' => ['/^t$/']])))->run($this->initial, $input, $this->store,
             static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->isDdl() ? 'ddl' : $tx->getEvents()[0]->getAfter();
             });
@@ -83,7 +109,7 @@ final class TableFilterTest extends SubscriptionTestCase
 
     public function testUnknownMapStillFails(): void
     {
-        $decoder = new SchemaDecoder($this->tables(), excludeTables: ['t']);
+        $decoder = new SchemaDecoder($this->tables(), filter: new TableFilter(excludeTables: ['t']));
         $this->expectException(BinlogException::class);
         iterator_to_array($decoder->decode([$this->insert('t', 1)[1]]));
     }
@@ -102,11 +128,11 @@ final class TableFilterTest extends SubscriptionTestCase
             $input[] = $this->query('XA END ' . $xid);
             $input[] = $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . $id);
         }
-        (new SubscriptionSession(tables: ['t']))->run($base, $input, $this->store, static fn() => self::fail());
+        (new SubscriptionSession(filter: new TableFilter(patterns: ['/^t$/'])))->run($base, $input, $this->store, static fn() => self::fail());
         self::assertSame([1, 0], array_column($this->store->pendingXa(), 'event_count'));
         $this->store->close();
         $seen = [];
-        (new SubscriptionSession(tables: ['u']))->run($this->store->load(),
+        (new SubscriptionSession(filter: new TableFilter(tables: ['u'])))->run($this->store->load(),
             [$this->query("XA COMMIT X'61',X'',1"), $this->query("XA ROLLBACK X'62',X'',1")], $this->store,
             static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->getEvents()[0]->getTable();

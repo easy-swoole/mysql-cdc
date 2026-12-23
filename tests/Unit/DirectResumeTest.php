@@ -22,6 +22,7 @@ use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\Runtime\SourceInspector;
 use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\SubscriptionState;
 use EasySwoole\MysqlCdc\Tests\Support\ReplicaTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
@@ -221,15 +222,29 @@ final class DirectResumeTest extends ReplicaTestCase
             $db = new PDO('sqlite:' . $this->store->path);
             $cdc = new MysqlCdc($config);
             $ids = [];
-            $accept = static function (Transaction $tx) use (&$ids, &$cdc, $sid): void {
+            $accept = static function (Transaction $tx) use (&$ids, &$cdc, $sid, $mode): void {
                 $ids[] = $tx->getEvents()[0]->getAfter()['id'];
                 if ($tx->isXa()) {
+                    $state = $cdc->getState();
+                    $delivered = $mode === 'retry' ? 2 : 1;
+                    self::assertSame($delivered, $state->getProcessedTransactions());
+                    self::assertSame($delivered, $state->getDeliveredTransactions());
+                    self::assertSame($delivered, $state->getDeliveredRows());
+                    self::assertSame(5 * $delivered + 2, $state->getReceivedEvents());
                     self::assertSame($sid . '100', $tx->getPrepareGtid());
                     self::assertSame($sid . '103', $tx->getGtid());
                     $cdc->stop();
                 }
             };
             $retry = static function () use ($cdc, $mode, $db, $checkpoint): bool {
+                $state = $cdc->getState();
+                self::assertSame(1, $state->getProcessedTransactions());
+                self::assertSame(1, $state->getDeliveredTransactions());
+                self::assertSame(1, $state->getDeliveredRows());
+                self::assertSame(5, $state->getReceivedEvents());
+                self::assertSame($checkpoint->position, $state->getProcessedPosition()->position);
+                self::assertNull($state->getCheckpointDuration());
+                self::assertIsInt($state->getCallbackDuration());
                 self::assertEquals($checkpoint, $cdc->getCheckpoint());
                 self::assertCount(1, $cdc->getPendingXaTransactions());
                 if ($mode === 'damaged') {
@@ -252,6 +267,7 @@ final class DirectResumeTest extends ReplicaTestCase
                 self::assertSame(1, $db->query('SELECT COUNT(*) FROM cdc_xa_chunk')->fetchColumn());
                 return;
             }
+            self::assertEquals(new SubscriptionState(), $cdc->getState());
             self::assertNotSame('damaged', $mode);
             self::assertSame([102, 102, 100], $ids);
             self::assertSame($this->position, $cdc->getCheckpoint()->position);

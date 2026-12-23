@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\ZstdFrame;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
@@ -56,6 +57,172 @@ final class HistoryTest extends MySqlTestCase
             $cdc->stop();
         })->subscribe(StartupMode::RESUME);
         return $received;
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSeekToPositionRetainsSchemaAndPreparedRows(bool $gtid): void
+    {
+        $this->config->setGtidMode($gtid);
+        $this->config->setTablePatterns(['/^history_[a-f0-9]+$/']);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t) use ($gtid): void {
+            if ($gtid && $sql->query('SELECT @@gtid_mode AS m')[0]['m'] !== 'ON') {
+                self::markTestSkipped('需要 GTID 模式');
+            }
+            $old = $cdc->initialize();
+            $sql->query("ALTER TABLE {$t} RENAME COLUMN n TO amount");
+            $sql->query("XA START '{$t}'");
+            $sql->query("INSERT INTO {$t} VALUES (1, 42)");
+            $sql->query("XA END '{$t}'");
+            $sql->query("XA PREPARE '{$t}'");
+            try {
+                $sql->query('FLUSH BINARY LOGS');
+                $log = $sql->query('SHOW BINARY LOGS');
+                $target = end($log);
+                $sql->query("INSERT INTO {$t} VALUES (7, 8)");
+            } finally {
+                $sql->query("XA COMMIT '{$t}'");
+            }
+            $file = $target['Log_name'];
+            $start = (int) $target['File_size'];
+            try {
+                $cdc->seekToPosition($file, $start + 1);
+                self::fail('不能跳到组头内部');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
+            }
+            self::assertEquals($old, $cdc->getCheckpoint());
+            self::assertSame([], $cdc->getPendingXaTransactions());
+            $saved = $cdc->seekToPosition($file, $start);
+            self::assertSame([$file, $start], [$saved->file, $saved->position]);
+            self::assertSame($gtid, $saved->gtidSet !== null);
+            self::assertCount(1, $cdc->getPendingXaTransactions());
+            foreach ([[7, 8], [1, 42]] as [$id, $amount]) {
+                $tx = self::next(new MysqlCdc($this->config));
+                self::assertSame(['id' => $id, 'amount' => $amount], $tx->getEvents()[0]->getAfter());
+            }
+            self::assertSame([], $cdc->getPendingXaTransactions());
+        }, 'id INT PRIMARY KEY, n INT');
+    }
+
+    public function testCompressedPositionAndXaAcrossRestart(): void
+    {
+        if (!ZstdFrame::available()) {
+            self::markTestSkipped('需要支持增量解压的 ext-zstd');
+        }
+        $this->config->setTransactionBufferBytes(1);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $this->config->setGtidMode($sql->query('SELECT @@gtid_mode AS m')[0]['m'] === 'ON');
+            $cdc->initialize();
+            $sql->query('SET SESSION binlog_transaction_compression=ON');
+            $sql->query("XA START '{$t}'");
+            $sql->query("INSERT INTO {$t} VALUES (1, REPEAT('A', 300000))");
+            $sql->query("XA END '{$t}'");
+            $sql->query("XA PREPARE '{$t}'");
+            try {
+                $logs = $sql->query('SHOW BINARY LOGS');
+                $target = end($logs);
+                $sql->query("INSERT INTO {$t} VALUES (2, REPEAT('B', 300000)), (3, 'c')");
+                $logs = $sql->query('SHOW BINARY LOGS');
+                $end = (int) end($logs)['File_size'];
+            } finally {
+                $sql->query("XA COMMIT '{$t}'");
+            }
+            $start = (int) $target['File_size'];
+            $saved = $cdc->seekToPosition($target['Log_name'], $start);
+            self::assertCount(1, $cdc->getPendingXaTransactions());
+            $physical = [];
+            foreach ($cdc->events() as $event) {
+                if ($event->nextPosition > $start) {
+                    if ($event->type === EventType::GTID || $event->type === EventType::GTID_TAGGED) {
+                        $id = $event->data->identifier();
+                    }
+                    $physical[] = $event->type;
+                }
+                if ($event->nextPosition >= $end) {
+                    break;
+                }
+            }
+            self::assertCount(2, $physical);
+            self::assertSame(EventType::TRANSACTION_PAYLOAD, $physical[1]);
+            if (isset($id)) {
+                self::assertEquals($saved, $cdc->seekToGtid($id));
+            }
+            $cdc->setOnTransaction(static function (Transaction $current) use ($cdc, &$tx, $end, $start): void {
+                $tx = $current;
+                self::assertSame(2, $cdc->getState()->getReceivedEvents());
+                self::assertSame($end - $start, $cdc->getState()->getReceivedBytes());
+                $cdc->stop();
+            })->subscribe(StartupMode::RESUME);
+            self::assertSame($end - $start, $tx->getBinlogBytes());
+            self::assertSame(2, $tx->getEventCount());
+            self::assertSame(str_repeat('B', 300000), $tx->getEvents()[0]->getAfter()['v']);
+            $xa = self::next(new MysqlCdc($this->config));
+            self::assertSame(str_repeat('A', 300000), $xa->getEvents()[0]->getAfter()['v']);
+            self::assertSame([], $cdc->getPendingXaTransactions());
+        }, 'id INT PRIMARY KEY, v MEDIUMTEXT');
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testPartialJsonWithMultipleColumnsAndSql(bool $compress): void
+    {
+        if ($compress && !ZstdFrame::available()) {
+            self::markTestSkipped('需要支持增量解压的 ext-zstd');
+        }
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t) use ($compress): void {
+            $sql->query("INSERT INTO {$t} VALUES (1, JSON_OBJECT('age',20,'big',18446744073709551615,
+                'amount',CAST('123.450' AS DECIMAL(12,3)),'extra',REPEAT('x',5000),'a.b',JSON_ARRAY(1,3)),
+                JSON_ARRAY(1,2,3), JSON_OBJECT('name', REPEAT('y',5000)))");
+            $cdc->initialize();
+            $sql->query("SET SESSION binlog_row_value_options='PARTIAL_JSON'");
+            $sql->query('SET SESSION binlog_transaction_compression=' . ($compress ? 'ON' : 'OFF'));
+            $sql->query("UPDATE {$t} SET a=JSON_SET(a,'$.age',21,'$.\"a.b\"[1]',4),
+                b=JSON_ARRAY(99), c=JSON_SET(c,'$.age',21) WHERE id=1");
+            foreach ($cdc->rows() as $row) {
+                self::assertSame(EventType::PARTIAL_UPDATE_ROWS, $row->event->type);
+                self::assertSame($compress, $row->event->payloadLast !== null);
+                break;
+            }
+            $tx = self::next($cdc);
+            $change = $tx->getEvents()[0];
+            $before = $change->getBefore();
+            $after = $change->getAfter();
+            self::assertStringContainsString('"age":20', $before['a']);
+            self::assertStringContainsString('"amount":123.450', $after['a']);
+            self::assertStringContainsString('"big":18446744073709551615', $after['a']);
+            self::assertSame(str_replace(['"age":20', '[1,3]'], ['"age":21', '[1,4]'], $before['a']), $after['a']);
+            self::assertSame('[99]', $after['b']);
+            self::assertStringContainsString('"age":21', $after['c']);
+            self::assertContains(strtoupper(bin2hex($after['a'])), $change->toSql()->parameters);
+            $reverse = $tx->toBackEvents()[0];
+            self::assertSame($before, $reverse->getAfter());
+            self::assertContains(strtoupper(bin2hex($before['a'])), $reverse->toSql()->parameters);
+            $sql->query($reverse->toSql()->toPlainText());
+            $restored = self::next(new MysqlCdc($this->config))->getEvents()[0];
+            // 现有 SQL 以 JSON 文本回写，MySQL 在 CAST 时将该定点值的尾零规范化。
+            $expected = $before;
+            $expected['a'] = str_replace('"amount":123.450', '"amount":123.45', $expected['a']);
+            self::assertSame($expected, $restored->getAfter());
+        }, 'id INT PRIMARY KEY, a JSON, b JSON, c JSON');
+    }
+
+    public function testPartialJsonWithoutOldDocumentPreservesCheckpoint(): void
+    {
+        $this->config->setAllowPartialRowImages(true);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $sql->query("INSERT INTO {$t} VALUES (1, JSON_OBJECT('age',20,'padding',REPEAT('x',2048)))");
+            $before = $cdc->initialize();
+            $sql->query("SET SESSION binlog_row_value_options='PARTIAL_JSON', SESSION binlog_row_image='MINIMAL'");
+            $sql->query("UPDATE {$t} SET doc=JSON_SET(doc,'$.age',21) WHERE id=1");
+            try {
+                self::next($cdc);
+                self::fail('不能拿最新数据补旧 JSON');
+            } catch (BinlogException $error) {
+                self::assertStringContainsString('缺少完整旧值', $error->getMessage());
+                self::assertEquals($before, $cdc->getCheckpoint());
+            }
+        }, 'id INT PRIMARY KEY, doc JSON');
     }
 
     public function testAutoDoesNotExposeStreamBeforeSavingInitialCheckpoint(): void

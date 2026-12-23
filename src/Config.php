@@ -19,10 +19,13 @@ class Config extends MysqliConfig
     /** 保存表结构的 SQLite 数据库文件路径。 */
     protected string $sqlitePath = '';
 
-    /** @var list<string> 精确表名，空列表表示全部。 */
+    /** @var list<string> 精确表名，与正则包含列表同时为空时选择全部。 */
     protected array $tables = [];
     /** @var list<string> 排除优先。 */
     protected array $excludeTables = [];
+    /** @var list<string> 对规范化后的裸表名进行 PCRE 匹配。 */
+    protected array $tablePatterns = [];
+    protected array $excludeTablePatterns = [];
 
     /** 大事务文件目录。空字符串使用系统临时目录。 */
     protected string $tempDir = '';
@@ -89,6 +92,36 @@ class Config extends MysqliConfig
     public function setExcludeTables(array $tables): void
     {
         $this->excludeTables = self::names($tables);
+    }
+
+    public function getTablePatterns(): array
+    {
+        return $this->tablePatterns;
+    }
+
+    public function setTablePatterns(array $patterns): void
+    {
+        $this->tablePatterns = self::patterns($patterns);
+    }
+
+    public function getExcludeTablePatterns(): array
+    {
+        return $this->excludeTablePatterns;
+    }
+
+    public function setExcludeTablePatterns(array $patterns): void
+    {
+        $this->excludeTablePatterns = self::patterns($patterns);
+    }
+
+    private static function patterns(array $patterns): array
+    {
+        foreach (self::names($patterns) as $pattern) {
+            if (@preg_match($pattern, '') === false) {
+                throw new \InvalidArgumentException("无效的表名正则表达式：{$pattern}");
+            }
+        }
+        return $patterns;
     }
 
     private static function names(array $names): array
@@ -225,6 +258,11 @@ class Config extends MysqliConfig
         foreach (['tables', 'excludeTables'] as $key) {
             if (array_key_exists($key, $data)) {
                 self::names($data[$key]);
+            }
+        }
+        foreach (['tablePatterns', 'excludeTablePatterns'] as $key) {
+            if (array_key_exists($key, $data)) {
+                self::patterns($data[$key]);
             }
         }
         foreach (['maxTransactionEvents', 'maxTransactionBytes'] as $key) {

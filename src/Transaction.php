@@ -34,6 +34,10 @@ final class Transaction
         private readonly ?string $xaId = null,
         private readonly ?string $prepareGtid = null,
         TransactionStatus $status = TransactionStatus::COMMITTED,
+        private readonly ?int $originalCommitTimestamp = null,
+        private readonly ?int $immediateCommitTimestamp = null,
+        private readonly int|string|null $lastCommitted = null,
+        private readonly int|string|null $sequenceNumber = null,
     ) {
         $this->events = is_array($events) ? new EventCollection($events, count($events)) : $events;
         $this->status = match ($xaPhase) {
@@ -84,7 +88,9 @@ final class Transaction
     public function withPreparedEvents(EventCollection $events, ?string $gtid): self
     {
         return new self($this->gtid, $this->xid, $this->serverId, $this->serverUuid, $this->binlogFile,
-            $this->startPosition, $this->endPosition, $this->timestamp, $events, [], $this->xaPhase, $this->xaId, $gtid);
+            $this->startPosition, $this->endPosition, $this->timestamp, $events, [], $this->xaPhase, $this->xaId, $gtid,
+            originalCommitTimestamp: $this->originalCommitTimestamp, immediateCommitTimestamp: $this->immediateCommitTimestamp,
+            lastCommitted: $this->lastCommitted, sequenceNumber: $this->sequenceNumber);
     }
 
     public function getXid(): int|string|null
@@ -117,6 +123,35 @@ final class Transaction
         return $this->endPosition;
     }
 
+    /** 物理组跨度，XA 终态不重复计入准备段。 */
+    public function getBinlogBytes(): int
+    {
+        return $this->endPosition - $this->startPosition;
+    }
+
+    /** 原始源提交时间，Unix 微秒。 */
+    public function getOriginalCommitTimestamp(): ?int
+    {
+        return $this->originalCommitTimestamp;
+    }
+
+    /** 当前读取节点的提交时间，Unix 微秒。 */
+    public function getImmediateCommitTimestamp(): ?int
+    {
+        return $this->immediateCommitTimestamp;
+    }
+
+    public function getLastCommitted(): int|string|null
+    {
+        return $this->lastCommitted;
+    }
+
+    public function getSequenceNumber(): int|string|null
+    {
+        return $this->sequenceNumber;
+    }
+
+    /** 结束事件头的 Unix 秒。 */
     public function getTimestamp(): int
     {
         return $this->timestamp;

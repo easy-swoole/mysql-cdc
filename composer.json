@@ -13,6 +13,9 @@
         "easyswoole/mysqli": "^5.1.11",
         "easyswoole/spl": "^2.2"
     },
+    "suggest": {
+        "ext-zstd": "解码 MySQL ZSTD 压缩事务需要提供 zstd_uncompress_init 和 zstd_uncompress_add 的版本"
+    },
     "require-dev": {
         "phpunit/phpunit": "^10.5"
     },

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\ZstdFrame;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
@@ -125,8 +126,11 @@ final class SourceInspector
             throw new BootstrapException('源库未开启 binlog');
         }
         if ($source['log_format'] !== 'ROW' || (!$config->isAllowPartialRowImages() && $source['row_image'] !== 'FULL')
-            || $source['row_options'] !== '' || (int) $source['compression'] !== 0) {
-            throw new BootstrapException('需要 ROW、完整行镜像、空 binlog_row_value_options 并关闭事务压缩');
+            || !in_array($source['row_options'], ['', 'PARTIAL_JSON'], true)) {
+            throw new BootstrapException('需要 ROW、允许的行镜像和已支持的 binlog_row_value_options');
+        }
+        if ((int) $source['compression'] !== 0 && !ZstdFrame::available()) {
+            throw new BootstrapException('压缩事务需要支持增量解压的 ext-zstd');
         }
         if ($config->isGtidMode()) {
             $mode = $connection->query('SELECT @@GLOBAL.gtid_mode AS mode, @@GLOBAL.log_slave_updates AS log_updates')[0];

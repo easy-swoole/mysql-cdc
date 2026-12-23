@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
+use EasySwoole\MysqlCdc\Binlog\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\ViewChangeGroup;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
@@ -48,7 +49,7 @@ final class SchemaVerifier
         $version = null;
         $view = new ViewChangeGroup();
         $reached = $from->file === $file && $from->position === $position;
-        foreach ($history->track($from, $events) as $event) {
+        foreach (TransactionPayload::expand($history->track($from, $events), DecodeMode::SCHEMA) as $event) {
             $type = $event->type;
             if ($type === EventType::FORMAT_DESCRIPTION) {
                 $version = ServerVersion::number($event->data->serverVersion)
@@ -78,14 +79,14 @@ final class SchemaVerifier
                     EventType::FORMAT_DESCRIPTION, EventType::GTID, EventType::GTID_TAGGED,
                     EventType::ANONYMOUS_GTID, EventType::STOP, EventType::PREVIOUS_GTIDS,
                     EventType::TABLE_MAP, EventType::ROWS_QUERY, EventType::WRITE_ROWS,
-                    EventType::UPDATE_ROWS, EventType::DELETE_ROWS, EventType::XID, EventType::XA_PREPARE,
+                    EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS, EventType::DELETE_ROWS, EventType::XID, EventType::XA_PREPARE,
                 ], true)) {
                     throw new BootstrapException('无法确认目标 GTID 后的事件是否影响结构');
                 }
             } catch (SchemaException | BootstrapException $error) {
                 throw new BootstrapException("{$location} " . $error->getMessage(), 0, $error);
             }
-            $reached = $history->file === $file && $event->nextPosition === $position;
+            $reached = $event->payloadLast !== false && $history->file === $file && $event->nextPosition === $position;
             if ($reached) {
                 $view->finish();
                 $view = new ViewChangeGroup();
@@ -103,7 +104,7 @@ final class SchemaVerifier
         $safe = match ($event->type) {
             EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID,
             EventType::TABLE_MAP, EventType::ROWS_QUERY, EventType::WRITE_ROWS,
-            EventType::UPDATE_ROWS, EventType::DELETE_ROWS, EventType::XID => true,
+            EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS, EventType::DELETE_ROWS, EventType::XID => true,
             EventType::QUERY => $event->data->errorCode === 0
                 && QueryClassifier::transactionControl($event->data->sql) !== null,
             default => false,

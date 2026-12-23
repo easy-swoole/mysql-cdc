@@ -39,8 +39,13 @@ final class Field
             FieldType::ENUM => $this->enum($input->unsigned($this->size)),
             FieldType::SET => $this->set($input->take($this->size)),
             FieldType::BLOB, FieldType::GEOMETRY => $input->take($input->unsigned($this->size)),
-            FieldType::JSON => BinaryJson::decode($input->take($input->unsigned($this->size))),
+            FieldType::JSON => BinaryJson::decode($this->jsonBytes($input)),
         };
+    }
+
+    public function jsonBytes(Reader $input): string
+    {
+        return $input->take($input->unsigned($this->size));
     }
 
     private function integer(Reader $input): int|string

@@ -32,6 +32,11 @@ final class SubscriptionRetry
             foreach ($events as $event) {
                 if ($phase === DisconnectPhase::SUBSCRIBE) {
                     $heartbeat = $event->type->isHeartbeat();
+                    // 换源前缀和轮转文件头也占用物理字节，但不能放宽连续失败次数的重置条件。
+                    if (!$heartbeat && $event->nextPosition > 0
+                        && !($event->type === EventType::ROTATE && ($event->flags & 0x20))) {
+                        $this->monitor->receivedPhysical(strlen($event->raw));
+                    }
                     $physical = $event->nextPosition > 0 && $event->type !== EventType::FORMAT_DESCRIPTION
                         && !($handoff && $event->type === EventType::PREVIOUS_GTIDS);
                     if ($heartbeat || $physical) {

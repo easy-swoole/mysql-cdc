@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\TableFilter;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -58,6 +59,87 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             self::assertSame($i % 2, $states[$i]->getPendingTransactionCount());
         }
         self::assertSame([$this->start->position, $second, $this->position], $this->writes());
+    }
+
+    public function testMetricsSeparateBusinessRowsFromDdlAndFilteredGroups(): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $session = new SubscriptionSession(monitor: $monitor, filter: new TableFilter(tables: ['t']));
+        $input = [
+            $this->query('CREATE TABLE ignore_t (id INT)'),
+            $this->query('BEGIN'), ...$this->insert('t', 1), ...$this->insert('t', 2), $this->query('COMMIT'),
+            $this->query('BEGIN'), ...$this->insert('ignore_t', 3), $this->query('COMMIT'),
+            ...$this->row(4, 'ROLLBACK'),
+        ];
+        $seen = [];
+        $session->run($this->start, $input, $this->store, static function () use ($monitor, &$seen): void {
+            $seen[] = $monitor->snapshot();
+        });
+        $seen[] = $monitor->snapshot();
+        foreach ([[0, 0, 0], [1, 1, 0], [3, 2, 2], [4, 3, 3]] as $i => $expected) {
+            $state = $seen[$i];
+            self::assertSame($expected, [$state->getProcessedTransactions(), $state->getDeliveredTransactions(),
+                $state->getDeliveredRows()]);
+            self::assertSame(0, $state->getSpilledTransactions());
+        }
+        self::assertSame(123, $seen[3]->getLastSourceTimestamp());
+        self::assertNull($seen[3]->getLastTransactionLag());
+    }
+
+    public function testBatchAndDisconnectPreserveLastSuccessfulDurations(): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $session = new SubscriptionSession(batchSize: 3, intervalMs: 60000, monitor: $monitor);
+        $snapshots = [];
+        $session->run($this->start, [...$this->row(1), ...$this->row(2)], $this->store,
+            static function () use ($monitor, &$snapshots): void {
+                $snapshots[] = $monitor->snapshot();
+            });
+        self::assertNull($snapshots[0]->getCallbackDuration());
+        self::assertIsInt($snapshots[1]->getCallbackDuration());
+        self::assertGreaterThanOrEqual(0, $snapshots[1]->getCallbackDuration());
+        self::assertNull($snapshots[1]->getCheckpointDuration());
+        $duration = $monitor->snapshot()->getCheckpointDuration();
+        self::assertIsInt($duration);
+        self::assertGreaterThanOrEqual(0, $duration);
+        $monitor->disconnected();
+        self::assertSame($duration, $monitor->snapshot()->getCheckpointDuration());
+        self::assertSame(2, $monitor->snapshot()->getProcessedTransactions());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testFailedCallbackOrCommitCannotCountAsProcessed(bool $failCommit): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $session = new SubscriptionSession(monitor: $monitor);
+        $error = new RuntimeException('回调失败');
+        if ($failCommit) {
+            $db = new PDO('sqlite:' . $this->store->path);
+            $db->exec("CREATE TRIGGER reject BEFORE UPDATE ON cdc_checkpoint BEGIN SELECT RAISE(ABORT,'stop'); END");
+        }
+        try {
+            $session->run($this->start, $this->row(1), $this->store, static function () use ($error, $failCommit): void {
+                if (!$failCommit) {
+                    throw $error;
+                }
+            });
+            self::fail('回调或确认应失败');
+        } catch (CheckpointException $caught) {
+            self::assertTrue($failCommit);
+            self::assertSame(CheckpointError::STORAGE_ERROR, $caught->reason);
+        } catch (RuntimeException $caught) {
+            self::assertSame($error, $caught);
+        }
+        $state = $monitor->snapshot();
+        self::assertNull($state->getCheckpointDuration());
+        self::assertSame($failCommit, $state->getCallbackDuration() !== null);
+        self::assertSame((int) $failCommit, $state->getDeliveredTransactions());
+        self::assertSame((int) $failCommit, $state->getDeliveredRows());
+        self::assertSame(0, $state->getProcessedTransactions());
+        self::assertNull($state->getLastSourceTimestamp());
+        self::assertSame($this->start->position, $state->getDurablePosition()->position);
+        self::assertEquals($this->start, $this->store->load());
     }
 
     public function testDefaultCommitsAfterEverySuccessfulCallback(): void

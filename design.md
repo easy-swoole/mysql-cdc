@@ -1,6 +1,6 @@
 # MySQL CDC 设计说明
 
-**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [断点合并](#checkpoint-tracker) · [重连](#reconnect) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3) · [GTID Set 与主备切换](#failover)
+**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [断点合并](#checkpoint-tracker) · [重连](#reconnect) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3) · [表匹配、文件跳转与扩展事件](#extended-design) · [GTID Set 与主备切换](#failover)
 
 > **当前断点格式为 v9。** [链式注册回调](RFC.md#subscription-callbacks)、单源续读和按 GTID 集合换源均已接入。见 [v9 验证记录](RFC.md#v9-results)。
 
@@ -215,7 +215,7 @@ flowchart TD
 |---|---|---|
 | `SubscriptionSession::run()` | 本次固定的事务回调、缺失 XA 决策 | 所有重连尝试复用，交付及确认遵循[事务契约](#transaction-status) |
 | `SubscriptionRetry::decide()` | 本次固定的断线决策 | 仅源端传输故障可调用。选择其他候选时也沿用同一决策 |
-| `GtidSeek::run()` | 只使用 `seekToGtid()` 显式传入的缺失 XA 决策 | 仅该次跳转有效。内部演进仍可传空业务回调，不读取或覆盖实例注册 |
+| `Seek::run()` | 只使用本次跳转显式传入的缺失 XA 决策 | 仅该次跳转有效。内部演进仍可传空业务回调，不读取或覆盖实例注册 |
 | 管理操作及只读入口 | 不使用订阅回调 | 复用启动和扫描逻辑，错误直接交给调用方 |
 
 **下一次订阅。** 运行中调用 setter 只改实例上的注册。正常停止或异常退出时释放本次会话、监控和订阅锁，保留最新注册。下一次显式调用重新读取注册并创建独立的重试状态，启动模式取本次参数。开发期不保留旧签名的参数分派。协议解码、SQLite 断点格式和确认时机均不变。
@@ -257,7 +257,7 @@ flowchart TD
 
 ### 进度、连接阶段和资源限制
 
-[公开约定](RFC.md#runtime) · [验收 S131 至 S144](RFC.md#runtime-cases)
+[公开约定](RFC.md#runtime) · [验收 S131 至 S144](RFC.md#runtime-cases) · [事务时间与指标](#metrics-design)
 
 **第一批。** 文件头尚未确认时，CheckpointTracker 仍在旧文件上。心跳检查冻结的旧边界是否到期，不借用新文件名或位置。有限扫描在预期位置之前遇到 EOF 时报告目标和实际位置，不把无法确认的历史自动归为可重试故障。连接阶段由实际 connect 调用标记，单独追踪每个工作连接的异常，不能让并行握手覆盖主连接阶段。服务端连接数耗尽只在建连时重试，查询中断只在常驻续读时重试，明确的会话终止按实际阶段重试。
 
@@ -587,7 +587,7 @@ flowchart TD
 1. [SubscriptionSession](src/Runtime/SubscriptionSession.php) 处理顺序交付。回调或显式缺失决策完成前，不登记该笔。停止请求在当前回调返回后生效。异常直接离开，不在 finally 中刷新。
 2. [CheckpointTracker](src/Runtime/CheckpointTracker.php) 只保存位置、事务时间、末笔 GTID、计数和单调时钟期限，不持有待写事务对象。普通非空事务按配置计数，空事务独立计数。取两组首笔到期时间的较早值，任一组达到条件都只写一次，随后清空两组。心跳或半笔事务只能触发检查，不提供新的确认位置。回调期间不持有写事务，不使用后台协程。
 3. DDL、XA 各阶段、批准跳过的缺失结束段及已确认文件头直接从最后落盘位置推进。写入前不单独刷新前序 DML。已有准备段与位点同事务删除，批准缺失时只更新断点，保留其他准备段。使用 WAL 和 FULL 同步级别。批次扩大故障后的重复交付范围，不提供下游恰好一次保证。
-4. 跳转工作库由 CheckpointStore 标识。只读普通 DML 和空事务时不写工作库断点，也不因计时和正常结束补写。DDL、XA 和轮转仍按顺序提交工作状态。会话把最后完整事务的时间和 GTID 交给 [GtidSeek](src/Runtime/GtidSeek.php)，正式断点取目标前 B。只有第二次读完并复核目标组后才允许发布，工作库的中间位置不作为正式起点。验证结果见 [S111 至 S120](RFC.md#checkpoint-results)。
+4. 跳转工作库由 CheckpointStore 标识。只读普通 DML 和空事务时不写工作库断点，也不因计时和正常结束补写。DDL、XA 和轮转仍按顺序提交工作状态。会话把最后完整事务的时间和 GTID 交给 [Seek](src/Runtime/Seek.php)，正式断点取目标前 B。GTID 跳转第二次读取时复核目标组，文件跳转在同一次读取中验证目标组，验证成功后才允许发布，工作库的中间位置不作为正式起点。验证结果见 [S111 至 S120](RFC.md#checkpoint-results)。
 
 仅同步已提交事务的调用方可以直接过滤回滚。下面的示例假设业务允许忽略所有回滚段。涉及非事务表时，应根据实际业务规则逐行判断。
 
@@ -937,14 +937,14 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["SnapshotBuilder 与 GtidSeek"] --> L["GtidLocator 选候选文件并验证目标组"]
+    A["SnapshotBuilder 与 Seek"] --> L["GtidLocator 选候选文件并验证目标组"]
     L --> S["BinlogScanner 截取有限区间"]
     A --> S
     S --> R["ReplicationConnection 读取物理事件"]
     R --> D["EventDecoder 按模式解码"]
     S --> H["BinlogHistory 核对位置和轮转"]
     H --> P["SchemaVerifier 判断结构适用性和采集窗口"]
-    H --> B["GtidBoundary 截取 B 之前的前缀并复核目标至 E"]
+    H --> B["SeekTarget 截取 B 之前的前缀并复核目标至 E"]
     B --> T["SubscriptionSession 演进 C 至 B"]
     T --> W["CheckpointStore 工作库增量与原子发布"]
     P --> W
@@ -1200,7 +1200,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     A["BinlogScanner 截止于 E"] --> H["BinlogHistory 验证位置和轮转，提供文件归属"]
-    H --> B{"GtidBoundary 已到目标 B？"}
+    H --> B{"SeekTarget 已到目标 B？"}
     B -->|否| D["SchemaDecoder 演进前缀"]
     D --> T["SubscriptionSession 处理完整事务"]
     B -->|是| V["复核目标 GTID、长度及组尾 E"]
@@ -1262,3 +1262,63 @@ CheckpointStore 持有可选的 SeekWorkspace。它与工作库写连接同寿�
 - 主查询和并行采集复用同一段查询连接管理逻辑，独立建连并在 finally 关闭。工作连接只标记自身异常，不覆盖主连接阶段。ReplicationConnection 独立控制复制会话，继续复用 TransportFailure。
 
 **待决**　BinlogHistory 的文件头确认是否改为显式信号，留到引入预读前独立评估。当前同步逐条处理，先校验 PREVIOUS_GTIDS，再确认文件头。缺少集合时保留紧随其后的第一条业务事件，心跳仅允许刷新旧文件已完成批次。
+
+<a id="metrics-design"></a>
+
+## 13. 事务时间和订阅指标
+
+[公开契约](RFC.md#metrics) · [验收 S227 至 S235](RFC.md#metrics-cases)
+
+### 13.1 组头与组尾
+
+普通与匿名 GTID 的逻辑时钟之后是可选的 7 字节小端时间，最高位表示另有 7 字节原始时间。解析时去掉标志，事务长度字段从实际时间段之后读取。带标签格式按字段 6、7、8 读取当前节点时间、可选原始时间和长度。省略原始时间表示与当前节点相同。编码依据见 MySQL 的[普通组头](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/control_events.cpp)与[带标签字段定义](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/control_events.h)。
+
+TransactionAssembler 在组头暂存时钟和时间，组尾交出元数据后清空。Transaction 以物理跨度计算字节。XA 恢复只补入历史事件和准备 GTID，继续使用终态元数据。SQLite v9 和 XA v3 无需添加字段。
+
+### 13.2 统计边界
+
+```mermaid
+flowchart TD
+    R[正式复制流] -->|物理事件| N[累计事件与原始字节]
+    R -->|心跳| H[更新活动时间并检查批次期限]
+    N --> T[完整组装并按需恢复 XA]
+    T -->|需要交付| C[同步业务回调]
+    C -->|正常返回| D[累计交付组及行，记录回调耗时]
+    D --> P[记录组进度]
+    T -->|无需交付| P
+    P -->|需要确认| W[位点写入成功后记录耗时]
+    P -->|批次未满| F[处理完成，采样延迟及文件使用]
+    W --> F
+    H -->|到期| B[仅刷新完整批次及写入耗时]
+```
+
+SubscriptionRetry 在复制流入口按原始长度计量，换源交还已读事件时不二次计量。物理计量与重连失败次数的重置规则相互独立。SubscriptionSession 在业务回调返回后按集合数量减 DDL 数量取得交付行数。CheckpointTracker 在统一写入路径测量 advance，覆盖轮转、合并、尾部刷新和 XA 等即时确认。耗时用单调时钟，只有成功返回才发布。回调耗时不包含 XA 恢复和 SQLite 写入。
+
+SubscriptionMonitor 在 record 成功后用同一次本地墙钟采样更新最后处理时间和延迟。延迟比较原始提交与本地完成，包含上游复制和当前处理所花时间。零值、无时间字段、首笔尚未完成时保持未知。处理时间和源时间分别保留秒单位以兼容既有语义。状态采样不触发查询、刷新或额外定时器，监控只保存标量和当前进度跟踪器。每次显式订阅新建监控，断线释放跟踪器，保留最近成功采样及累计工作量。指标不参与断点恢复或重试决策。
+
+<a id="extended-design"></a>
+
+## 14. 表匹配、跳转与扩展事件
+
+[公开契约](RFC.md#extended) · [验收 S236 至 S247](RFC.md#extended-cases)
+
+```mermaid
+flowchart TD
+    A[物理事件与 CRC] --> B[BinlogHistory 连续性与跳转边界]
+    B --> C{事务载荷}
+    C -->|普通| D[逻辑事件]
+    C -->|压缩| E[按块解压、重组内部事件]
+    E --> D
+    D --> F[SchemaDecoder 与采集窗口检查]
+    F --> G[TABLE_MAP 按表匹配]
+    G --> H[RowDecoder 还原 JSON]
+    H --> I[TransactionAssembler]
+    I --> J[正常交付或跳转演进]
+    J --> K[以物理组末尾确认]
+```
+
+1. SubscriptionSchema 只向 TableFilter 询问表名选择，行映射沿用当前语句的表 ID 缓存。过滤发生在库范围判断之后、创建 RowDecoder 之前。只读和消费入口从相同配置构建规则。
+2. Seek 负责在同源已确认位置和固定日志上限之间演进。GTID 先定位再复核。文件跳转已知目标起点，沿原流读至组头，复用组长度和组尾验证，匿名头不构造虚假标识。目标组只读边界，不执行它的 DDL。只有前缀完整、目标有效才发布工作库。位置相同直接返回。
+3. 原始读取与指标保留外层事件。历史连续性检查之后才展开载荷。依据 [MySQL 载荷头](https://github.com/mysql/mysql-server/blob/8.4/libs/mysql/binlog/event/codecs/binary.cpp) 读取长度编码字段。扩展只返回解压数据，按 [RFC 8878](https://datatracker.ietf.org/doc/html/rfc8878) 逐块输入 ZSTD 帧，检查最后一块、校验尾、帧长及展开总量。按内部事件长度切包，内部不重复扣除 CRC。只有终态可结束载荷，校验通过才向组装器提交末事件。定位和集合扫描按外层长度认定组尾，采集窗口检查内部 QUERY。协议解压与匿名事件缓存各自独立。
+4. [PARTIAL_UPDATE_ROWS](https://github.com/mysql/mysql-server/blob/8.4/sql/rpl_record.cc) 按 UPDATE 读取两侧列位图。每行后镜像先读选项和按全表 JSON 列排序的差异位图，再读 NULL 位图。保留 JSON 容器类型和标量文本，在历史文档上逐条应用 [Json_diff_vector](https://github.com/mysql/mysql-server/blob/8.4/sql-common/json_diff.cc) 路径操作，禁止经 PHP 浮点转换定点数。普通 JSON 不需要构造可变树。
+5. 兼容性套件通过现有公开 API 和独立写入连接检验真实日志。用标记事务界定停止位置，回调返回后重开 SQLite 核对结构。不在运行时识别工具、不改写工具 SQL、不新增测试专用业务接口。

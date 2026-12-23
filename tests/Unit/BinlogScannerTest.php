@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\DdlScope;
@@ -15,6 +16,7 @@ use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\GtidProbe;
 use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
+use EasySwoole\MysqlCdc\Binlog\SeekTarget;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
@@ -90,6 +92,33 @@ final class BinlogScannerTest extends SubscriptionTestCase
     {
         return "\0" . str_repeat("\xaa", 16) . pack('PCPP', $sequence, 2, 0, 1)
             . str_repeat("\0", 7) . $length;
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testPositionFindsOnlyCompleteGroupHeads(bool $anonymous): void
+    {
+        $first = $this->query();
+        $start = $this->position;
+        $length = 19 * 2 + strlen(self::gtid(1, "\0")) + 8;
+        $head = $this->nextEvent($anonymous ? EventType::ANONYMOUS_GTID : EventType::GTID,
+            self::gtid($anonymous ? 0 : 1, chr($length)));
+        $events = [$first, $head, $this->nextEvent(EventType::XID, pack('P', 1))];
+        $logs = [['Log_name' => self::FILE, 'File_size' => $this->position]];
+        foreach ([$start, $start + 1, $head->nextPosition, $this->position, $this->initial->position - 1] as $pos) {
+            try {
+                $target = SeekTarget::position(new BinlogPosition(self::FILE, $pos), $this->initial, $logs);
+                $prefix = $target->before((new BinlogHistory())->byFile($this->initial, $events));
+                self::assertSame([$first], iterator_to_array($prefix, false));
+                self::assertSame($start, $pos);
+            } catch (CheckpointException $error) {
+                self::assertNotSame($start, $pos);
+                self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
+            }
+        }
+        $this->expectException(CheckpointException::class);
+        iterator_to_array(SeekTarget::position(new BinlogPosition(self::FILE, $start), $this->initial, $logs)
+            ->before((new BinlogHistory())->byFile($this->initial, [$first, $head])));
     }
 
     private function locate(array $events, int $limit): ?GtidBoundary
@@ -197,7 +226,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         self::assertSame($first->nextPosition, $expected->start);
         self::assertSame($last->nextPosition, $expected->end);
         $history = new BinlogHistory();
-        $stream = $expected->before($history->byFile($this->initial, $events));
+        $stream = SeekTarget::located($expected)->before($history->byFile($this->initial, $events));
         self::assertSame([$first], iterator_to_array($stream, false));
     }
 
@@ -222,7 +251,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         })();
         $target = new GtidBoundary('log.2', 300, 450, GtidIdentifier::parse(self::UUID . ':105'));
         $verified = (new BinlogHistory())->byFile($this->initial, $raw);
-        self::assertSame($prefix, iterator_to_array($target->before($verified), false));
+        self::assertSame($prefix, iterator_to_array(SeekTarget::located($target)->before($verified), false));
     }
 
     public function testSecondReadUsesPhysicalBoundaryWithoutComparingPayload(): void
@@ -231,7 +260,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         $target = $this->locate($events, $this->position);
         $events[2] = self::event(EventType::XID, pack('P', 12), $this->position);
         $history = new BinlogHistory();
-        $prefix = $target->before($history->byFile($this->initial, $events));
+        $prefix = SeekTarget::located($target)->before($history->byFile($this->initial, $events));
         self::assertSame([$events[0]], iterator_to_array($prefix, false));
     }
 
@@ -257,7 +286,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
         }
         $history = new BinlogHistory();
         try {
-            foreach ($target->before($history->byFile($this->initial, $events)) as $event) {
+            foreach (SeekTarget::located($target)->before($history->byFile($this->initial, $events)) as $event) {
                 self::assertSame($events[0], $event);
             }
             self::fail('不能接受被替换的目标');
