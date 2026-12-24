@@ -82,8 +82,8 @@ final class SchemaModelTest extends TestCase
         $index = SnapshotCodec::decodeIndex($row, 'ix');
         self::assertSame('ix', $index->name);
         self::assertSame(IndexType::BTREE, $index->kind);
-        self::assertTrue($index->covers(['id']));
-        self::assertFalse($index->covers(['id', 'code']));
+        self::assertTrue($index->canSupportForeignKey(['id']));
+        self::assertFalse($index->canSupportForeignKey(['id', 'code']));
         self::assertSame($row, $index->toArray());
     }
 

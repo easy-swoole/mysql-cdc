@@ -58,8 +58,12 @@ final class SnapshotCodec
     {
         $kind = IndexType::tryFrom(strtolower($row['type'] ?? 'btree'))
             ?? throw new SchemaException("不支持的索引类型：{$row['type']}");
+        $parts = [];
+        foreach ($row['columns'] as $i => $column) {
+            $parts[] = new IndexPart($column, $row['prefixes'][$i] ?? null, $row['descending'][$i] ?? false);
+        }
         return new Index(
-            $row['unique'], $row['columns'], $row['prefixes'] ?? [],
+            $row['unique'], $parts,
             kind: $kind, name: $name, implicit: $implicit, explicitAlgorithm: $row['explicitAlgorithm'] ?? false,
         );
     }

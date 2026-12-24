@@ -13,6 +13,7 @@ use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Schema\Collation;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Sql;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -450,17 +451,7 @@ final class SubscribeTest extends MySqlTestCase
                 foreach ([true, false] as $prepared) {
                     foreach ([$update->toBackEvents(), $insert->toBackEvents(),
                         $insert->getEvents(), $update->getEvents()] as $step => $events) {
-                        $statement = $events[0]->toSql();
-                        if ($prepared) {
-                            $stmt = $sql->prepare($statement->sql);
-                            try {
-                                $stmt->execute($statement->parameters);
-                            } finally {
-                                $stmt->close();
-                            }
-                        } else {
-                            $sql->query($statement->toPlainText());
-                        }
+                        self::executeStatement($sql, $events[0]->toSql(), $prepared);
                         $rows = $sql->query("SELECT k,n,HEX(data) AS bytes, flags FROM {$b} ORDER BY tenant");
                         self::assertSame(match ($step) {
                             1 => [$sentinel],
@@ -470,6 +461,52 @@ final class SubscribeTest extends MySqlTestCase
                     }
                 }
                 $sql->query("DROP TABLE {$b}");
+            }
+        });
+    }
+
+    private static function executeStatement(Connection $sql, Sql $statement, bool $prepared): void
+    {
+        if (!$prepared) {
+            $sql->query($statement->toPlainText());
+            return;
+        }
+        $stmt = $sql->prepare($statement->sql);
+        try {
+            $stmt->execute($statement->parameters);
+        } finally {
+            $stmt->close();
+        }
+    }
+
+    #[TestWith([53, '9007199254740990', '9007199254740991'])]
+    #[TestWith([54, '9007199254740992', '9007199254740993'])]
+    #[TestWith([64, '9223372036854775808', '9223372036854775809'])]
+    #[TestWith([64, '18446744073709551614', '18446744073709551615'])]
+    public function testExactSetLocator(int $width, string $neighbor, string $target): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $b) use ($width, $neighbor, $target): void {
+            $members = implode(',', array_map(static fn($i) => "'m{$i}'", range(1, $width)));
+            $key = $width === 64 ? 'PRIMARY KEY (s)' : 'PRIMARY KEY (p(3)), UNIQUE KEY ux(tenant,s) INVISIBLE';
+            $sql->query("CREATE TABLE {$b} (p VARCHAR(8) NOT NULL, tenant INT NOT NULL, s SET({$members}) NOT NULL, n INT, u BIGINT UNSIGNED, bits BIT(64), {$key})");
+            $sql->query("INSERT INTO {$b} VALUES ('aaa',1,{$neighbor},1,0,0),('bbb',1,{$target},2,{$target},{$target})"
+                . ($width === 64 ? '' : ",('ccc',2,{$target},3,0,0)"));
+            $read = static fn() => $sql->query("SELECT p, CAST(s AS UNSIGNED) AS mask_value, n, u, HEX(bits) AS raw_bits FROM {$b} ORDER BY p");
+            $initial = $read();
+            self::assertSame([$neighbor, $target], array_slice(array_map('strval', array_column($initial, 'mask_value')), 0, 2));
+            $cdc->initialize();
+            $sql->query("UPDATE {$b} SET n=22 WHERE p='bbb'");
+            $changed = $read();
+            $update = self::nextTransaction($cdc);
+            $sql->query("DELETE FROM {$b} WHERE p='bbb'");
+            $deleted = $read();
+            $delete = self::nextTransaction($cdc);
+            foreach ([true, false] as $prepared) {
+                foreach ([[$delete->toBackEvents(), $changed], [$update->toBackEvents(), $initial],
+                    [$update->getEvents(), $changed], [$delete->getEvents(), $deleted]] as [$events, $expected]) {
+                    self::executeStatement($sql, $events[0]->toSql(), $prepared);
+                    self::assertSame($expected, $read());
+                }
             }
         });
     }

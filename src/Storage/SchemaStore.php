@@ -14,7 +14,7 @@ use PDO;
 /** @internal 只操作调用方事务内的表定义和结构头，不管理连接、位点或提交。 */
 final class SchemaStore
 {
-    private const SCHEMA_VERSION = 9;
+    private const SCHEMA_VERSION = 10;
     private const JSON = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
 
     public static function create(PDO $db): void

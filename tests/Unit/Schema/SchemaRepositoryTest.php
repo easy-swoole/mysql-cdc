@@ -160,8 +160,8 @@ final class SchemaRepositoryTest extends TestCase
         $table = $folded->getTable('shop', 'orders');
         self::assertSame(['id'], $table->getPrimaryKey());
         self::assertSame('MEMORY', $table->engine);
-        self::assertSame(['value_code'], $table->indexes()['ix']->columns);
-        self::assertSame([6], $table->indexes()['ix']->prefixes);
+        self::assertSame(['value_code'], $table->indexes()['ix']->columns());
+        self::assertSame([6], $table->indexes()['ix']->toArray()['prefixes'] ?? []);
         $folded->apply('shop', 'CREATE TABLE NewTable (v VARCHAR(8))');
         self::assertSame('latin1', $folded->getTable('SHOP', 'newtable')->getColumn('v')['CHARACTER_SET_NAME']);
         self::assertSame($snapshot, $exact->snapshot('Shop'));

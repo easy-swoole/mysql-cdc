@@ -40,7 +40,7 @@ final class MemberValueTest extends SubscriptionTestCase
             $events[] = $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a');
             $session->subscribe($this->store->load(), $events, $this->store, null);
             $this->store->close();
-            self::assertSame(5, $this->store->pendingXa()[0]['version']);
+            self::assertSame(6, $this->store->pendingXa()[0]['version']);
             $events = [$this->query("XA COMMIT X'61',X'',1")];
         } else {
             $events[] = $this->query('COMMIT');

@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Runtime;
 use Closure;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
+use EasySwoole\MysqlCdc\Schema\Index;
 use EasySwoole\MysqlCdc\Schema\Parser\IndexParser;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use Swoole\Coroutine;
@@ -57,7 +58,7 @@ final class SchemaSnapshotReader
             $tables[$name][] = SnapshotCodec::normalizeDictionaryColumn($row);
         }
         // COLUMN_KEY 无法表示联合主键顺序，也不能区分部分唯一索引与显式主键。
-        $indexes = ($this->query)('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART
+        $indexes = ($this->query)('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, COLLATION
             FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
             ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX');
         $byTable = [];
@@ -69,6 +70,9 @@ final class SchemaSnapshotReader
                 'type' => $index['INDEX_TYPE'],
             ];
             $byTable[$table][$name]['columns'][] = $index['COLUMN_NAME'];
+            if ($index['COLLATION'] === 'D') {
+                $byTable[$table][$name]['descending'][$index['SEQ_IN_INDEX'] - 1] = true;
+            }
             if ($index['SUB_PART'] !== null) {
                 $byTable[$table][$name]['prefixes'][$index['SEQ_IN_INDEX'] - 1] = (int) $index['SUB_PART'];
             }
@@ -149,13 +153,13 @@ final class SchemaSnapshotReader
                 }
                 $index['explicitAlgorithm'] = true;
             }
-            $ordered[$name] = SnapshotCodec::decodeIndex($index)->toArray();
+            $ordered[$name] = SnapshotCodec::decodeIndex($index);
             unset($indexes[$name]);
         }
         if ($indexes) {
             throw new BootstrapException("建表语句缺少索引：{$table}." . array_key_first($indexes));
         }
-        $metadata = ['indexes' => $ordered];
+        $metadata = ['indexes' => array_map(static fn(Index $index) => $index->toArray(), $ordered)];
         if ($detect) {
             $implicit = ImplicitIndexDetector::detect($query, $table, $ordered);
             if ($implicit) {

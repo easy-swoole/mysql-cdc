@@ -13,6 +13,21 @@ final class SchemaCases
         yield from self::cases();
         yield from self::columnPositions();
         yield from self::indexRebinding();
+        yield '降序/外键与命名' => [[
+            'CREATE TABLE p (id INT PRIMARY KEY)',
+            'CREATE TABLE child (a INT,b INT,KEY ab(a DESC,b),CONSTRAINT fk FOREIGN KEY ix(a) REFERENCES p(id))',
+            'ALTER TABLE child RENAME INDEX fk TO changed',
+            'CREATE TABLE t (a INT,b INT)',
+            'ALTER TABLE t ADD CONSTRAINT fkt FOREIGN KEY ixt(a) REFERENCES p(id)',
+            'ALTER TABLE t ADD KEY ab(a DESC,b)',
+            'ALTER TABLE t ADD KEY tail_desc(a,b DESC)',
+            'CREATE TABLE parent_pair(a INT,b INT, PRIMARY KEY(a,b))',
+            'CREATE TABLE pair_child(a INT,b INT,KEY ab(a,b DESC),CONSTRAINT pair_fk FOREIGN KEY(a,b) REFERENCES parent_pair(a,b))',
+        ]];
+        yield '降序/成员删除与改名' => [[
+            'CREATE TABLE t (a INT,b VARCHAR(16),c INT,KEY ix(a,b(5) DESC,c ASC), KEY fx ((c+1) DESC))',
+            'ALTER TABLE t DROP a, RENAME COLUMN b TO code',
+        ]];
         yield '本地/版本注释和词法边界' => [[
             "CREATE TABLE t (a INT /*!80000 COMMENT 'a;b' */, b INT /*!80023INVISIBLE*/)",
             '/* note */ /*!90000 ALTER TABLE t DROP a */',

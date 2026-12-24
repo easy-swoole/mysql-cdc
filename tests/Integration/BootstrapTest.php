@@ -30,6 +30,84 @@ final class BootstrapTest extends MySqlTestCase
         $this->withDatabase($this->verifySnapshot(...));
     }
 
+    public function testDescendingKeyAndImplicitIndexSurviveRefreshAndResume(): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db): void {
+            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
+            $sql->query('CREATE TABLE child (a INT,b INT,KEY rev(a DESC),CONSTRAINT fk FOREIGN KEY ix(a) REFERENCES p(id))');
+            $this->config->setDetectImplicitIndexes(true);
+            $cdc = new MysqlCdc($this->config);
+            foreach ([$cdc->initialize(), $cdc->syncSchema()] as $checkpoint) {
+                $table = SchemaRepository::fromCheckpoint($checkpoint)->getTable($db, 'child');
+                self::assertSame(['fk'], $table->implicitIndexes);
+                self::assertTrue($table->indexes()['rev']->parts[0]->descending);
+            }
+            $sql->query('ALTER TABLE child ADD c INT');
+            $cdc = new MysqlCdc($this->config);
+            $this->consumeTransactions($cdc, 1);
+            $table = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable($db, 'child');
+            self::assertSame(['fk'], $table->implicitIndexes);
+            $sql->query('ALTER TABLE child ADD KEY ab(a,b DESC)');
+            $this->consumeTransactions($cdc, 1);
+            $table = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable($db, 'child');
+            self::assertSame([], $table->implicitIndexes);
+            self::assertTrue($table->indexes()['ab']->parts[1]->descending);
+            self::assertEqualsCanonicalizing(['ab', 'rev'], array_keys($table->indexes()));
+        });
+    }
+
+    public function testHiddenGeneratedPrimaryKeysAcrossSnapshotWorkersAndResume(): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db): void {
+            if (ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']) < 80030) {
+                self::markTestSkipped('生成的不可见主键要求 MySQL 8.0.30 及以上');
+            }
+            $variable = 'show_gipk_in_create_table_and_information_schema';
+            $original = (int) $sql->query("SELECT @@GLOBAL.{$variable} AS setting")[0]['setting'];
+            $sql->query('SET SESSION sql_generate_invisible_primary_key = ON');
+            for ($i = 0; $i < 32; ++$i) {
+                $sql->query("CREATE TABLE g{$i} (x INT, y INT, KEY ix(x)) ENGINE=InnoDB");
+            }
+            $sql->query("SET GLOBAL {$variable} = OFF");
+            try {
+                $sql->query("SET SESSION {$variable} = OFF");
+                self::assertStringNotContainsString('my_row_id', $sql->query('SHOW CREATE TABLE g0')[0]['Create Table']);
+                $this->config->setDetectImplicitIndexes(true);
+                $cdc = new MysqlCdc($this->config);
+                $initial = $cdc->initialize();
+                $reset = $cdc->reset();
+                $sql->query('INSERT INTO g0 (x,y) VALUES (11,12)');
+                $fresh = $cdc->syncSchema();
+                self::assertSame([$reset->file, $reset->position], [$fresh->file, $fresh->position]);
+                $cdc = new MysqlCdc($this->config);
+                foreach ([$initial, $reset, $fresh, $cdc->initialize(StartupMode::RESUME)] as $checkpoint) {
+                    $schema = SchemaRepository::fromCheckpoint($checkpoint);
+                    for ($i = 0; $i < 32; ++$i) {
+                        $table = $schema->getTable($db, "g{$i}");
+                        self::assertSame(['my_row_id', 'x', 'y'], $table->getColumnNames());
+                        self::assertSame(['my_row_id'], $table->getPrimaryKey());
+                        self::assertTrue($table->columns()[0]->attributes->autoIncrement);
+                        self::assertTrue($table->columns()[0]->attributes->invisible);
+                    }
+                }
+                $sql->query('UPDATE g0 SET y=13 WHERE x=11');
+                $events = [];
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$events): void {
+                    $events[] = $tx->getEvents()[0];
+                    if (count($events) === 2) {
+                        $cdc->stop();
+                    }
+                })->subscribe(StartupMode::RESUME);
+                self::assertSame(['my_row_id' => 1, 'x' => 11, 'y' => 12], $events[0]->getAfter());
+                self::assertSame(['my_row_id' => 1, 'x' => 11, 'y' => 13], $events[1]->getAfter());
+                self::assertStringEndsWith('WHERE `my_row_id` = ?', $events[1]->toSql()->sql);
+                self::assertSame(0, (int) $sql->query("SELECT @@GLOBAL.{$variable} AS setting")[0]['setting']);
+            } finally {
+                $sql->query("SET GLOBAL {$variable} = {$original}");
+            }
+        });
+    }
+
     private function withDatabase(callable $test): void
     {
         $this->runInCoroutine(function () use ($test): void {
@@ -491,7 +569,7 @@ final class BootstrapTest extends MySqlTestCase
         self::assertSame('INNODB', $n->engine);
         self::assertTrue($n->indexes()['z']->explicitAlgorithm);
         self::assertFalse($n->indexes()['a']->explicitAlgorithm);
-        self::assertSame([null, 'id'], $schema->getTable($db, 'expr')->indexes()['fx']->columns);
+        self::assertSame([null, 'id'], $schema->getTable($db, 'expr')->indexes()['fx']->columns());
         $geo = $schema->getTable($db, 'geo');
         self::assertSame(IndexType::SPATIAL, $geo->indexes()['sx']->kind);
         self::assertSame(IndexType::FULLTEXT, $geo->indexes()['ft']->kind);

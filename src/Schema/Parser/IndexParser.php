@@ -6,8 +6,10 @@ namespace EasySwoole\MysqlCdc\Schema\Parser;
 
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
+use EasySwoole\MysqlCdc\Schema\IndexPart;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
+use EasySwoole\MysqlCdc\Schema\Statement\ForeignKeyDefinition;
 use EasySwoole\MysqlCdc\Schema\Statement\IndexDefinition;
 
 /** @internal 索引快照与 information_schema.STATISTICS 一致，函数键的 COLUMN_NAME 为 NULL。 */
@@ -60,7 +62,7 @@ final class IndexParser
             $s->expect('REFERENCES');
             $cascading = self::references($s);
             return new AlterOperation(AlterOperationType::ADD_FOREIGN_KEY,
-                new IndexDefinition($name ?? $constraint, $columns, cascading: $cascading));
+                new ForeignKeyDefinition($constraint, $name, $columns, $cascading));
         }
         $primary = $s->take('PRIMARY');
         $unique = $primary || $s->take('UNIQUE');
@@ -145,25 +147,27 @@ final class IndexParser
     ): IndexDefinition {
         $algorithm ??= self::algorithm($s);
         $group = $s->group();
-        $columns = $prefixes = [];
+        $parts = [];
         do {
-            $i = count($columns);
+            $column = $length = null;
             if ($group->peek() === '(') {
                 $offset = $group->sqlOffset();
                 if ($group->group()->peek() === null || $name === 'PRIMARY') {
                     throw new SchemaException('非法函数索引', sqlOffset: $offset);
                 }
-                $columns[] = null;
             } else {
-                $columns[] = $group->qualifiedName();
+                $column = $group->qualifiedName();
                 if ($group->peek() === '(') {
                     $part = $group->group();
                     $length = $part->uint(positive: true, message: '非法索引前缀长度');
                     $part->finish();
-                    $prefixes[$i] = $length;
                 }
             }
-            $group->takeAny('DESC', 'ASC');
+            $descending = $group->take('DESC');
+            if (!$descending) {
+                $group->take('ASC');
+            }
+            $parts[] = new IndexPart($column, $length, $descending);
         } while ($group->take(','));
         $group->finish();
         // 列表后的 USING 优先于列表前的声明。
@@ -171,7 +175,7 @@ final class IndexParser
         if ($kind === IndexType::BTREE && $algorithm !== null) {
             $kind = $algorithm;
         }
-        return new IndexDefinition($name, $columns, $unique, $prefixes, $kind, $algorithm !== null);
+        return new IndexDefinition($name, $parts, $unique, $kind, $algorithm !== null);
     }
 
     public static function options(TokenStream $s): ?IndexType

@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Schema\Builder;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Index;
+use EasySwoole\MysqlCdc\Schema\IndexPart;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
@@ -33,10 +34,8 @@ final class IndexResolver
                 if ($operation->optional && $subject->name !== null && $this->hasIndex($subject->name)) {
                     return;
                 }
-                $prefixes = $subject->kind === IndexType::SPATIAL
-                    ? array_fill(0, count($subject->columns), 32) : $subject->prefixes;
                 $this->addIndex($subject->name, new Index(
-                    $subject->unique, $subject->columns, $prefixes,
+                    $subject->unique, $subject->parts,
                     kind: $subject->kind, explicitAlgorithm: $subject->explicitAlgorithm,
                 ));
                 return;
@@ -49,7 +48,7 @@ final class IndexResolver
                 $this->renameIndex($operation->originalName, $subject);
                 return;
             case Op::ADD_FOREIGN_KEY:
-                $this->foreignKey($subject->name, $subject->columns);
+                $this->foreignKeys[] = $subject;
                 return;
             case Op::DROP_CONSTRAINT:
                 if ($this->hasIndex($subject)) {
@@ -100,7 +99,7 @@ final class IndexResolver
     private function install(?string $name, Index $index, bool $implicit = false): void
     {
         if ($name === null) {
-            $name = $base = $index->columns[0] ?? 'functional_index';
+            $name = $base = $index->parts[0]->column ?? 'functional_index';
             for ($i = 2; $this->hasIndex($name); ++$i) {
                 $name = $base . '_' . $i;
             }
@@ -121,20 +120,15 @@ final class IndexResolver
             $explicit = false;
         }
         $this->indexes[$name] = new Index(
-            $index->unique, $index->columns, $index->prefixes, kind: $kind,
+            $index->unique, $index->parts, kind: $kind,
             name: $name, implicit: $implicit, explicitAlgorithm: $explicit,
         );
-    }
-
-    private function foreignKey(?string $name, array $columns): void
-    {
-        $this->foreignKeys[] = [$name, $columns];
     }
 
     private function covered(array $columns, ?string $exclude = null): bool
     {
         foreach ($this->indexes as $key => $index) {
-            if ((string) $key !== $exclude && $index->covers($columns)) {
+            if ((string) $key !== $exclude && $index->canSupportForeignKey($columns)) {
                 return true;
             }
         }
@@ -156,13 +150,14 @@ final class IndexResolver
         foreach ($this->additions as [$name, $index]) {
             $this->install($name, IndexBinder::bind($index, $final));
         }
-        foreach ($this->foreignKeys as [$name, $columns]) {
-            if (!$this->covered($columns)) {
-                $this->install($name, IndexBinder::bind(new Index(false, $columns), $final), true);
+        foreach ($this->foreignKeys as $foreignKey) {
+            if (!$this->covered($foreignKey->columns)) {
+                $parts = array_map(static fn(string $name) => new IndexPart($name), $foreignKey->columns);
+                $this->install($foreignKey->implicitIndexName(), IndexBinder::bind(new Index(false, $parts), $final), true);
             }
         }
         foreach ($this->indexes as $key => $index) {
-            if ($index->implicit && $this->covered($index->columns, (string) $key)) {
+            if ($index->implicit && $this->covered($index->columns(), (string) $key)) {
                 $this->dropIndex((string) $key);
             }
         }
@@ -176,11 +171,11 @@ final class IndexResolver
             return 'PRIMARY';
         }
         foreach ($this->indexes as $key => $index) {
-            if (!$index->unique || $index->prefixes) {
+            if (!$index->unique) {
                 continue;
             }
-            foreach ($index->columns as $name) {
-                if ($name === null || $columns[IdentifierCase::lower($name)]->nullable) {
+            foreach ($index->parts as $part) {
+                if (!$part->isFullColumn() || $columns[IdentifierCase::lower($part->column)]->nullable) {
                     continue 2;
                 }
             }
@@ -194,7 +189,8 @@ final class IndexResolver
         $primary = $this->displayPrimary($columns);
         $keys = $firstUnique = [];
         foreach ($this->indexes as $key => $index) {
-            foreach ($index->columns as $i => $name) {
+            foreach ($index->parts as $i => $part) {
+                $name = $part->column;
                 if ($name === null) {
                     continue;
                 }
@@ -203,7 +199,7 @@ final class IndexResolver
                 } elseif ($i === 0 && ($keys[$name] ?? '') !== 'PRI') {
                     if ($index->unique && !isset($firstUnique[$name])) {
                         $firstUnique[$name] = true;
-                        $keys[$name] = count($index->columns) === 1 ? 'UNI' : 'MUL';
+                        $keys[$name] = count($index->parts) === 1 ? 'UNI' : 'MUL';
                     }
                     $keys[$name] ??= 'MUL';
                 }

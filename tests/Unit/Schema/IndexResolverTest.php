@@ -18,6 +18,50 @@ final class IndexResolverTest extends TestCase
 {
     use ReplaysDdl;
 
+    #[TestWith(['KEY ab (a DESC,b)', true])]
+    #[TestWith(['UNIQUE KEY ab (a DESC,b)', true])]
+    #[TestWith(['PRIMARY KEY (a DESC,b)', true])]
+    #[TestWith(['KEY ab (a,b DESC)', false])]
+    public function testForeignKeyCoverageOnlyChecksLeadingParts(string $key, bool $keep): void
+    {
+        $schema = $this->replayWithReload([
+            'CREATE TABLE p (id INT PRIMARY KEY)',
+            'CREATE TABLE t (a INT,b INT,CONSTRAINT fk FOREIGN KEY ix(a) REFERENCES p(id))',
+            "ALTER TABLE t ADD {$key}",
+            'ALTER TABLE t ADD c INT',
+        ]);
+        $table = $schema->getTable('test', 't');
+        self::assertSame($keep ? ['fk'] : [], $table->implicitIndexes);
+        $index = $table->indexes()['ab'] ?? $table->indexes()['PRIMARY'];
+        self::assertSame(!$keep, $index->canSupportForeignKey(['a']));
+        self::assertFalse($index->canSupportForeignKey(['a', 'b']));
+        self::assertFalse($index->isImplicitCandidate());
+    }
+
+    public function testForeignKeyNamesAreIndependentFromCoveringIndexes(): void
+    {
+        $schema = $this->replayWithReload([
+            'CREATE TABLE p (id INT PRIMARY KEY)',
+            'CREATE TABLE t (a INT,b INT,c INT,d INT, KEY kd(d), CONSTRAINT fk FOREIGN KEY ix(a) REFERENCES p(id),
+                FOREIGN KEY ib(b) REFERENCES p(id), FOREIGN KEY (c) REFERENCES p(id))',
+            'ALTER TABLE t ADD CONSTRAINT covered FOREIGN KEY other(d) REFERENCES p(id)',
+        ]);
+        self::assertSame(['fk', 'ib', 'c'], $schema->getTable('test', 't')->implicitIndexes);
+        $schema->apply('test', 'ALTER TABLE t RENAME INDEX fk TO changed');
+        self::assertSame(['kd', 'changed', 'ib', 'c'], array_keys($schema->getTable('test', 't')->indexes()));
+    }
+
+    public function testDirectionFollowsMembersAcrossReload(): void
+    {
+        $schema = $this->replayWithReload([
+            'CREATE TABLE t (a INT,b VARCHAR(16),c INT,KEY ix(a,b(5) DESC,c ASC), KEY fx ((c+1) DESC))',
+            'ALTER TABLE t DROP a, RENAME COLUMN b TO code',
+        ]);
+        $indexes = $schema->getTable('test', 't')->getIndexes();
+        self::assertSame(['unique' => false, 'columns' => ['code', 'c'], 'prefixes' => [5], 'descending' => [true]], $indexes['ix']);
+        self::assertSame(['unique' => false, 'columns' => [null], 'descending' => [true]], $indexes['fx']);
+    }
+
     public function testIndexesBindAfterFinalColumnOrder(): void
     {
         foreach ([' FIRST' => 'a', '' => 'x'] as $move => $primary) {
@@ -28,7 +72,7 @@ final class IndexResolverTest extends TestCase
             $t = $schema->getTable('test', 't');
             self::assertSame([$primary], $t->getPrimaryKey());
             self::assertSame('NO', $t->getColumn($primary)['IS_NULLABLE']);
-            self::assertSame(['x'], $t->indexes()['new_x']->columns);
+            self::assertSame(['x'], $t->indexes()['new_x']->columns());
         }
         $schema = $this->replayWithReload([
             'CREATE TABLE t (id SERIAL PRIMARY KEY, a INT, KEY b(a), b INT UNIQUE)',
@@ -78,8 +122,8 @@ final class IndexResolverTest extends TestCase
         $schema->apply('db', "CREATE TABLE t (a ENUM('a','b'), b SET('a','b') CHARSET latin1, KEY a(a), KEY b(b))");
         $schema->apply('db', 'ALTER TABLE t DROP a, ADD a VARCHAR(64), DROP b, ADD b VARCHAR(64)');
         $indexes = $schema->getTable('db', 't')->indexes();
-        self::assertSame([], $indexes['a']->prefixes);
-        self::assertSame([1], $indexes['b']->prefixes);
+        self::assertSame([], $indexes['a']->toArray()['prefixes'] ?? []);
+        self::assertSame([1], $indexes['b']->toArray()['prefixes'] ?? []);
     }
 
     public function testOnlyImplicitForeignKeyIndexIsReplacedByCoveringIndex(): void
@@ -91,14 +135,14 @@ final class IndexResolverTest extends TestCase
         ]);
         $before = $schema->getTable('test', 'child');
         self::assertSame(['fk_a'], $before->implicitIndexes);
-        self::assertSame(['a'], $before->indexes()['fk_a']->columns);
+        self::assertSame(['a'], $before->indexes()['fk_a']->columns());
         self::assertFalse($before->indexes()['keep_b']->implicit);
 
         $schema->apply('test', 'ALTER TABLE child ADD KEY ab (a,b), ADD KEY ba (b,a)');
         $after = $schema->getTable('test', 'child');
         self::assertSame([], $after->implicitIndexes);
         self::assertSame(['keep_b', 'ab', 'ba'], array_keys($after->indexes()));
-        self::assertSame(['b'], $after->indexes()['keep_b']->columns);
+        self::assertSame(['b'], $after->indexes()['keep_b']->columns());
     }
 
     #[TestWith(['RENAME INDEX k TO k2', 'k2'])]
@@ -161,10 +205,10 @@ final class IndexResolverTest extends TestCase
             'ALTER TABLE t DROP id, RENAME INDEX ix TO ix_code',
         ]);
         $index = $schema->getTable('test', 't')->indexes()['ix_code'];
-        self::assertSame(['code'], $index->columns);
-        self::assertSame([5], $index->prefixes);
+        self::assertSame(['code'], $index->columns());
+        self::assertSame([5], $index->toArray()['prefixes'] ?? []);
         $schema->apply('test', 'ALTER TABLE t MODIFY code VARCHAR(5)');
-        self::assertSame([], $schema->getTable('test', 't')->indexes()['ix_code']->prefixes);
+        self::assertSame([], $schema->getTable('test', 't')->indexes()['ix_code']->toArray()['prefixes'] ?? []);
     }
 
     public function testOriginalKeyLengthsIncludeFractionalAndPackedBytes(): void

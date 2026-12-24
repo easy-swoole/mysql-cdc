@@ -116,7 +116,7 @@ final class SchemaMysqlTest extends MySqlTestCase
             self::assertSame(self::canonicalSchema($row), self::canonicalSchema(SnapshotCodec::decodeColumn($row)->toArray()), $ddl);
             $columns[$name][] = $row;
         }
-        foreach ($sql->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART
+        foreach ($sql->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, COLLATION
                 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
                 ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX') as $row) {
             $table = $row['TABLE_NAME'];
@@ -125,6 +125,9 @@ final class SchemaMysqlTest extends MySqlTestCase
             $tables[$table]['indexes'][$key]['columns'][] = $row['COLUMN_NAME'];
             if ($row['INDEX_TYPE'] !== 'BTREE') {
                 $tables[$table]['indexes'][$key]['type'] = $row['INDEX_TYPE'];
+            }
+            if ($row['COLLATION'] === 'D') {
+                $tables[$table]['indexes'][$key]['descending'][$row['SEQ_IN_INDEX'] - 1] = true;
             }
             if ($row['SUB_PART'] !== null) {
                 $tables[$table]['indexes'][$key]['prefixes'][$row['SEQ_IN_INDEX'] - 1] = (int) $row['SUB_PART'];

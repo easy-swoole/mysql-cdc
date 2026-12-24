@@ -20,7 +20,9 @@ use EasySwoole\Mysqli\Protocol\Connection;
 /** @internal 在同一实例固定起点，采集结构、验证窗口并重建起始集合。 */
 final class SnapshotBuilder
 {
-    private const SNAPSHOT_SESSION = "SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''";
+    // 主连接和并行采集会话必须看到相同的物理列，8.0.30 起显式显示生成的不可见主键。
+    private const SNAPSHOT_SESSION = "SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''"
+        . " /*!80030 , SESSION show_gipk_in_create_table_and_information_schema = ON */";
 
     public static function capture(
         Connection $connection, array $source, Config $config, ?TransportFailure $transport = null,

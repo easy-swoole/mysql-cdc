@@ -52,11 +52,11 @@ final class TablePlan
                 continue;
             }
             $key = [];
-            foreach ($index->columns as $i => $field) {
-                if ($field === null || isset($index->prefixes[$i])) {
+            foreach ($index->parts as $part) {
+                if (!$part->isFullColumn()) {
                     continue 2;
                 }
-                $column = $columns[IdentifierCase::lower($field)] ?? null;
+                $column = $columns[IdentifierCase::lower($part->column)] ?? null;
                 if ($column === null || $column->nullable) {
                     continue 2;
                 }

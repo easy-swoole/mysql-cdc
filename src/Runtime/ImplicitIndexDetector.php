@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use Closure;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Schema\Index;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use Throwable;
 
@@ -15,22 +16,18 @@ final class ImplicitIndexDetector
     private const INDEX_LIMIT = 64;
     private const COMPRESSED_TEMP_TABLE = 3500;
 
-    /** 采集与刷新共用候选范围，表达式所在列在字典中为 null。 */
-    public static function isCandidate(array $index): bool
-    {
-        return !$index['unique'] && ($index['type'] ?? 'BTREE') === 'BTREE'
-            && empty($index['prefixes']) && !in_array(null, $index['columns'], true);
-    }
-
-    /** @return list<string> 按原表索引顺序返回，列序相同的多个索引共用一个探测键。 */
+    /**
+     * @param array<string,Index> $indexes
+     * @return list<string> 按原表索引顺序返回，列序相同的多个索引共用一个探测键。
+     */
     public static function detect(Closure $query, string $table, array $indexes): array
     {
         $groups = [];
         foreach ($indexes as $name => $index) {
-            if (!self::isCandidate($index)) {
+            if (!$index->isImplicitCandidate()) {
                 continue;
             }
-            $columns = implode(',', array_map(self::quote(...), $index['columns']));
+            $columns = implode(',', array_map(self::quote(...), $index->columns()));
             $groups[$columns][] = $name;
         }
         if (!$groups) {
@@ -65,7 +62,7 @@ final class ImplicitIndexDetector
         foreach ($batch as $columns => $names) {
             $name = $prefix . '_' . count($add);
             $add[] = 'ADD UNIQUE INDEX ' . self::quote($name) . " ({$columns})";
-            $probes[$name] = ['unique' => true, 'columns' => $indexes[$names[0]]['columns']];
+            $probes[$name] = new Index(true, $indexes[$names[0]]->parts);
             foreach ($names as $original) {
                 $candidates[$original] = true;
             }
@@ -133,12 +130,13 @@ final class ImplicitIndexDetector
             $name = $row['Key_name'];
             $index = $expected[$name] ?? null;
             $offset = $seen[$name] ?? 0;
-            if (!$index || (int) $row['Seq_in_index'] !== $offset + 1
-                || !array_key_exists($offset, $index['columns'])
-                || $row['Column_name'] !== $index['columns'][$offset]
-                || (bool) $row['Non_unique'] === $index['unique']
-                || $row['Index_type'] !== ($index['type'] ?? 'BTREE')
-                || ($row['Sub_part'] === null ? null : (int) $row['Sub_part']) !== ($index['prefixes'][$offset] ?? null)) {
+            $part = $index->parts[$offset] ?? null;
+            if (!$part || (int) $row['Seq_in_index'] !== $offset + 1
+                || $row['Column_name'] !== $part->column
+                || (bool) $row['Non_unique'] === $index->unique
+                || $row['Index_type'] !== $index->kind->name
+                || ($row['Collation'] === 'D') !== $part->descending
+                || ($row['Sub_part'] === null ? null : (int) $row['Sub_part']) !== $part->prefixLength) {
                 throw new BootstrapException("表 {$table} 的临时索引定义不一致：{$name}");
             }
             $seen[$name] = $offset + 1;
@@ -147,7 +145,7 @@ final class ImplicitIndexDetector
         foreach ($expected as $name => $index) {
             if (!isset($seen[$name]) && isset($removable[$name])) {
                 $removed[$name] = true;
-            } elseif (($seen[$name] ?? 0) !== count($index['columns'])) {
+            } elseif (($seen[$name] ?? 0) !== count($index->parts)) {
                 throw new BootstrapException("表 {$table} 的临时索引缺失或不完整：{$name}");
             }
         }

@@ -11,7 +11,7 @@ final class AlterOperation
 {
     public function __construct(
         public readonly AlterOperationType $type,
-        public readonly ColumnDefinition|IndexDefinition|TableName|CharsetOption|string $subject,
+        public readonly ColumnDefinition|IndexDefinition|ForeignKeyDefinition|TableName|CharsetOption|string $subject,
         public readonly ?string $originalName = null,
         public readonly bool $optional = false,
         public readonly ?bool $flag = null,

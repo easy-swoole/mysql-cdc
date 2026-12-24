@@ -93,6 +93,22 @@ final class SqlTest extends SubscriptionTestCase
         return Event::dml($type, 'test', 't', $schema->getTable('test', 't'), $before, $after, 123, 'source');
     }
 
+    #[TestWith([53, '`s?`'])]
+    #[TestWith([54, 'CAST(`s?` AS UNSIGNED)'])]
+    #[TestWith([64, 'CAST(`s?` AS UNSIGNED)'])]
+    public function testSetLocatorUsesDeclaredWidth(int $width, string $expression): void
+    {
+        $members = implode(',', array_map(static fn($i) => "'m{$i}'", range(1, $width)));
+        $event = $this->row("tenant INT, `s?` SET({$members}), PRIMARY KEY (tenant, `s?`)",
+            ['tenant' => 4, 's?' => 'm1'], ['tenant' => 4, 's?' => 'm2']);
+        $sql = $event->toSql();
+        self::assertSame(['2', 4, '1'], $sql->parameters);
+        $cast = $width === 64 ? "CAST(CAST('%s' AS DECIMAL(20,0)) AS UNSIGNED)" : "CAST('%s' AS UNSIGNED)";
+        self::assertSame(sprintf("UPDATE `test`.`t` SET `s?` = {$cast} WHERE `tenant` = 4 AND {$expression} = {$cast}", 2, 1),
+            $sql->toPlainText());
+        self::assertSame(['1', 4, '2'], $this->tx($event)->toBackEvents()[0]->toSql()->parameters);
+    }
+
     private function tx(Event ...$events): Transaction
     {
         return new Transaction(new TransactionMetadata(null, 1, 1, 'uuid', 'file', 4, 100, 123), $events, []);

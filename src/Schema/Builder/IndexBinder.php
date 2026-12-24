@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Schema\DecimalStorage;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Index;
+use EasySwoole\MysqlCdc\Schema\IndexPart;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 
@@ -22,10 +23,11 @@ final class IndexBinder
      */
     public static function bind(Index $index, array $targets, array $replaced = []): ?Index
     {
-        $members = $prefixes = [];
-        foreach ($index->columns as $i => $name) {
+        $members = [];
+        foreach ($index->parts as $part) {
+            $name = $part->column;
             if ($name === null) {
-                $members[] = null;
+                $members[] = $part;
                 continue;
             }
             $key = IdentifierCase::lower($name);
@@ -36,14 +38,12 @@ final class IndexBinder
             if ($column === null) {
                 continue;
             }
-            $length = self::prefixLength($index->kind, $column, $index->prefixes[$i] ?? null, $replaced[$key] ?? null);
-            if ($length !== null) {
-                $prefixes[count($members)] = $length;
-            }
-            $members[] = $column->name;
+            $length = self::prefixLength($index->kind, $column, $part->prefixLength, $replaced[$key] ?? null);
+            $members[] = $length === $part->prefixLength && $column->name === $name
+                ? $part : new IndexPart($column->name, $length, $part->descending);
         }
         return $members ? new Index(
-            $index->unique, $members, $prefixes, $index->kind, $index->name, $index->implicit, $index->explicitAlgorithm,
+            $index->unique, $members, $index->kind, $index->name, $index->implicit, $index->explicitAlgorithm,
         ) : null;
     }
 
@@ -54,7 +54,8 @@ final class IndexBinder
             return null;
         }
         if ($base->isSpatial()) {
-            return $length;
+            // SPATIAL 和 USING RTREE 在算法解析完成后统一映射到字典中的空间键长度。
+            return $kind === IndexType::SPATIAL ? 32 : $length;
         }
         $bounded = $base->isStringWithLength();
         if (!$bounded && !$base->isBlobOrText()) {

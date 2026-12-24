@@ -193,7 +193,7 @@ final class XaTest extends MySqlTestCase
                 $this->nextTransaction();
                 $this->nextTransaction();
                 $schema = SchemaRepository::fromCheckpoint($this->cdc->getCheckpoint());
-                self::assertSame(['b'], $schema->getTable('cdc_test', $table)->indexes()[$table]->columns);
+                self::assertSame(['b'], $schema->getTable('cdc_test', $table)->indexes()[$table]->columns());
                 $this->resolve($this->a, true);
                 self::assertSame(1, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
                 self::assertSame([], $this->cdc->getPendingXaTransactions());
@@ -275,6 +275,29 @@ final class XaTest extends MySqlTestCase
             self::assertSame(['id'], $row->getPrimaryKey());
             self::assertStringContainsString("INSERT INTO {$this->table}", $row->getSql());
             self::assertSame([], $this->savedIds());
+        });
+    }
+
+    public function testPreparedDescendingIndexSurvivesRestart(): void
+    {
+        $this->runXa(function (): void {
+            $this->config->setTransactionBufferBytes(1);
+            $this->sql->query("ALTER TABLE {$this->table} ADD INDEX iv(v(5) DESC,id)");
+            $this->cdc = new MysqlCdc($this->config);
+            $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2,NULL)");
+            self::assertFalse($this->nextTransaction()->isXa());
+            $this->cdc = new MysqlCdc($this->config);
+            $this->resolve($this->a, true);
+            $tx = $this->nextTransaction();
+            self::assertTrue($tx->isXa());
+            self::assertTrue($tx->getEvents()->isFileBacked());
+            $index = $tx->getEvents()[0]->getSchema()->indexes()['iv'];
+            self::assertSame(['v', 'id'], $index->columns());
+            self::assertSame(5, $index->parts[0]->prefixLength);
+            self::assertTrue($index->parts[0]->descending);
+            self::assertFalse($index->parts[1]->descending);
         });
     }
 

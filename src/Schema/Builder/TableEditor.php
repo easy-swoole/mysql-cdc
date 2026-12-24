@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum;
 use EasySwoole\MysqlCdc\Schema\Index;
+use EasySwoole\MysqlCdc\Schema\IndexPart;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
@@ -150,10 +151,10 @@ final class TableEditor
             $this->moves[] = [$slot, $definition->after];
         }
         if ($definition->primary) {
-            $this->indexes->addIndex('PRIMARY', new Index(true, [$column->name]));
+            $this->indexes->addIndex('PRIMARY', new Index(true, [new IndexPart($column->name)]));
         }
         if ($definition->unique) {
-            $this->indexes->addIndex(null, new Index(true, [$column->name]));
+            $this->indexes->addIndex(null, new Index(true, [new IndexPart($column->name)]));
         }
     }
 

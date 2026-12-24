@@ -2,7 +2,7 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-> **开发版使用 v9 断点和 v5 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v9 验证记录](#v9-results)。
+> **开发版使用 v10 断点和 v6 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v10 验证记录](#key-part-results)。
 
 [三阶段实现](#roadmap) · [支持范围](#scope) · [启动与清空](#startup) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [GTID Set 与主备切换](#failover) · [切换验收](#failover-cases) · [表匹配和扩展事件](#extended) · [兼容性验证入口](#compatibility-cli) · [SQLite 空间回收](#vacuum) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [事务时间与指标](#metrics) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
 
@@ -504,7 +504,7 @@ $config->setTransactionBufferBytes(8 * 1024 * 1024);
 - XA 的交付范围在准备时确定。过滤后零行仍持久化准备记录。重启变更规则后旧分支按准备时的结果交付，即使该表已被排除。不会补回以前未收集的行。新规则从实际重读的断点生效，可能改变未落盘批次的重放结果。
 - `tempDir` 留空或默认使用 `sys_get_temp_dir()`，使用已存在的本地可写目录。`transactionBufferBytes` 为正整数，默认 8 MiB，按事件估算开销决定何时转入临时文件。它与两个硬限制独立，不能限制单包、单行、单块、结构或应用持有对象的峰值。临时文件只在溢出时创建，读写失败抛 `TransactionBufferException`，不重连、不确认失败事务。文件由事件集合持有，释放最后引用后回收，不能用于恢复。
 - 业务始终按完整事务同步回调。`getEvents()` 和 `toBackEvents()` 返回只读 `EventCollection`，支持重复 foreach、count、从 0 开始的下标读取。文件集合推荐顺序遍历。连续递增或递减的下标访问按块推进，任意跳读最坏仍需扫描整个集合。`hasEvents()` 和 `getEventCount()` 无需解码。需要 PHP 数组时显式 `iterator_to_array($events)`，其内存由调用方承担。
-- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点使用 v9，XA 使用 v5，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
+- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点使用 v10，XA 使用 v6，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
 - 同一语句跨表、跨行块复用一次来源 SQL，独立语句即使文本相同也分别计入缓存。未记录 ROWS_QUERY 时行事件 getSql() 为 null。确认后由用户保留的集合仍可访问。[语句和文件生命周期](#lifecycle-cases)覆盖过滤、逆向读取及 XA 恢复。
 - 普通事务的临时文件块和 SQLite 中的 XA 事件块均不压缩，不提供分块压缩开关。保留块校验和 XA 分支完整性校验。MySQL 网络协议压缩独立配置。
 - 调用方负责临时目录和 SQLite 所在磁盘的容量规划、待决分支等待时长统计与告警。组件不按超时删除分支。空间耗尽时报告写入错误，保留最后成功提交的断点。资源占用与满盘恢复按 [V02 至 V04](#capacity) 验收。
@@ -759,6 +759,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S330 至 S342](#key-parts) | [定位、索引成员和 GIPK 验证](#key-part-results) | [设计与边界](design.md#key-parts) |
 | [S322 至 S329](#index-lifecycle) | [索引演进与分权验证](#index-lifecycle-results) | [索引来源与分权](design.md#index-lifecycle) |
 | [S317 至 S321](#probe-privileges) | [压缩表验证](#compressed-probe-results) | [压缩表探测](design.md#compressed-probe) |
 | [S310 至 S316](#index-probe-cases) | [临时表探测验证](#index-probe-results) | [采集阶段探测](design.md#index-probe) |
@@ -1134,7 +1135,7 @@ INSERT INTO bits VALUES (1,1,3);
 
 - JSON DOUBLE 必须生成合法数字，读回后与解码出的双精度数逐位一致。`1.0`、`-0.0` 保留浮点形式，JSON 整数和定点数沿用原有表示。非有限值停止解码。
 - 普通事务与两阶段 XA 对相同 FLOAT、DOUBLE 镜像给出相同的 PHP float。按 IEEE 754 字节比较正负零、极小值和高精度小数。仅要求保留源端实际存入的精度。前后镜像分别校验，SQL NULL 及缺列保持原样。
-- XA 载荷使用当前格式 v5。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
+- XA 载荷使用当前格式 v6。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
 
 #### S48　字段宽度与位图边界
 
@@ -2046,7 +2047,7 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 
 ### 访问成本、消费模式与模块分工 · S219 至 S226
 
-设计见[第 12 节](design.md#access-design)。公开订阅接口、事务语义和 SQLite v9 保持不变。XA 载荷版本见[缓存契约](#buffers)。
+设计见[第 12 节](design.md#access-design)。公开订阅接口、事务语义和 SQLite 确认时机保持不变。XA 载荷版本见[缓存契约](#buffers)。
 
 #### S219　连续下标读取
 
@@ -2238,7 +2239,7 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 
 ### S302 至 S309　字段保真、结构一致性与 SQL 生成
 
-[实现设计](design.md#member-and-layout)。开发期 XA 载荷升至 v5，断点仍为 v9。三批按下列顺序验收。
+[实现设计](design.md#member-and-layout)。格式见[缓存契约](#buffers)。三批按下列顺序验收。
 
 | 场景 | 输入与预期 |
 |---|---|
@@ -2267,7 +2268,7 @@ $checkpoint = $cdc->initialize();
 
 | 场景 | 输入与验收 |
 |---|---|
-| S310 开关和权限 | 关闭时临时表 SQL 为零。开启后仅有主键、唯一键、前缀、表达式、HASH、FULLTEXT 或 SPATIAL 索引时也不建临时表。有候选而账号缺少 CREATE TEMPORARY TABLES 时明确失败。 |
+| S310 开关和权限 | 关闭时临时表 SQL 为零。开启后仅有主键、唯一键、前缀、降序、表达式、HASH、FULLTEXT 或 SPATIAL 索引时也不建临时表。有候选而账号缺少 CREATE TEMPORARY TABLES 时明确失败。 |
 | S311 同名与残留 | 复用 S309。开启后首次采集的隐式清单依次为 [k]、[]、[k]、[k]。重开 SQLite 后新增 ab(a,b)，仅显式组保留 k，其余均只剩 ab。关闭时的限制仍见 S309。 |
 | S312 多候选 | 同表含隐式 x、隐式 (z,y) 及显式 w。通常只建一张空临时表，一次 ALTER 添加三个唯一索引。仅前两项进入 implicitIndexes。相同有序列组合并探测，保留每个原索引名。库表列使用字典拼写，覆盖反引号、数字名。 |
 | S313 资源限制 | 按每张副本最多 64 个索引保守分批，每批从原表重新 LIKE。若无空位或最终无法建表、加键、读取或清理，则停止。压缩表遇到 3500 按 [S317 至 S321](#probe-privileges) 处理。 |
@@ -2308,9 +2309,9 @@ $checkpoint = $cdc->initialize();
 |---|---|
 | S322 索引改名 | 分别执行 RENAME INDEX k TO k2、RENAME KEY k TO K 和 RENAME INDEX k TO k。改名后 implicitIndexes 为空。重开 SQLite 再加 ab，保留改名后的键和 ab，随后 DROP 已改名的键成功。 |
 | S323 同一 ALTER | 改名为 k2 与新增 ab 放在同一条 ALTER，交换两子句顺序均保留 k2 和 ab。改名后再改回 k 也保留 k。仅改表名、列名或切换可见性则保留原来源，加 ab 后只剩 ab。 |
-| S324 来源丢失 | 旧结构仍有隐式 k，关闭探测调用 syncSchema。新快照任一表存在未探测的完整普通 BTREE 候选时抛 BootstrapException，提示开启探测。位点、GTID 集合、结构及待决 XA 保持原样。 |
+| S324 来源丢失 | 旧结构仍有隐式 k，关闭探测调用 syncSchema。新快照任一表存在未探测的完整升序普通 BTREE 候选时抛 BootstrapException，提示开启探测。位点、GTID 集合、结构及待决 XA 保持原样。 |
 | S325 全库判断 | 旧表改名，或旧表删除但另一张表有普通候选，仍按 S324 拒绝。即使旧索引已被同名显式键替换，SHOW CREATE 也可能相同，不能自动继承。开启探测重新采集后以探测结果为准。 |
-| S326 允许刷新 | 旧结构没有已知隐式键，或新库没有候选，或已成功探测，允许发布。仅主键、唯一、前缀、表达式、HASH、FULLTEXT、SPATIAL 不算候选。无此保护的首次建点和 reset 仍按本次配置采集。 |
+| S326 允许刷新 | 旧结构没有已知隐式键，或新库没有候选，或已成功探测，允许发布。仅主键、唯一、前缀、降序、表达式、HASH、FULLTEXT、SPATIAL 不算候选。无此保护的首次建点和 reset 仍按本次配置采集。 |
 | S327 拒绝后恢复 | 关闭探测的刷新被拒后，正常 RESUME，收到新增 ab 后只剩 ab，随后 ADD KEY k(b) 成功。待决 XA 仍可按原准备段提交。 |
 | S328 独立账号 | 初始化账号开启探测并建点。仅有两项复制权限的消费账号以 RESUME 打开同一 SQLite，消费已有压缩表的覆盖索引、新建压缩表的外键 DDL 和 INSERT，列名和索引集合与 MySQL 一致。文件和 GTID 模式分别验证。 |
 | S329 缺失与重连 | 无断点的 RESUME 报 NOT_FOUND，不采集、不建点。已有断点时中断复制连接，返回 RETRY 后复用已确认结构和位点，后续事务正常交付，消费账号无需采集权限。 |
@@ -2332,9 +2333,60 @@ $initialConfig->setDetectImplicitIndexes(true);
     ->subscribe(StartupMode::RESUME);
 ```
 
+<a id="key-parts"></a>
+
+### S330 至 S342　精确定位、索引成员与生成的不可见主键
+
+[设计](design.md#key-parts)按以下三批验收。开发版断点 v10、XA 载荷 v6 保留每个索引成员的方向。旧格式缺少方向信息，拒绝读取，不自动重置。直接读取结构对象时，使用 `Index::columns()` 获取列名列表，使用 `Index::$parts` 获取成员及其 prefixLength、descending。`Table::getIndexes()` 仍输出紧凑数组。
+
+**第一批　SET 定位。** 按历史定义的成员数选择模板，赋值仍绑定无符号十进制掩码。分别用预处理和纯文本执行 UPDATE、DELETE 及逆向事件，比较完整行集。只核对受影响行数不足以发现误改。
+
+| 场景 | 输入与验收 |
+|---|---|
+| S330 53 个成员 | 相邻掩码 9007199254740990 和 9007199254740991 只命中后者，列侧不加 CAST。 |
+| S331 54 个成员 | 唯一键掩码 9007199254740992 和 9007199254740993 只命中后者。即使不可见唯一索引未被优化器采用，前一行保持原值。 |
+| S332 64 个成员 | 主键掩码 9223372036854775809 和 18446744073709551615 均可定位，保留相邻行。预处理与纯文本写回同值的 BIT(64)、BIGINT UNSIGNED 和 SET 均不截断、不报 1292。 |
+| S333 联合键 | (tenant, flags) 中相同掩码分属两个租户，只修改目标租户。逆向使用新键值。SET 定位双侧转换时参数顺序和占位符偏移仍正确。 |
+
+**第二批　索引与外键。** 以 InnoDB 子表外键 k(a) 为例。除另有说明，k 为自动生成的支持索引。
+
+| 场景 | 输入与验收 |
+|---|---|
+| S334 首列降序 | 普通、唯一、主键 (a DESC,b) 均保留 k。CREATE 和 ALTER 得到相同覆盖判断。 |
+| S335 尾部降序 | (a,b DESC) 可替代 k，但不能替代 (a,b) 的隐式索引。 |
+| S336 成员变化 | (a,b(5) DESC,c) 删除 a、改名 b 后，首成员仍为前缀 5 且降序，c 升序。函数成员保留位置与方向。 |
+| S337 外键命名 | CONSTRAINT fk FOREIGN KEY ix (a) 优先用 fk，只有 ix 时用 ix，匿名按列名派生。有覆盖键时不额外建键。后续按实际名称改名成功。 |
+| S338 结构恢复 | 快照、DDL、文件缓存及 SQLite 重开后的 XA 终态保留方向、前缀和成员顺序。恢复后无关 ALTER 不淘汰仍需的隐式键。 |
+| S339 探测 | 含降序成员的索引不作为隐式候选。与同列升序隐式键共存时只标记后者。临时副本方向变化则停止采集。刷新保护使用同一范围。 |
+
+**第三批　生成的不可见主键（GIPK）。** 在 MySQL 8.0.30 及以上的隔离测试实例中，写入会话开启自动生成，测试将全局 show_gipk_in_create_table_and_information_schema 设为 OFF。测试结束恢复原设置。
+
+| 场景 | 输入与验收 |
+|---|---|
+| S340 字典隐藏 | 初始化读到第一列 my_row_id、AUTO_INCREMENT、INVISIBLE 及 PRIMARY，业务列从 2 开始。服务端全局可见性保持关闭。 |
+| S341 并行采集 | 至少 32 张有索引的 GIPK 表触发并行采集，主连接和辅助连接得到相同结构，开启探测也可读取完整索引。 |
+| S342 刷新恢复 | reset、syncSchema 及 RESUME 后字段顺序一致，刷新不推进位点。INSERT 按实际列映射，UPDATE 可用 my_row_id 定位。 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="key-part-results"></a>
+
+### v10 定位、索引成员和 GIPK 验证
+
+[S330 至 S342](#key-parts)。PHP 8.5.11、PHPUnit 10.5.67。每个版本使用独立 Docker 主从实例。加载 zstd 0.19.1 运行 unit、integration、compatibility 三个套件，均无失败或跳过。
+
+| MySQL | binlog_row_metadata | 测试 | 断言 |
+|---|---|---:|---:|
+| 8.0.46 | MINIMAL | 4,898 | 69,757 |
+| 8.4.13 | FULL | 4,898 | 69,760 |
+
+- 不加载 zstd 单独运行 unit，3,175 个测试、18,869 个断言通过。
+- 实际执行预处理及纯文本 SQL，对照完整行集。原先 64 位掩码的逆向 INSERT 触发 1292，参数先转 DECIMAL(20,0) 后，两种路径均能恢复原值。
+- DDL 与字典逐步对照，含降序索引、外键命名、删除前导成员和函数索引。XA 使用 1 字节缓冲阈值，重开后确认从文件读取的历史索引仍保留降序和前缀。
+- 两版均以 32 张表验证隐藏 GIPK 的并行采集、刷新和恢复。另用仅有订阅库 SELECT 及两项复制权限的账号关闭探测后初始化，能读取 my_row_id 与 PRIMARY，服务端全局可见性仍为 OFF。测试恢复了原设置。未实测 8.0.30 以前的版本。
+- 本地内存对照使用 10,000 张合成表，每表 6 个 INT 列、1 个单列主键和 4 个双列普通索引。每表独立解码 JSON，保留输入快照和 SchemaRepository，以加载前后 `memory_get_usage()` 差值计。基线 228920e 为 166.22 MiB，本轮为 186.76 MiB，增加 20.54 MiB。该值仅描述此结构样本，不含业务事件和 SQLite 缓存。
 
 <a id="index-lifecycle-results"></a>
 

@@ -12,6 +12,9 @@ use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Type;
 /** @internal 业务字节以十六进制绑定，不依赖连接字符集和反斜线模式。 */
 final class ValueEncoder
 {
+    // 先指定精确参数类型，避免预处理把第 64 位为 1 的字符串按有符号整数截断。
+    private const UINT64 = 'CAST(CAST(? AS DECIMAL(20,0)) AS UNSIGNED)';
+
     /** @return array{string,int|float|string|null} 表达式仅含一个参数标记。 */
     public static function encode(Event $event, Column $column, int|float|string|null $value, bool $locator): array
     {
@@ -27,7 +30,9 @@ final class ValueEncoder
             $numbers = $locator ? $event->beforeMembers : $event->afterMembers;
             $number = $numbers[$column->name] ?? self::memberNumber($base, $type->members, $value);
             if ($number !== null && !($base === Type::ENUM && $number === 0)) {
-                return ['CAST(? AS UNSIGNED)', (string) $number];
+                $expression = $base === Type::SET && count($type->members) === 64
+                    ? self::UINT64 : 'CAST(? AS UNSIGNED)';
+                return [$expression, (string) $number];
             }
         } elseif ($type->isBinary()) {
             return ['UNHEX(?)', strtoupper(bin2hex($value))];
@@ -47,7 +52,7 @@ final class ValueEncoder
         } elseif ($base === Type::DECIMAL && preg_match('/^-?[0-9]+(?:\.[0-9]+)?$/D', $value)) {
             return ["CAST(? AS DECIMAL({$type->precision},{$type->scale}))", $value];
         } elseif (($base === Type::BIT || $base === Type::BIGINT) && preg_match('/^[0-9]+$/D', $value)) {
-            return ['CAST(? AS UNSIGNED)', $value];
+            return [self::UINT64, $value];
         } elseif ($type->isTemporal() && preg_match('/^[0-9 :.\-]+$/D', $value)) {
             return ['?', $value];
         }

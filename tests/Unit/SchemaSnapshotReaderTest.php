@@ -126,7 +126,7 @@ final class SchemaSnapshotReaderTest extends TestCase
             ], $names),
             str_contains($sql, '@@collation_database') => [['db_collation' => 'utf8mb4_bin']],
             str_contains($sql, 'information_schema.STATISTICS') => array_map(static fn($name) => [
-                'TABLE_NAME' => $name, 'NON_UNIQUE' => 0, 'SUB_PART' => null, 'INDEX_NAME' => 'PRIMARY',
+                'TABLE_NAME' => $name, 'NON_UNIQUE' => 0, 'COLLATION' => 'A', 'SUB_PART' => null, 'INDEX_NAME' => 'PRIMARY',
                 'INDEX_TYPE' => 'BTREE', 'COLUMN_NAME' => 'id', 'SEQ_IN_INDEX' => 1,
             ], $names),
             default => [['Create Table' => 'CREATE TABLE t (id INT NOT NULL, PRIMARY KEY (id) USING BTREE)']],
@@ -140,7 +140,7 @@ final class SchemaSnapshotReaderTest extends TestCase
             'COLUMN_TYPE' => 'int', 'IS_NULLABLE' => 'NO', 'COLUMN_KEY' => 'MUL',
             'CHARACTER_SET_NAME' => null, 'COLLATION_NAME' => null, 'EXTRA' => '', 'GENERATION_EXPRESSION' => '',
         ];
-        $index = ['TABLE_NAME' => 't`1', 'NON_UNIQUE' => 1, 'SUB_PART' => null];
+        $index = ['TABLE_NAME' => 't`1', 'NON_UNIQUE' => 1, 'COLLATION' => 'A', 'SUB_PART' => null];
         $z = ['INDEX_NAME' => 'z', 'INDEX_TYPE' => $algorithm] + $index;
         return new SchemaSnapshotReader(static fn(string $sql): array => match (true) {
             str_contains($sql, 'information_schema.COLUMNS') => [

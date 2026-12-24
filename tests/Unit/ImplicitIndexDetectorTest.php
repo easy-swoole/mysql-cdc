@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Runtime\ImplicitIndexDetector;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -16,10 +17,15 @@ final class ImplicitIndexDetectorTest extends TestCase
 {
     private const KEY = ['unique' => false, 'columns' => ['a']];
 
+    private static function detect(\Closure $query, string $table, array $indexes): array
+    {
+        return ImplicitIndexDetector::detect($query, $table, array_map(SnapshotCodec::decodeIndex(...), $indexes));
+    }
+
     private static function row(string $key, string $column = 'a', int $seq = 1, bool $unique = false): array
     {
         return ['Key_name' => $key, 'Column_name' => $column, 'Seq_in_index' => $seq, 'Non_unique' => (int) !$unique,
-            'Index_type' => 'BTREE', 'Sub_part' => null];
+            'Index_type' => 'BTREE', 'Collation' => 'A', 'Sub_part' => null];
     }
 
     private static function snapshot(array $tables): Checkpoint
@@ -56,12 +62,13 @@ final class ImplicitIndexDetectorTest extends TestCase
             'PRIMARY' => ['unique' => true] + self::KEY,
             'uq' => ['unique' => true] + self::KEY,
             'prefix' => ['prefixes' => [1]] + self::KEY,
+            'desc' => ['descending' => [true]] + self::KEY,
             'expr' => ['columns' => ['a', null]] + self::KEY,
             'hash' => ['type' => 'HASH'] + self::KEY,
             'text' => ['type' => 'FULLTEXT'] + self::KEY,
             'geo' => ['type' => 'SPATIAL'] + self::KEY,
         ];
-        self::assertSame([], ImplicitIndexDetector::detect(static fn() => self::fail(), 't', $indexes));
+        self::assertSame([], self::detect(static fn() => self::fail(), 't', $indexes));
         $old = self::snapshot(['t' => ['indexes' => ['k' => self::KEY], 'implicitIndexes' => ['k']]]);
         SchemaVerifier::verifyRefresh($old, self::snapshot(['t' => ['indexes' => $indexes]]), false);
         SchemaVerifier::verifyRefresh($old, self::snapshot([]), false);
@@ -85,7 +92,7 @@ final class ImplicitIndexDetectorTest extends TestCase
             }
             return true;
         };
-        $found = ImplicitIndexDetector::detect($query, 't`1', [
+        $found = self::detect($query, 't`1', [
             '0' => self::KEY, 'other' => self::KEY, 'keep' => ['unique' => false, 'columns' => ['a`b', '0']],
         ]);
         self::assertSame(['0'], $found);
@@ -122,7 +129,7 @@ final class ImplicitIndexDetectorTest extends TestCase
             }
             return true;
         };
-        self::assertSame(array_keys($indexes), ImplicitIndexDetector::detect($query, 't', $indexes));
+        self::assertSame(array_keys($indexes), self::detect($query, 't', $indexes));
         self::assertCount(2, array_unique($temps));
     }
 
@@ -130,7 +137,7 @@ final class ImplicitIndexDetectorTest extends TestCase
     {
         $this->expectException(BootstrapException::class);
         $this->expectExceptionMessage('索引名额');
-        ImplicitIndexDetector::detect(static fn() => self::fail(), 't', array_fill(0, 64, self::KEY));
+        self::detect(static fn() => self::fail(), 't', array_fill(0, 64, self::KEY));
     }
 
     public function testCompressedCopyRestoresModeBeforeInspectingAndAltering(): void
@@ -146,7 +153,7 @@ final class ImplicitIndexDetectorTest extends TestCase
                 default => true,
             };
         };
-        self::assertSame(['fk'], ImplicitIndexDetector::detect($query, 'orders', ['fk' => self::KEY]));
+        self::assertSame(['fk'], self::detect($query, 'orders', ['fk' => self::KEY]));
         $temp = explode(' ', $commands[0])[3];
         self::assertSame([
             "CREATE TEMPORARY TABLE {$temp} LIKE `orders`",
@@ -216,7 +223,7 @@ final class ImplicitIndexDetectorTest extends TestCase
             return true;
         };
         try {
-            ImplicitIndexDetector::detect($query, 'orders', ['k' => self::KEY]);
+            self::detect($query, 'orders', ['k' => self::KEY]);
             self::fail('探测异常必须上报');
         } catch (BootstrapException $error) {
             self::assertStringContainsString('orders', $error->getMessage());
@@ -230,6 +237,7 @@ final class ImplicitIndexDetectorTest extends TestCase
     #[TestWith(['alter', 4])]
     #[TestWith(['missing', 5])]
     #[TestWith(['truncated', 5])]
+    #[TestWith(['direction', 5])]
     #[TestWith(['unrelated', 5])]
     #[TestWith(['cleanup', 5])]
     public function testFailureNeverReturnsPartialResult(string $failure, int $count): void
@@ -255,6 +263,7 @@ final class ImplicitIndexDetectorTest extends TestCase
                 $probe = self::row($match[1], unique: true);
                 return match ($failure) {
                     'missing' => [$primary],
+                    'direction' => [$primary, ['Collation' => 'D'] + $probe],
                     'truncated' => [$primary, ['Sub_part' => 1] + $probe],
                     'unrelated' => [$probe],
                     default => [$primary, $probe],
@@ -263,7 +272,7 @@ final class ImplicitIndexDetectorTest extends TestCase
             return true;
         };
         try {
-            ImplicitIndexDetector::detect($query, 't', [
+            self::detect($query, 't', [
                 'PRIMARY' => ['unique' => true, 'columns' => ['id']], 'k' => self::KEY,
             ]);
             self::fail('探测失败不能返回部分结果');

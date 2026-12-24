@@ -84,7 +84,7 @@ final class DdlParserTest extends TestCase
         self::assertSame('nickname', $add->subject->after);
         self::assertSame('address', $drop->subject);
         self::assertTrue($index->subject->unique);
-        self::assertSame(['nickname'], $index->subject->columns);
+        self::assertSame('nickname', $index->subject->parts[0]->column);
     }
 
     public function testEquivalentSqlHasTheSameOperations(): void

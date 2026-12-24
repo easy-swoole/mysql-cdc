@@ -233,8 +233,8 @@ final class CheckpointStoreTest extends TestCase
         $replacement = $store->load();
         $db = new PDO('sqlite:' . $this->path);
         $schema = json_decode($db->query('SELECT schema_json FROM cdc_checkpoint')->fetchColumn(), true);
-        self::assertSame(9, $schema['version']);
-        $schema['version'] = 7;
+        self::assertSame(10, $schema['version']);
+        $schema['version'] = 9;
         $db->prepare('UPDATE cdc_checkpoint SET schema_json = ?')->execute([json_encode($schema, JSON_THROW_ON_ERROR)]);
         $db->exec("ALTER TABLE cdc_checkpoint ADD COLUMN history_digest TEXT DEFAULT 'legacy'");
         $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop']));

@@ -19,6 +19,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
+use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\TransactionLimits;
 
@@ -33,7 +34,7 @@ final class SchemaVerifier
         }
         foreach ($fresh->schemaMetadata['tables'] ?? [] as $table => $metadata) {
             foreach ($metadata['indexes'] as $name => $index) {
-                if (ImplicitIndexDetector::isCandidate($index)) {
+                if (SnapshotCodec::decodeIndex($index)->isImplicitCandidate()) {
                     throw new BootstrapException("旧断点含隐式索引，刷新时未探测候选索引 {$table}.{$name}，请开启 setDetectImplicitIndexes(true)");
                 }
             }

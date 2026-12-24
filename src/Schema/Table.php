@@ -75,6 +75,6 @@ final class Table
 
     public function getPrimaryKey(): array
     {
-        return $this->indexes()['PRIMARY']->columns ?? [];
+        return isset($this->indexes['PRIMARY']) ? $this->indexes['PRIMARY']->columns() : [];
     }
 }
