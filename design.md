@@ -1,6 +1,6 @@
 # MySQL CDC 设计说明
 
-**开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [断点合并](#checkpoint-tracker) · [重连](#reconnect) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3) · [表匹配、文件跳转与扩展事件](#extended-design) · [GTID Set 与主备切换](#failover)
+**开发草案**　[验收场景和设计边界](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [断点合并](#checkpoint-tracker) · [重连](#reconnect) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3) · [表匹配、文件跳转与扩展事件](#extended-design) · [GTID Set 与主备切换](#failover)
 
 > **断点格式 v11，待决 XA 载荷 v7。** 按[历史结构与主键契约](RFC.md#schema-contract)保存有序列和真实主键。开发阶段不迁移旧格式。[链式注册回调](RFC.md#subscription-callbacks)、单源续读和按 GTID 集合换源的边界不变。
 
@@ -88,7 +88,7 @@ Schema 不依赖复制连接、SQLite 或业务回调。存储层消费结构变
 [MysqlCdc](src/MysqlCdc.php) 在可能切换协程前标记实例占用。[SubscriptionLock](src/Storage/SubscriptionLock.php) 在规范化后的 SQLite 路径旁打开 `.lock` 文件，以非阻塞排他锁协调不同实例和本机进程。锁覆盖启动、消费、业务回调和确认。锁竞争抛出 `SubscriptionLockedException`。
 
 - 生成器从开始迭代到结束或释放期间持锁。进程退出且文件句柄全部关闭后可重新取得锁。残留的锁文件可以复用，运行中不能删除。
-- `getCheckpoint()` 和 `getPendingXaTransactions()` 可只读查询已落盘状态。分别调用时可能跨过一次提交。
+- `getCheckpointPosition()`、`getCheckpoint()` 和 `getPendingXaTransactions()` 可只读查询已落盘状态。分别调用时可能跨过一次提交。
 - 每个复制客户端使用独立的非零 `serverId`，且不能等于源端 ID。不同订阅用不同路径。该锁仅协调共享本地锁文件的消费者，不提供跨主机选主。
 
 ## 2. 启动和恢复
@@ -801,9 +801,9 @@ MySQL 的[参数标记](https://dev.mysql.com/doc/refman/8.4/en/prepare.html)只
 | CHAR、VARCHAR、TEXT | `CONVERT(UNHEX(?) USING cs)`，原列字节的十六进制 | cs 为历史列字符集，保留 latin1 等非 UTF-8 字节 |
 | JSON | `CAST(CONVERT(UNHEX(?) USING utf8mb4) AS JSON)`，JSON 文本的十六进制 | 以解码后的 JSON 逻辑值为准，不承诺恢复内部二进制布局及原生扩展类型 |
 | ENUM、SET | `CAST(? AS UNSIGNED)`，历史成员对应的序号或掩码十进制字符串 | 优先使用日志原始数值，缺少原值时只允许唯一还原 |
-| 空间列 | `ST_GeomFromWKB(UNHEX(?), 0)`，去掉 4 字节 SRID 后的 WKB 十六进制 | 首版仅接受 SRID 0，其他情况拒绝生成 |
+| 空间列 | `UNHEX(?)`，与二进制列共享编码，绑定完整的 4 字节 SRID 前缀和 WKB 十六进制 | 仅写值，禁止定位。由目标 MySQL 约束类型和 SRID，不拆头或重新解释坐标轴 |
 
-字符串参数只包含约定格式的数字、日期时间或十六进制字符。任意业务字节均先转十六进制，避免连接字符集或反斜线模式改变含义。对象中的参数是**实际绑定值**，例如二进制 `00FF` 对应四个 ASCII 字符 `'00FF'`。编码规则参考 MySQL 的[类型转换](https://dev.mysql.com/doc/refman/8.4/en/cast-functions.html)、[UNHEX](https://dev.mysql.com/doc/refman/8.4/en/string-functions.html)、[ENUM](https://dev.mysql.com/doc/refman/8.4/en/enum.html)、[SET](https://dev.mysql.com/doc/refman/8.4/en/set.html) 和 [WKB 构造函数](https://dev.mysql.com/doc/refman/8.4/en/gis-wkb-functions.html)。
+字符串参数只包含约定格式的数字、日期时间或十六进制字符。任意业务字节均先转十六进制，避免连接字符集或反斜线模式改变含义。对象中的参数是**实际绑定值**，例如二进制 `00FF` 对应四个 ASCII 字符 `'00FF'`。编码规则参考 MySQL 的[类型转换](https://dev.mysql.com/doc/refman/8.4/en/cast-functions.html)、[UNHEX](https://dev.mysql.com/doc/refman/8.4/en/string-functions.html)、[ENUM](https://dev.mysql.com/doc/refman/8.4/en/enum.html)、[SET](https://dev.mysql.com/doc/refman/8.4/en/set.html) 和 [空间数据存储格式](https://dev.mysql.com/doc/refman/8.4/en/gis-data-formats.html)。
 
 ### 7.4 失败范围和执行条件
 
@@ -1458,7 +1458,7 @@ EventDecoder 在模式分流前校验 XID 固定长度，扣除实际校验尾�
 
 ## 17. 数据库默认值、统一事务边界和展开预算
 
-[验收 S280 至 S291](RFC.md#boundary-cases) 补充第 16 节。非零 SRID SQL 和时间戳定位按 [RFC 待决事项](RFC.md#open) 保留。
+[验收 S280 至 S291](RFC.md#boundary-cases) 补充第 16 节。空间值正反向回放见 [S351、S352](RFC.md#final-boundaries)。提交时间只作观察和应用过滤，定位仍按 GTID 或文件物理边界进行。
 
 ### 17.1 数据库默认值
 
@@ -1558,7 +1558,7 @@ flowchart TD
 
 **外键索引**　[历史实测](RFC.md#member-results)显示字典可能无法区分显式同名键与引擎自动生成的键。匿名唯一键的实际名称受覆盖淘汰影响。CDC 不模拟二级索引生命周期，保留所有相关 DDL 事件和独立的级联检查。
 
-**独立进程查询**　轻量级断点查询保留待决。运行态查询沿用 getState()，不为此增加定时器、后台连接或 SQLite 轮询。
+**独立进程查询**　`MysqlCdc::getCheckpointPosition()` 通过 CheckpointStore 的只读连接取得 `cdc_checkpoint` 单行的源 UUID、文件和偏移，返回已有的 BinlogPosition。存在性检查与投影共用一个读快照，避免并发清空或重置时拼接不同版本。文件、表或记录不存在返回 null，位置超出物理范围报 INVALID_POSITION，SQLite 异常沿用 STORAGE_ERROR。无需订阅锁、源端连接或本地缓存。只查位置不验证恢复能力，完整读取仍走 loadSnapshot。运行态查询沿用 getState()。见 [S353、S354](RFC.md#final-boundaries)。
 
 <a id="index-probe"></a>
 <a id="compressed-probe"></a>
@@ -1594,3 +1594,11 @@ syncSchema 仅在调用方确认结构适用后刷新，仍须验证身份与窗
 ## SQL 定位精度与主键成员
 
 **定位表达式**　TablePlan 按[本次调用](RFC.md#locator)确定定位列。SqlBuilder 单独生成每列的等值条件，ValueEncoder 继续按 before 和 after 的原始掩码编码参数。SET 最多 53 个成员时最大掩码为 2⁵³−1，保留列侧直接比较。54 至 64 个成员在等式两侧显式转换为 UNSIGNED，避免隐式比较发生舍入或漏匹配。列侧 CAST 可能增加扫描成本。不能用 LIMIT 或附加一次不精确比较来补救。64 成员 SET 以及 BIT、BIGINT 以字符串绑定的无符号大数先显式转为 DECIMAL(20,0)，再转 UNSIGNED，防止预处理在转换前按有符号范围截断。ENUM 与其他整数保持原规则。
+
+## 19. 物理位置和部署边界
+
+[验收 S355 至 S358](RFC.md#final-boundaries) 共用 BinlogPosition 的文件偏移范围 4 至 0xffffffff。Checkpoint、显式文件目标和文件复制请求沿用该范围，避免无符号 32 位打包截断。源端文件大小是扫描上界，可以大于最大偏移。GTID 集合命令继续由服务器选择起点。
+
+- GroupLength 在已知组长时用最大偏移减起点与组长比较，先检查再相加。只按外层物理事件计算，压缩载荷内部事件不另计跨度。
+- 没有声明长度时，BinlogHistory 沿用实际事件起点与上一物理位置的连续性校验。回绕不得进入回调和确认。心跳、模拟轮转和补发格式描述沿用各自规则，真实轮转后从新文件头开始验证。
+- 文件越界不会触发自动跳过、重置或换源。进程隔离、本机 SQLite 存储和初始化重试由部署方安排，组件不引入任务调度。见 [RFC 设计边界](RFC.md#open)。

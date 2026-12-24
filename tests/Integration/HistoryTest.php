@@ -15,6 +15,7 @@ use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\SourceInspector;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -49,6 +50,21 @@ final class HistoryTest extends MySqlTestCase
                 $this->removeCheckpoint();
             }
         });
+    }
+
+    /** 用真实连接返回与 SHOW BINARY LOG STATUS 相同的两列，无需写满一个日志文件。 */
+    public function testSourcePositionAtFileLimit(): void
+    {
+        $this->withTable(static function (Connection $sql): void {
+            self::assertSame(['log.1', 0xffffffff], SourceInspector::position($sql,
+                "SELECT 'log.1' AS `File`, 4294967295 AS `Position`"));
+            try {
+                SourceInspector::position($sql, "SELECT 'log.1' AS `File`, 4294967296 AS `Position`");
+                self::fail('建点不能使用越界的源端位置');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
+            }
+        }, null);
     }
 
     private static function next(MysqlCdc $cdc): Transaction

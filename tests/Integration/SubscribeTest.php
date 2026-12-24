@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
@@ -177,6 +178,49 @@ final class SubscribeTest extends MySqlTestCase
         });
     }
 
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testSpatialBytesSurviveForwardAndReverseReplay(bool $prepared): void
+    {
+        $this->config->setTransactionBufferBytes(1);
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $table) use ($prepared): void {
+            $sql->query("CREATE TABLE {$table} (id INT PRIMARY KEY, p POINT NOT NULL SRID 4326,
+                g GEOMETRY, line GEOMETRY, other GEOMETRY, SPATIAL INDEX(p)) ENGINE=InnoDB");
+            $read = static fn() => $sql->query("SELECT HEX(p) AS p, HEX(g) AS g, HEX(line) AS l, HEX(other) AS o FROM {$table}");
+            $cdc->initialize();
+            $sql->query("INSERT INTO {$table} VALUES (1,
+                ST_GeomFromText('POINT(121.47 31.23)',4326,'axis-order=long-lat'),
+                ST_GeomFromText('POINT(1 2)',0),
+                ST_GeomFromText('LINESTRING(1 2,3 4)',4326,'axis-order=long-lat'), NULL)");
+            $before = $read();
+            $insert = self::nextTransaction($cdc);
+            $sql->query("UPDATE {$table} SET p=ST_GeomFromText('POINT(80 30)',4326,'axis-order=long-lat'),
+                g=ST_GeomFromText('POINT(14171.01 15181.02)',3857),
+                other=ST_GeomFromText('GEOMETRYCOLLECTION EMPTY',4326) WHERE id=1");
+            $after = $read();
+            $update = self::nextTransaction($cdc);
+            $sql->query("DELETE FROM {$table} WHERE id=1");
+            $delete = self::nextTransaction($cdc);
+
+            foreach ([
+                [$insert->getEvents(), $before], [$update->getEvents(), $after], [$delete->getEvents(), []],
+                [$delete->toBackEvents(), $after], [$update->toBackEvents(), $before], [$insert->toBackEvents(), []],
+            ] as [$events, $expected]) {
+                self::executeStatement($sql, $events[0]->toSql(), $prepared);
+                self::assertSame($expected, $read());
+            }
+            foreach (['g' => 3643, 'l' => 1416] as $column => $code) {
+                try {
+                    $sql->query("INSERT INTO {$table} (id,p) VALUES (2,UNHEX('{$before[0][$column]}'))");
+                    self::fail('目标列应拒绝不匹配的 SRID 或几何类型');
+                } catch (\EasySwoole\Mysqli\Exception\Exception $error) {
+                    self::assertSame($code, $error->getCode());
+                }
+            }
+            self::assertSame([], $read());
+        });
+    }
+
     public function testMemberNumbersSurviveSpillAndSqlReplay(): void
     {
         $this->config->setTransactionBufferBytes(1);
@@ -277,11 +321,13 @@ final class SubscribeTest extends MySqlTestCase
                 $sql->query("INSERT INTO {$a} VALUES ({$id}, {$id})");
             }
             $ends = [];
-            $this->killSubscriber(function ($output) use (&$ends, $cdc): void {
+            $this->killSubscriber(function ($output) use (&$ends, $cdc, $initial): void {
                 for ($id = 1; $id <= 5; ++$id) {
                     [$received, $ends[$id]] = json_decode((string) fgets($output), true, 512, JSON_THROW_ON_ERROR);
                     self::assertSame($id, $received);
                 }
+                self::assertEquals(new BinlogPosition($initial->file, $ends[3], $initial->serverUuid),
+                    $cdc->getCheckpointPosition());
                 self::assertSame($ends[3], $cdc->getCheckpoint()->position);
             }, 5);
             $saved = $cdc->getCheckpoint();
@@ -296,6 +342,7 @@ final class SubscribeTest extends MySqlTestCase
             })->subscribe(StartupMode::RESUME);
             self::assertSame([4, 5], $seen);
             self::assertSame($ends[5], $cdc->getCheckpoint()->position);
+            self::assertSame($ends[5], $cdc->getCheckpointPosition()->position);
         });
     }
 

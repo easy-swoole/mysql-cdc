@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -171,6 +172,7 @@ final class GtidFailoverTest extends MySqlTestCase
                         $reader->setOnTransaction(static function (Transaction $tx) use ($reader, &$rows, $old): void {
                             if (!$rows) {
                                 self::assertEquals($old, $reader->getCheckpoint());
+                                self::assertEquals(BinlogPosition::from($old), $reader->getCheckpointPosition());
                                 self::assertNotNull($tx->getPrepareGtid());
                             }
                             $rows[] = $tx->isDdl() ? 'ddl' : $tx->getEvents()[0]->getAfter();
@@ -188,6 +190,7 @@ final class GtidFailoverTest extends MySqlTestCase
                     self::assertSame(1, $switch->getPort());
                     $next = $reader->getCheckpoint();
                     self::assertNotSame($old->serverUuid, $next->serverUuid);
+                    self::assertEquals(BinlogPosition::from($next), $reader->getCheckpointPosition());
                     self::assertSame($config->address(), $next->sourceAddress);
                     self::assertSame($executed, $next->gtidSet);
                     self::assertSame([], $reader->getPendingXaTransactions());

@@ -220,9 +220,9 @@ final class SqlTest extends SubscriptionTestCase
         $sql = $this->row('a JSON, b JSON, c JSON, p GEOMETRY, t TIME(6)', null, [
             'a' => null, 'b' => 'null', 'c' => '"null"', 'p' => pack('V', 0) . $wkb, 't' => '-123:04:05.000006',
         ])->toSql();
-        self::assertSame([null, '6E756C6C', '226E756C6C22', strtoupper(bin2hex($wkb)), '-123:04:05.000006'], $sql->parameters);
+        self::assertSame([null, '6E756C6C', '226E756C6C22', '00000000' . strtoupper(bin2hex($wkb)), '-123:04:05.000006'], $sql->parameters);
         self::assertSame(2, substr_count($sql->sql, ' AS JSON)'));
-        self::assertStringContainsString('ST_GeomFromWKB(UNHEX(?), 0)', $sql->sql);
+        self::assertStringContainsString('UNHEX(?), ?)', $sql->sql);
         self::assertStringContainsString("'-123:04:05.000006'", $sql->toPlainText());
     }
 
@@ -230,12 +230,26 @@ final class SqlTest extends SubscriptionTestCase
     #[TestWith(['FLOAT', INF])]
     #[TestWith(['DOUBLE', -INF])]
     #[TestWith(["ENUM('','x')", ''])]
-    #[TestWith(['GEOMETRY', "\xe6\x10\0\0\x01"])]
     public function testUnsupportedEncoding(string $type, mixed $n): void
     {
         try {
             $this->row("n {$type}", null, ['n' => $n])->toSql();
             self::fail();
+        } catch (SqlGenerationException $error) {
+            self::assertSame('UNSUPPORTED_VALUE', $error->reason);
+        }
+    }
+
+    public function testSpatialValueKeepsSridAndCannotLocateRows(): void
+    {
+        $point = pack('VCVee', 4326, 1, 1, 80, 30);
+        $hex = strtoupper(bin2hex($point));
+        $sql = $this->row('p POINT SRID 4326', null, ['p' => $point])->toSql();
+        self::assertSame([$hex], $sql->parameters);
+        self::assertStringContainsString("UNHEX('{$hex}')", $sql->toPlainText());
+        try {
+            $this->row('p POINT SRID 4326', ['p' => $point], null)->toSql(['p']);
+            self::fail('空间字段不能用于定位');
         } catch (SqlGenerationException $error) {
             self::assertSame('UNSUPPORTED_VALUE', $error->reason);
         }

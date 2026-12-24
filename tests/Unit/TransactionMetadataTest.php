@@ -35,6 +35,23 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         return $tx;
     }
 
+    public function testEarlierTimestampDoesNotReorderOrBlockConfirmation(): void
+    {
+        $events = [
+            $this->header(36_001_000_000, anonymous: true), $this->query('CREATE TABLE t (id INT)'),
+            $this->header(35_998_000_000, anonymous: true), $this->query('ALTER TABLE t ADD n INT'),
+        ];
+        $seen = [];
+        $this->session->subscribe($this->initial, $events, $this->store,
+            static function (Transaction $tx) use (&$seen): void {
+                $seen[] = $tx->getOriginalCommitTimestamp();
+            });
+        self::assertSame([36_001_000_000, 35_998_000_000], $seen);
+        $saved = $this->store->load();
+        self::assertSame($this->position, $saved->position);
+        self::assertSame(['id', 'n'], array_column($saved->tables['t'], 'COLUMN_NAME'));
+    }
+
     public function testSingleDoubleAndAbsentTimes(): void
     {
         $time = 1_700_000_000_123_456;

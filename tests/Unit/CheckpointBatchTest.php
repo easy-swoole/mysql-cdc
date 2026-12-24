@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
@@ -46,9 +47,13 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $first = $this->position;
         array_push($rows, ...$this->row(2));
         $second = $this->position;
+        $reader = new MysqlCdc(new Config(['sqlitePath' => $this->store->path]));
         $states = [];
         $session->subscribe($this->start, [...$rows, ...$this->row(3)], $this->store,
-            static function () use (&$states, $monitor): void {
+            static function () use (&$states, $monitor, $reader): void {
+                $position = $reader->getCheckpointPosition();
+                self::assertSame('source', $position->serverUuid);
+                self::assertSame($monitor->snapshot()->getDurablePosition()->position, $position->position);
                 $states[] = $monitor->snapshot();
             });
         self::assertNull($states[0]->getLastTransactionTime());

@@ -1,12 +1,12 @@
 # RFC 001　MySQL 增量订阅与故障恢复验收
 
-**状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
+**状态为开发草案。** 本文约定支持范围、验收输入、预期结果和支持边界。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
 > **开发版使用 v11 断点和 v7 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v11 验证记录](#primary-results)。
 
 > **从 `acc59ad` 升级时的变化。** [历史结构](#schema-contract)只保留真实主键，不再探测和维护二级索引。无可用主键的 UPDATE 和 DELETE 需要调用方[显式指定定位列](#locator)。v10 断点及 v6 XA 载荷不兼容。不能用重置代替旧断点续读，重新建点前应先对齐下游与起点，并处理待决分支。
 
-[三阶段实现](#roadmap) · [支持范围](#scope) · [历史结构与主键](#schema-contract) · [启动与清空](#startup) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [GTID Set 与主备切换](#failover) · [切换验收](#failover-cases) · [表匹配和扩展事件](#extended) · [兼容性验证入口](#compatibility-cli) · [SQLite 空间回收](#vacuum) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [事务时间与指标](#metrics) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
+[三阶段实现](#roadmap) · [支持范围](#scope) · [历史结构与主键](#schema-contract) · [启动与清空](#startup) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [GTID Set 与主备切换](#failover) · [切换验收](#failover-cases) · [表匹配和扩展事件](#extended) · [兼容性验证入口](#compatibility-cli) · [SQLite 空间回收](#vacuum) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [事务时间与指标](#metrics) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [设计边界](#open)
 
 **阅读约定**　示例中的 P0、P1 等代表同一段日志中可恢复的文件和下一读取位置。除非另有说明，各例独立，订阅库为 `shop`，表使用 InnoDB，行镜像为 FULL。每个示例给出应断言的结果。第 3 节的预期是验收标准，当前实现与验证进度见[状态表](#verification)。已执行的测试单列在第 4 节。
 
@@ -551,7 +551,7 @@ $config->setTransactionBufferBytes(8 * 1024 * 1024);
 | 1317 查询中断 | 仅正式续读中的复制命令被中断。初始化查询被取消时直接停止 |
 | 有限扫描 EOF | 达到目标即可正常结束。目标前的 EOF 单独不足以证明网络故障，仍报 HISTORY_MISMATCH。明确的传输故障走重连决策 |
 
-**第二批。** `getState()` 返回当前实例的只读 SubscriptionState，不访问 SQLite。只有 subscribe 运行期间提供状态，退出后回到 IDLE，时间和位置为空、计数为 0。跨进程查询持久化状态仍用 `getCheckpoint()`。
+**第二批。** `getState()` 返回当前实例的只读 SubscriptionState，不访问 SQLite。只有 subscribe 运行期间提供状态，退出后回到 IDLE，时间和位置为空、计数为 0。跨进程只查已提交的下一读取位置用 `getCheckpointPosition(): ?BinlogPosition`，需要完整结构和 GTID 集合时用 `getCheckpoint()`。不同源 UUID 的偏移不可比较，位点不变不能推断消费者离线。
 
 | 方法 | 含义 |
 |---|---|
@@ -804,6 +804,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S351 至 S358](#final-boundaries) | [空间回放、轻量读取与物理边界](#position-results) | MySQL 双版本和离线边界验证通过，未生成超过 4 GiB 的真实文件 |
 | [S343 至 S350](#schema-contract-cases) | [v11 单元和双版本验证](#primary-results) | 新增定位类型时核对正反向值和未触及行 |
 | [S330 至 S342](#key-parts) | [旧版定位、索引成员和 GIPK 验证](#key-part-results) | SET 显式定位、主键成员和 GIPK 见 [v11 验证](#primary-results) |
 | [S310 至 S329](#index-probe-cases) | [旧探测](#index-probe-results)、[压缩表](#compressed-probe-results)、[刷新与分权](#index-lifecycle-results) | 探测场景已取消，分权续读见 [v11 验证](#primary-results) |
@@ -1275,7 +1276,7 @@ UPDATE `shop`.`orders` SET `id` = 100, `amount` = CAST('100.00' AS DECIMAL(12,2)
 
 - `BIGINT UNSIGNED` 和 `BIT(64)` 最大值均绑定 `'18446744073709551615'`，回读无符号十进制相同。`DECIMAL(12,4)` 的 `'12.3000'` 保留四位。低精度 PHP 配置下复用 S47 的有限浮点样本，比较相应宽度的浮点值。
 - 使用[时区示例](#values)的行，按 UTC 恢复后时间戳与原行相同，DATETIME 的墙上时间不变。对 SQL NULL、JSON `null`、JSON 字符串 `"null"` 查询 `IS NULL` 和 `JSON_TYPE()`，结果依次为 `(1,NULL)`、`(0,'NULL')`、`(0,'STRING')`。
-- `ENUM('春','秋')` 的秋写入序号 2，`SET('甲','乙','丙')` 的甲和丙写入掩码 5。缺少原始数值且不能唯一确定序号的空成员报 `UNSUPPORTED_VALUE`。SRID 0 的 POINT(1,2) 回读 SRID、WKB 相同，首版非零 SRID 报 `UNSUPPORTED_VALUE`。
+- `ENUM('春','秋')` 的秋写入序号 2，`SET('甲','乙','丙')` 的甲和丙写入掩码 5。缺少原始数值且不能唯一确定序号的空成员报 `UNSUPPORTED_VALUE`。空间列按 MySQL 内部字节整体回放，SRID 与 WKB 均保持原值，见 [S351 至 S352](#final-boundaries)。
 
 #### S57　事务内逆序与失败范围
 
@@ -1514,7 +1515,7 @@ H 在文件 001，P0 和 P1 在 002。分别覆盖真实轮转和无 STOP 的模
 
 #### S100　字段和多目标 DDL
 
-补齐 S55、S56、S71。低精度 PHP 配置下有限浮点数可往返，NaN 和正负无穷拒绝。区分 SQL NULL、JSON null 和 JSON 字符串 "null" 的实际参数。SRID 0 去头保留 WKB，非零 SRID 及无法还原的 ENUM 空值报 `UNSUPPORTED_VALUE`。负 TIME(6) 保留符号和六位小数。多表 RENAME、DROP 保持对象配对和语句顺序。
+补齐 S55、S56、S71。低精度 PHP 配置下有限浮点数可往返，NaN 和正负无穷拒绝。区分 SQL NULL、JSON null 和 JSON 字符串 "null" 的实际参数。所有 SRID 均保留完整前缀和 WKB，无法还原的 ENUM 空值报 `UNSUPPORTED_VALUE`。负 TIME(6) 保留符号和六位小数。多表 RENAME、DROP 保持对象配对和语句顺序。
 
 <a id="recovery-cost"></a>
 
@@ -2392,11 +2393,52 @@ ALTER TABLE t DROP INDEX a;
 | S349 历史结构 | XA 在主键 id 下准备，重启后交付终态，再消费换键 DDL。另以 1 字节缓存阈值保留换键前后的普通事务 | XA 和旧文件事件按 id 定位，新事件使用新键。快照及载荷无二级索引或调用方指定的定位列。旧版不兼容格式拒绝读取，不自动重建 |
 | S350 字典与回放 | 仅有非空 UNIQUE 的表、真实联合主键表、GIPK 表分别做初采、改列、LIKE、重开和重新采集 | 按源端真实 PRIMARY 核对每张表。仅有 UNIQUE 时即使 COLUMN_KEY 显示 PRI 也返回 `[]`。字段名、列序、主键成员及默认定位行为在各路径一致 |
 
+<a id="final-boundaries"></a>
+
+### S351 至 S358　空间值回放、断点位置和物理边界
+
+第一批覆盖 S351 至 S354。空间字段面向内部格式兼容、空间参考系定义一致的 MySQL。回放结果对照源列 `HEX(g)`，不能只检查 SQL 执行成功。第二批覆盖 S355 至 S358。物理位置使用字节偏移，最大值为 4,294,967,295。超限输入不需要构造数 GiB 的真实载荷，可用靠近上限的起点和真实长度的短事件验证。
+
+| 编号 | 输入与操作 | 预期 |
+|---|---|---|
+| S351 空间往返 | SRID 0、4326、3857，含 POINT、LINESTRING、空集合及 NULL。带空间索引的 POINT SRID 4326 从经度 121.47、纬度 31.23 更新到 80、30。依次回放 INSERT、UPDATE、DELETE，再逆序回放反向事件 | 预处理和纯文本每一步的完整字节均等于对应源镜像。80、30 不得变成 30、80。反向恢复旧值，最后恢复空表 |
+| S352 约束 | 以空间列显式定位。另将 SRID 0 的点及 4326 的线分别写入 POINT SRID 4326 列 | 定位报 `UNSUPPORTED_VALUE`。写入由目标 MySQL 拒绝，不改写 SRID、几何类型或坐标 |
+| S353 轻量读取 | 未建点、已清空、已建点含大量表、GTID 模式分别调用。另在副本中破坏表结构记录 | 无断点返回 null，不创建文件。两种模式均返回 UUID、文件及偏移，越界偏移报 `INVALID_POSITION`。不加载表定义、XA 或集合。损坏表定义不影响位置查询，完整读取仍须报错。存储失败不能报成无断点 |
+| S354 确认与换源 | 另一实例读取。SQLite 在 A/f1:500，内存已处理到 800，刷新后再读。随后换源至 B/f2:120 | 依次得到 A/f1:500、A/f1:800、B/f2:120。UUID、文件、位置来自同一已提交行，不取内存值，不阻塞订阅锁 |
+| S355 请求范围 | 文件模式从 4、0xffffffff 发起请求，另以 3、0x100000000 建点或指定 seek 目标 | 两个合法起点按无符号小端编码。非法位置在发出复制请求前报 `INVALID_POSITION`，不截断、不改断点 |
+| S356 已知物理跨度 | GTID 组头声明长度，起点加长度分别等于上限、超过上限 1 字节 | 前者可继续核对组尾。后者在物理扫描上界足够时仍按 `HISTORY_MISMATCH` 在组头拒绝，不交付本组，不发布进度。定位扫描与消费均受约束 |
+| S357 连续性 | 无组长度时从接近上限处收到位置回绕的物理事件。另测正常 ROTATE 到下一文件位置 4 | 回绕按历史不连续停止，保留最后有效断点。正常轮转仍按新文件头规则确认，不比较不同文件的绝对偏移 |
+| S358 支持边界 | 文件清单中的文件大小超过上限，目标组仍完全在可表示区间。另有提交时间先后为 10:00:01、09:59:58 的两个事务 | 文件大小本身不阻止读取合法前缀。按日志顺序交付两组，不按时间重排或跳转。调用者过滤后正常返回仍视为处理成功 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
 
 > 各轮记录对应当时的代码版本和验收规则。临时表探测、二级索引维护、逐表并发采集和自动唯一键定位的旧结果仅供追溯。新规则的验证状态见[进度表](#verification)。
+
+<a id="position-results"></a>
+
+### 空间回放、轻量读取和物理边界
+
+基于 `1ac304b` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。每个版本使用一对独立的 Docker GTID 主备。运行 `unit,integration,compatibility`，含真实 gh-ost 与 pt-online-schema-change。两个版本都未跳过用例。
+
+| MySQL | 测试数 | 断言数 | 结果 |
+|---|---:|---:|---|
+| 8.0.46 | 4,876 | 69,497 | 通过 |
+| 8.4.13 | 4,876 | 69,500 | 通过 |
+
+- S351、S352。[回放测试](tests/Integration/SubscribeTest.php)设置 1 字节事务缓存阈值，实际接收三笔事务，分别按预处理和纯文本正反向执行，每步比较空间列完整字节。目标列拒绝错误 SRID 和错误几何类型，错误码分别为 3643 和 1416。[SQL 单测](tests/Unit/SqlTest.php)验证显式空间定位被拒绝。
+- S353、S354。[SQLite](tests/Unit/CheckpointStoreTest.php)对照未提交写入、清空、损坏结构与存储错误。[批量确认](tests/Integration/SubscribeTest.php)中子进程停在第五笔回调，父进程读到第三笔，强杀后仅重放第四、五笔。[换源](tests/Integration/GtidFailoverTest.php)中首笔回调仍见旧源，提交后新源位置与完整断点一致。
+- S355 至 S358。[源位置](tests/Integration/HistoryTest.php)通过真实 MySQL 连接查询模拟状态列。另用 [GTID 组长](tests/Unit/GtidRecoveryTest.php)、[文件请求与扫描](tests/Unit/BinlogScannerTest.php)、[事件连续性](tests/Unit/ContinuityTest.php)及[时间倒序](tests/Unit/TransactionMetadataTest.php)离线验证。没有写出超过 4 GiB 的实际 binlog，也未执行第 5 节的规模和故障矩阵。
+
+**本机读取采样**　复用 [GtidRecoveryTest](tests/Unit/GtidRecoveryTest.php) 的单列 INT 定义，按文件模式建临时 SQLite 断点。每档各调用 13 次，交替顺序，完整读取后提取 BinlogPosition，与轻量结果逐次核对。下表为中位数。未模拟并发写入和复杂表结构，不作为性能承诺。
+
+| 表数 | `getCheckpoint()` 后提取位置 | `getCheckpointPosition()` |
+|---:|---:|---:|
+| 1 | 0.077 ms | 0.063 ms |
+| 100 | 0.500 ms | 0.071 ms |
+| 1,000 | 4.749 ms | 0.153 ms |
+| 5,000 | 29.106 ms | 0.223 ms |
 
 <a id="primary-results"></a>
 
@@ -2954,13 +2996,12 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 <a id="open"></a>
 
-## 6. 待决问题
+## 6. 设计边界
 
-以下三项保留待决，当前不增加配置或回调。
-
-1. 非零 SRID 的 SQL 生成。需核对坐标轴顺序及正反向 WKB。
-2. 按时间戳定位。需确定时间来源、非单调时间和历史结构边界。
-3. 独立进程轻量级断点查询。暂不增加 API，运行中仍使用 `getState()`，完整断点使用 `getCheckpoint()`。
+- 时间戳仅用于业务过滤与观测。原始提交时间、当前节点提交时间和事件时间可能缺失或不单调，不提供时间戳跳转。需要定位时由调用者记录明确的 GTID 或文件位置，沿用向前跳转及历史结构、XA 演进规则。
+- [物理位置](#final-boundaries)限制单文件内的下一读取偏移。GTID 模式仍须验证物理事件。该限制不等同于事务缓存限额。
+- 每实例单库单连接串行消费。调用者负责进程隔离和调度，建议大事务订阅独占常驻进程。SQLite、WAL 和订阅锁使用同一主机支持共享内存和文件锁的本地存储，不支持跨主机网络文件系统。初始化窗口内出现不允许的变更时停止发布，由调用者选择重试时机。
+- 开发阶段继续使用 v11 断点及 v7 XA 载荷。正式发布前明确后续格式升级策略。规模和故障验证见[第 5 节](#capacity)。
 
 XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。恢复策略已确定为[直接续读](#direct-resume)。[事务分块](#buffers)和[手动回收 SQLite 空间](#vacuum)均已定案。轮转按[单事件确认规则](#lifecycle-cases)处理。组复制期间的特殊事件按 [S186 至 S191](#special-event-cases) 和 [V06](#special-event-workload) 验证，验证进度见[状态表](#verification)。
 

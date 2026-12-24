@@ -21,6 +21,9 @@ use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Config;
+use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
 use EasySwoole\MysqlCdc\Runtime\GtidLocator;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
@@ -33,6 +36,33 @@ use PHPUnit\Framework\Attributes\TestWith;
 
 final class BinlogScannerTest extends SubscriptionTestCase
 {
+    #[TestWith([4, "04000000"])]
+    #[TestWith([0xffffffff, "ffffffff"])]
+    public function testUnsignedFileOffset(int $position, string $hex): void
+    {
+        $command = ReplicationConnection::dumpCommand(self::FILE, $position, 123);
+        self::assertSame("\x12" . hex2bin($hex) . pack('vV', 0, 123) . self::FILE, $command);
+    }
+
+    #[TestWith([3])]
+    #[TestWith([0x100000000])]
+    public function testInvalidOffsetCannotBePackedOrSought(int $position): void
+    {
+        $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->store->path]));
+        foreach ([
+            fn() => ReplicationConnection::dumpCommand(self::FILE, $position, 123),
+            fn() => $cdc->seekToPosition(self::FILE, $position),
+        ] as $operation) {
+            try {
+                $operation();
+                self::fail('不能将越界偏移截断为 32 位位置');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
+            }
+        }
+        self::assertEquals($this->initial, $cdc->getCheckpoint());
+    }
+
     public function testEarlyRotationNeverReachesConsumer(): void
     {
         $rotate = $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2');
@@ -116,6 +146,10 @@ final class BinlogScannerTest extends SubscriptionTestCase
                 self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
             }
         }
+        $large = [['Log_name' => self::FILE, 'File_size' => 0x100000100]];
+        $target = SeekTarget::position(new BinlogPosition(self::FILE, $start), $this->initial, $large);
+        self::assertSame([$first], iterator_to_array($target->before(new BinlogHistory(), $this->initial, $events), false));
+
         $this->expectException(CheckpointException::class);
         iterator_to_array(SeekTarget::position(new BinlogPosition(self::FILE, $start), $this->initial, $logs)
             ->before(new BinlogHistory(), $this->initial, [$first, $head]), false);

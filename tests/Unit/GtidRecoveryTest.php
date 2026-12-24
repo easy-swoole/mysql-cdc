@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBaseline;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidHandoff;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
@@ -53,6 +54,38 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         return $this->nextEvent($n ? EventType::GTID : EventType::ANONYMOUS_GTID, $body);
     }
 
+    #[TestWith([0])]
+    #[TestWith([1])]
+    public function testPhysicalGroupEndAtUnsignedBoundary(int $over): void
+    {
+        // GTID（含单字节组长）、BEGIN 和 XID 三个物理事件。
+        $length = strlen($this->gtid(1, 1)->raw) + strlen($this->query('BEGIN')->raw) + Event::HEADER_LENGTH + 8;
+        $this->position = 0xffffffff - $length + $over;
+        $start = new Checkpoint('source', self::DATABASE, self::FILE, $this->position, [], $this->initial->schemaMetadata, 0);
+        $this->store->initialize($start, true);
+        $head = $this->gtid(1, $length);
+        $begin = $this->query('BEGIN');
+        $end = $this->nextEvent(EventType::XID, pack('P', 1));
+        self::assertSame(0xffffffff + $over, $this->position);
+        $scan = static fn() => GtidBoundary::begin($head, self::FILE, 0x100000100, GtidIdentifier::fromGtid($head->data));
+        if ($over === 0) {
+            self::assertSame(0xffffffff, $scan()->end);
+            $this->session->subscribe($start, [$head, $begin, $end], $this->store, null);
+            self::assertSame(0xffffffff, $this->store->loadPosition()->position);
+            return;
+        }
+        foreach ([$scan, fn() => $this->session->subscribe($start, [$head], $this->store, null)] as $operation) {
+            try {
+                $operation();
+                self::fail('已知超限长度应在组头停止');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+                self::assertStringContainsString('事务物理长度超出位置范围', $error->getMessage());
+            }
+        }
+        self::assertEquals($start, $this->store->load());
+    }
+
     public function testDecodedIdentifiersMatchTextWithoutMergingTags(): void
     {
         $plain = $this->gtid(7)->data;
@@ -80,6 +113,16 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         return new Checkpoint('a', 'test', 'old', 500,
             array_fill_keys($names, $one->tables['t']), $metadata, 0,
             gtidSet: $text, sourceAddress: ['host' => 'a', 'port' => 3306]);
+    }
+
+    public function testPositionDoesNotRequireSchemaOrGtidIntervals(): void
+    {
+        $checkpoint = $this->largeCheckpoint();
+        $this->store->initialize($checkpoint, true);
+        $db = new PDO('sqlite:' . $this->store->path);
+        $db->exec('DROP TABLE cdc_schema');
+        $db->exec("UPDATE cdc_checkpoint SET gtid_set='invalid'");
+        self::assertEquals(BinlogPosition::from($checkpoint), $this->store->loadPosition());
     }
 
     /** S212。采集前的外库 DDL 可通过，相关 DDL 直接拒绝，不演进快照。 */

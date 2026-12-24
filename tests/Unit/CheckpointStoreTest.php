@@ -44,10 +44,12 @@ final class CheckpointStoreTest extends TestCase
         }
     }
 
-    public function testRejectsPositionBeforeBinlogHeader(): void
+    #[TestWith([3])]
+    #[TestWith([0x100000000])]
+    public function testRejectsPositionOutsideFileRange(int $position): void
     {
         $this->expectException(InvalidArgumentException::class);
-        new Checkpoint('u', 'db', 'log', 3, [], [], 0);
+        new Checkpoint('u', 'db', 'log', $position, [], [], 0);
     }
 
     public function testResumeKeepsPrimaryKeyWithoutSecondaryIndexes(): void
@@ -91,6 +93,59 @@ final class CheckpointStoreTest extends TestCase
             $restored = (new CheckpointStore($this->path))->load();
             self::assertEquals($first, $restored);
             self::assertSame($snapshot, SchemaRepository::fromCheckpoint($restored)->snapshot('DB'));
+        }
+    }
+
+    public function testPositionReadsOnlyCommittedSourceAndOffset(): void
+    {
+        $reader = new MysqlCdc(new Config(['sqlitePath' => $this->path]));
+        unlink($this->path);
+        self::assertNull($reader->getCheckpointPosition());
+        self::assertFileDoesNotExist($this->path);
+        $store = new CheckpointStore($this->path);
+        $this->saveOrders();
+        $db = new PDO('sqlite:' . $this->path);
+        $db->exec("UPDATE cdc_checkpoint SET server_uuid='A', binlog_file='f1', binlog_position=500");
+        $db->beginTransaction();
+        $db->exec("UPDATE cdc_checkpoint SET binlog_position=800");
+        self::assertEquals(new BinlogPosition('f1', 500, 'A'), $reader->getCheckpointPosition());
+        $db->commit();
+        self::assertEquals(new BinlogPosition('f1', 800, 'A'), $reader->getCheckpointPosition());
+        $db->exec("UPDATE cdc_checkpoint SET server_uuid='B', binlog_file='f2', binlog_position=120, schema_json='{'");
+        self::assertEquals(new BinlogPosition('f2', 120, 'B'), $reader->getCheckpointPosition());
+        try {
+            $reader->getCheckpoint();
+            self::fail('完整读取仍需验证表结构');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::INVALID_SCHEMA, $error->reason);
+        }
+        $db->exec('DELETE FROM cdc_checkpoint');
+        self::assertNull($reader->getCheckpointPosition());
+        $store->clear();
+        self::assertNull($reader->getCheckpointPosition());
+    }
+
+    public function testPositionCannotReturnAnUnrepresentableOffset(): void
+    {
+        $this->saveOrders();
+        $db = new PDO('sqlite:' . $this->path);
+        $db->exec('UPDATE cdc_checkpoint SET binlog_position=4294967296');
+        try {
+            (new CheckpointStore($this->path))->loadPosition();
+            self::fail('轻量读取不能返回越界位置');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::INVALID_POSITION, $error->reason);
+        }
+    }
+
+    public function testPositionStorageErrorIsNotAnEmptyCheckpoint(): void
+    {
+        file_put_contents($this->path, 'invalid sqlite file');
+        try {
+            (new CheckpointStore($this->path))->loadPosition();
+            self::fail('损坏的文件应报告存储错误');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
         }
     }
 

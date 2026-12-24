@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
 use EasySwoole\MysqlCdc\Binlog\Payload\ZstdFrame;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
@@ -139,6 +140,8 @@ final class SourceInspector
     public static function position(Connection $connection, string $sql): array
     {
         $row = $connection->query($sql)[0] ?? throw new BootstrapException('未获取到源库 binlog 位点');
-        return [$row['File'], (int) $row['Position']];
+        $position = (int) $row['Position'];
+        BinlogPosition::checkOffset($row['File'], $position);
+        return [$row['File'], $position];
     }
 }

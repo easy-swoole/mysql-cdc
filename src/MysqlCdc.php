@@ -43,6 +43,12 @@ class MysqlCdc
         return $this->subscription?->state() ?? new SubscriptionState();
     }
 
+    /** 只读 SQLite 最近提交的下一读取位置，不加载表结构和 GTID 集合。 */
+    public function getCheckpointPosition(): ?BinlogPosition
+    {
+        return (new CheckpointStore($this->config->getSqlitePath()))->loadPosition();
+    }
+
     /** 只读本地已提交的断点，不连接源端，也不创建订阅。 */
     public function getCheckpoint(): ?Checkpoint
     {
@@ -110,6 +116,7 @@ class MysqlCdc
     /** 从已有断点向前跳到同一源的事务组头，目标组由下次订阅处理。 */
     public function seekToPosition(string $file, int $position, ?callable $onMissingXa = null): Checkpoint
     {
+        BinlogPosition::checkOffset($file, $position);
         $target = new BinlogPosition($file, $position);
         return $this->manage(static fn(CheckpointStore $store, Config $config, SubscriptionLock $lock) =>
             Seek::run($config, $store, $lock, $target, $onMissingXa));

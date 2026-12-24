@@ -38,7 +38,8 @@ final class ValueEncoder
                     ? self::UINT64 : 'CAST(? AS UNSIGNED)';
                 return [$expression, (string) $number];
             }
-        } elseif ($type->isBinary()) {
+        } elseif ($type->isBinary() || $base->isSpatial()) {
+            // 空间值保留 MySQL 内部的 SRID 前缀和 WKB，避免按坐标轴顺序重新解释。
             return ['UNHEX(?)', strtoupper(bin2hex($value))];
         } elseif ($type->isCharacter()) {
             $cs = $column->charset;
@@ -49,10 +50,6 @@ final class ValueEncoder
             }
         } elseif ($base === Type::JSON) {
             return ['CAST(CONVERT(UNHEX(?) USING utf8mb4) AS JSON)', strtoupper(bin2hex($value))];
-        } elseif ($base->isSpatial()) {
-            if (strlen($value) > 4 && substr($value, 0, 4) === "\0\0\0\0") {
-                return ['ST_GeomFromWKB(UNHEX(?), 0)', strtoupper(bin2hex(substr($value, 4)))];
-            }
         } elseif ($base === Type::DECIMAL && preg_match('/^-?[0-9]+(?:\.[0-9]+)?$/D', $value)) {
             return ["CAST(? AS DECIMAL({$type->precision},{$type->scale}))", $value];
         } elseif (($base === Type::BIT || $base === Type::BIGINT) && preg_match('/^[0-9]+$/D', $value)) {

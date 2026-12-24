@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
 use EasySwoole\MysqlCdc\Binlog\Gtid\PreviousGtids;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
@@ -58,8 +59,9 @@ final class ReplicationConnection
     }
 
     /** 下一读取位置直接写入请求。临时扫描使用非阻塞模式，不占用常驻订阅的 serverId。 */
-    private static function dumpCommand(string $file, int $start, int $serverId): string
+    public static function dumpCommand(string $file, int $start, int $serverId): string
     {
+        BinlogPosition::checkOffset($file, $start);
         return "\x12" . pack('VvV', $start, (int) ($serverId === 0), $serverId) . $file;
     }
 

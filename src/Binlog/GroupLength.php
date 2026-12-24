@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog;
 
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 
@@ -21,7 +22,7 @@ final class GroupLength
         if ($length === null) {
             return null;
         }
-        if ($start > PHP_INT_MAX - $length) {
+        if ($length > BinlogPosition::MAX_POSITION - $start) {
             throw new CheckpointException(CheckpointError::HISTORY_MISMATCH, "{$file}:{$start} 事务物理长度超出位置范围");
         }
         return $start + $length;

@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
@@ -34,6 +35,34 @@ final class ContinuityTest extends SubscriptionTestCase
         $decoder = new EventDecoder(Checksum::CRC32);
         $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
         $this->events = array_map(static fn(string $hex) => $decoder->decode(hex2bin($hex)), $lines);
+    }
+
+    public function testWrappedPositionNeverReachesCallbackOrCheckpoint(): void
+    {
+        $this->position = 0xfffffff0;
+        $start = new Checkpoint('source', self::DATABASE, self::FILE, $this->position, [], $this->initial->schemaMetadata, 0);
+        $this->store->initialize($start, true);
+        $event = $this->query('CREATE TABLE cdc_test.t (id INT)');
+        self::assertLessThan($start->position, $event->nextPosition);
+        try {
+            $this->session->subscribe($start, [$event], $this->store, static fn() => self::fail('不能交付回绕事件'));
+            self::fail('回绕位置应中止消费');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+        }
+        self::assertEquals($start, $this->store->load());
+    }
+
+    public function testRotationAtMaximumPositionConfirmsNewFileHeader(): void
+    {
+        $body = pack('P', 4) . 'binlog.000003';
+        $this->position = 0xffffffff - Event::HEADER_LENGTH - strlen($body);
+        $start = new Checkpoint('source', self::DATABASE, self::FILE, $this->position, [], $this->initial->schemaMetadata, 0);
+        $this->store->initialize($start, true);
+        $rotate = $this->nextEvent(EventType::ROTATE, $body);
+        $this->session->subscribe($start, [$rotate, $this->events[13], $this->events[14]], $this->store, null);
+        $saved = $this->store->loadPosition();
+        self::assertSame(['binlog.000003', 157], [$saved->file, $saved->position]);
     }
 
     #[TestWith(['missing'])]

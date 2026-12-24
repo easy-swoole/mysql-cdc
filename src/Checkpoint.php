@@ -35,7 +35,7 @@ final class Checkpoint
     ) {
         $this->createdAt = $createdAt ?? time();
         $this->updatedAt = $updatedAt ?? $this->createdAt;
-        if ($file === '' || $position < 4 || $position > 0xffffffff) {
+        if ($file === '' || !BinlogPosition::isValidOffset($position)) {
             throw new \InvalidArgumentException('位点超出 COM_BINLOG_DUMP 支持范围');
         }
     }

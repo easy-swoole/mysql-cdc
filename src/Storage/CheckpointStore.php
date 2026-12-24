@@ -131,16 +131,42 @@ final class CheckpointStore
         return $this->loadSnapshot()?->checkpoint;
     }
 
-    public function loadSnapshot(): ?StartupSnapshot
+    /** 存在性检查、位点和可选的表结构读取必须属于同一个读快照。 */
+    private function openCheckpoint(): ?PDO
     {
         if (!is_file($this->path)) {
             return null;
         }
+        $db = $this->open(true);
+        $db->beginTransaction();
+        return self::hasTable($db, 'cdc_checkpoint') ? $db : null;
+    }
+
+    public function loadPosition(): ?BinlogPosition
+    {
         try {
-            $db = $this->open(true);
-            // 两次 SELECT 共享一个读快照，避免并发确认时组合出两个版本。
-            $db->beginTransaction();
-            if (!self::hasTable($db, 'cdc_checkpoint')) {
+            $db = $this->openCheckpoint();
+            if ($db === null) {
+                return null;
+            }
+            $row = $db->query('SELECT binlog_file, binlog_position, server_uuid FROM cdc_checkpoint WHERE id = 1')
+                ->fetch(PDO::FETCH_ASSOC);
+            $db->commit();
+            if ($row === false) {
+                return null;
+            }
+            BinlogPosition::checkOffset($row['binlog_file'], $row['binlog_position']);
+            return new BinlogPosition($row['binlog_file'], $row['binlog_position'], $row['server_uuid']);
+        } catch (PDOException $error) {
+            throw $this->storageError($error);
+        }
+    }
+
+    public function loadSnapshot(): ?StartupSnapshot
+    {
+        try {
+            $db = $this->openCheckpoint();
+            if ($db === null) {
                 return null;
             }
             $row = $db->query('SELECT * FROM cdc_checkpoint WHERE id = 1')->fetch(PDO::FETCH_ASSOC);
