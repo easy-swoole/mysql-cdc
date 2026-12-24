@@ -211,7 +211,7 @@ $cdc->setOnTransaction($consume)->subscribe(StartupMode::RESUME);
 
 | 开关 | 开启后的行为 | 不覆盖的情形 |
 |---|---|---|
-| `setDetectImplicitIndexes(true)` | 仅在采集快照时用会话临时表识别隐式索引，默认关闭 | 有候选表时需要 CREATE TEMPORARY TABLES。探测失败不发布快照，见 [S310 至 S316](#index-probe-cases) |
+| `setDetectImplicitIndexes(true)` | 仅在采集快照时用会话临时表识别隐式索引，默认关闭 | 有候选表时需要 CREATE TEMPORARY TABLES，压缩表可能还需 SESSION_VARIABLES_ADMIN。见[权限与验收](#probe-privileges) |
 | `setCheckCascadingForeignKeys(true)` | 采集时拒绝目标库已有的 CASCADE、SET NULL 外键，运行时拒绝订阅库新增此类外键 | 不补造缺失的级联行事件 |
 | `setAllowPartialRowImages(true)` | 允许订阅交付部分列，缺列没有键，SQL NULL 有键且值为 null | 不填补缺失列。局部 JSON 差异仍需完整旧文档 |
 
@@ -759,6 +759,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S317 至 S321](#probe-privileges) | [压缩表验证](#compressed-probe-results) | [压缩表探测](design.md#compressed-probe) |
 | [S310 至 S316](#index-probe-cases) | [临时表探测验证](#index-probe-results) | [采集阶段探测](design.md#index-probe) |
 | [S302 至 S309](#member-cases) | [成员、结构与 SQL 验证](#member-results) | [结构复用与索引来源限制](design.md#member-and-layout) |
 | [S292 至 S301](#contract-cases) | [名称、异常与确认验证](#contract-results) | [消费契约](design.md#contract-design) |
@@ -2268,14 +2269,51 @@ $checkpoint = $cdc->initialize();
 | S310 开关和权限 | 关闭时临时表 SQL 为零。开启后仅有主键、唯一键、前缀、表达式、HASH、FULLTEXT 或 SPATIAL 索引时也不建临时表。有候选而账号缺少 CREATE TEMPORARY TABLES 时明确失败。 |
 | S311 同名与残留 | 复用 S309。开启后首次采集的隐式清单依次为 [k]、[]、[k]、[k]。重开 SQLite 后新增 ab(a,b)，仅显式组保留 k，其余均只剩 ab。关闭时的限制仍见 S309。 |
 | S312 多候选 | 同表含隐式 x、隐式 (z,y) 及显式 w。通常只建一张空临时表，一次 ALTER 添加三个唯一索引。仅前两项进入 implicitIndexes。相同有序列组合并探测，保留每个原索引名。库表列使用字典拼写，覆盖反引号、数字名。 |
-| S313 资源限制 | 按每张副本最多 64 个索引保守分批，每批从原表重新 LIKE。若无空位或服务器拒绝建表、加键、读取或清理，则停止。压缩表在严格模式下创建临时副本失败，应报告表名及原因。 |
+| S313 资源限制 | 按每张副本最多 64 个索引保守分批，每批从原表重新 LIKE。若无空位或最终无法建表、加键、读取或清理，则停止。压缩表遇到 3500 按 [S317 至 S321](#probe-privileges) 处理。 |
 | S314 结果可信 | 对照临时表 ALTER 前后索引，原始清单不符、探测键缺失或变为前缀、无关索引消失等均拒绝。创建成功后总是尝试 DROP TEMPORARY TABLE。首次失败没有断点，reset、syncSchema 失败保留原位点、表结构和待决 XA。 |
 | S315 窗口和连接 | 采集在 P0 和 P1 之间。串行和并发采集结果一致，每张副本的全部操作使用同一连接，连接总数沿用 S107。源表定义和数据不变，隔离环境 ROW 模式无其他写入时 GTID 集合和文件位置不变。 |
 | S316 重采集与续读 | 原有断点切换开关后直接恢复，结构不变。syncSchema 只刷新结构，reset 采集新起点。已探测的断点即使关闭开关也保留来源。DDL 回放不依赖临时表权限，不在 SQLite 中保存探测表和探测键。 |
 
+<a id="probe-privileges"></a>
+
+### S317 至 S321　压缩表探测与订阅账号权限
+
+沿用 `setDetectImplicitIndexes(true)`。以下按完整订阅流程列出账号权限，额外权限只在采集结构时按需使用。表过滤不缩小采集范围。
+
+| 使用场景 | 权限与范围 | 用途 |
+|---|---|---|
+| 基础订阅 | 订阅库 `SELECT`，全局 `REPLICATION CLIENT` 和 `REPLICATION SLAVE` | 采集字典、查看日志文件和位点、读取复制流。GTID、主备切换和 XA 无需 BACKUP_ADMIN 或 XA_RECOVER_ADMIN |
+| 开启探测且有候选 | 另需订阅库 `CREATE TEMPORARY TABLES` | 当前会话创建、修改和清理临时副本。无需业务表的 CREATE、ALTER、DROP 或写入权限 |
+| 严格模式下创建压缩副本返回 3500 | 另需全局 `SESSION_VARIABLES_ADMIN` 或已有的等效权限 | 只修改当前采集连接的 innodb_strict_mode。该权限允许修改其他受限会话变量，不能按库限定。无需授予 SUPER 或 SYSTEM_VARIABLES_ADMIN |
+
+未开启探测时，即使订阅库内有压缩表也沿用普通字典采集。权限不足时开启探测会明确失败，不自动关闭探测。不得修改全局设置。适用范围为 InnoDB 的 ROW_FORMAT=COMPRESSED 或 KEY_BLOCK_SIZE，与网络压缩和 binlog 事务压缩无关。
+
+| 场景 | 输入与验收 |
+|---|---|
+| S317 压缩表来源 | 分别使用 ROW_FORMAT=COMPRESSED、KEY_BLOCK_SIZE=8 和两者组合。隐式 k(a)、显式同名 k(a)、LIKE 复制、DROP FOREIGN KEY 后残留四组输出依次为 [k]、[]、[k]、[k]。重开断点新增覆盖索引后与源表一致。 |
+| S318 严格模式开启 | 只有首次 CREATE TEMPORARY TABLE ... LIKE 返回 3500 时允许重试一次。读取当前会话原值、临时关闭、重建、恢复后再核对索引。探测 ALTER 显式使用 ROW_FORMAT=DYNAMIC 和 KEY_BLOCK_SIZE=0。原表格式、数据、全局和会话原值均不变，隔离的 ROW 源位点和 GTID 集合不动。 |
+| S319 普通路径 | 会话严格模式本就关闭且能直接建副本，或普通表直接成功，每批仍为 5 条 SQL，零次 SET。无候选时零条探测 SQL。其他建表错误、ALTER 或清理阶段的 3500 均不进入重试。 |
+| S320 权限不足 | 仅有基础和临时表权限的账号可以探测普通表。严格模式下遇到压缩候选表，设置会话变量失败时报告表名和 1227 驱动原因。首次失败无断点，已有断点重采集失败不覆盖旧状态。 |
+| S321 失败清理 | 重建失败仍尝试恢复会话。恢复失败时停止，不执行探测 ALTER。成功创建的临时表总会尝试删除。多个阶段失败时保留首个未解决的异常，采集连接关闭，快照不发布。 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="compressed-probe-results"></a>
+
+### 压缩表探测与最小权限验证
+
+基于 5101fa3 的工作区，使用 PHP 8.5.11、PHPUnit 10.5.67。未加载 ext-zstd 时通过 3,154 项单元测试、18,770 个断言。加载 ext-zstd 0.19.1 后在两套隔离的 Docker GTID 主备执行单元、集成及兼容性套件，含 gh-ost 和 pt-online-schema-change，均无跳过。
+
+| MySQL | binlog_row_metadata | 测试数 | 断言 | 结果 |
+|---|---|---:|---:|---|
+| 8.0.46 | MINIMAL | 4,857 | 68,853 | 通过 |
+| 8.4.13 | FULL | 4,857 | 68,856 | 通过 |
+
+- [BootstrapTest](tests/Integration/BootstrapTest.php) 对比严格模式开启和关闭的采集结果，检查会话和全局原值、源表定义、数据及日志状态。重开 SQLite 后订阅五条新增覆盖索引的 ALTER，只有显式同名组保留原索引。
+- 使用独立测试账号验证权限边界。只读表、复制和临时表权限可探测普通表。严格模式下压缩表触发 1227，reset 保留原断点，首次初始化无断点。关闭探测可完成字典采集。加授 SESSION_VARIABLES_ADMIN 后重新开启探测，syncSchema 正确识别外键隐式索引。
+- [ImplicitIndexDetectorTest](tests/Unit/ImplicitIndexDetectorTest.php) 核对重试成功的 9 条 SQL，注入读取、设置、重建、恢复、ALTER 和清理故障。只有首次建副本的 3500 进入兼容流程，后续失败不重复建表，保留首个未解决的异常。
 
 <a id="index-probe-results"></a>
 
@@ -2289,7 +2327,7 @@ $checkpoint = $cdc->initialize();
 | 8.4.13 | FULL | 4,847 | 68,803 | 通过 |
 
 - [采集与回放](tests/Integration/BootstrapTest.php) 验证了 S309 的四种建表路径。开启探测并重开 SQLite 后，新增覆盖索引只在显式组保留原索引。32 张表串行和并发快照完全一致，探测前后源表定义、行、GTID 集合及文件位点均相同。继续订阅，覆盖 fx 和 fzy 后复用 fx，最终索引与 SHOW INDEX 一致。
-- [失败与恢复](tests/Integration/XaTest.php) 验证受限账号可直接续读。缺少临时表权限时 syncSchema 和 reset 均失败，断点和待决 XA 不变，随后收到 XA COMMIT 可正常交付。两版严格模式下，压缩表首次探测失败未写入断点。
+- [失败与恢复](tests/Integration/XaTest.php) 验证受限账号可直接续读。缺少临时表权限时 syncSchema 和 reset 均失败，断点和待决 XA 不变，随后收到 XA COMMIT 可正常交付。当时尚未实现压缩表重试，压缩表首次探测失败未写入断点。现行规则见 [S317 至 S321](#probe-privileges)。
 - [单元测试](tests/Unit/ImplicitIndexDetectorTest.php) 覆盖候选筛选、转义、去重、分批、索引清单不一致及清理失败。另在两版 MySQL 为仅有复制和读表权限的账号加授库级 CREATE TEMPORARY TABLES，实测 32 个显式索引和 1 个隐式外键索引分两批探测，快照保留全部 33 个索引，仅标记 generated_fk。
 
 <a id="member-results"></a>

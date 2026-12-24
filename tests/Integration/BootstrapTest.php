@@ -159,26 +159,109 @@ final class BootstrapTest extends MySqlTestCase
         });
     }
 
-    public function testImplicitIndexProbeRejectsCompressedTableInStrictMode(): void
+    public function testCompressedImplicitIndexesSurviveSnapshotAndReplay(): void
     {
-        $this->withDatabase(function (Connection $sql): void {
+        $this->withDatabase(function (Connection $sql, string $db): void {
+            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
+            $sql->query('CREATE TABLE ci (a INT, b INT, CONSTRAINT fi FOREIGN KEY(a) REFERENCES p(id))
+                ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
+            $sql->query('CREATE TABLE ce (a INT, b INT, KEY fe(a), CONSTRAINT fe FOREIGN KEY(a) REFERENCES p(id))
+                ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8');
+            $sql->query('CREATE TABLE ck (a INT, b INT, CONSTRAINT fk FOREIGN KEY(a) REFERENCES p(id))
+                ENGINE=InnoDB KEY_BLOCK_SIZE=8');
+            $sql->query('CREATE TABLE cloned LIKE ci');
+            $sql->query('CREATE TABLE residual (a INT, b INT, CONSTRAINT fr FOREIGN KEY(a) REFERENCES p(id))
+                ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
+            $sql->query('ALTER TABLE residual DROP FOREIGN KEY fr');
+            $sql->query('INSERT INTO p VALUES (1)');
+            $sql->query('INSERT INTO ci VALUES (1,2)');
+            $sql->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
+            $version = ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']);
+            $status = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
+            $before = $sql->query($status);
+            $definition = $sql->query('SHOW CREATE TABLE ci');
+            $rows = $sql->query('SELECT * FROM ci');
+            $this->config->setDetectImplicitIndexes(true);
+            $initial = (new MysqlCdc($this->config))->initialize();
+            $reader = new SchemaSnapshotReader($sql->query(...));
+            foreach ([1, 0] as $mode) {
+                $sql->query("SET SESSION innodb_strict_mode = {$mode}");
+                $settings = 'SELECT @@session.innodb_strict_mode, @@global.innodb_strict_mode';
+                $original = $sql->query($settings);
+                [, $metadata] = $reader->read($version, true);
+                self::assertSame($original, $sql->query($settings));
+                self::assertSame($initial->schemaMetadata, $metadata);
+            }
+            self::assertSame($before, $sql->query($status));
+            self::assertSame($definition, $sql->query('SHOW CREATE TABLE ci'));
+            self::assertSame($rows, $sql->query('SELECT * FROM ci'));
+
+            $this->config->setDetectImplicitIndexes(false);
+            $cdc = new MysqlCdc($this->config);
+            $schema = SchemaRepository::fromCheckpoint($cdc->initialize());
+            $expected = ['ci' => ['fi'], 'ce' => [], 'ck' => ['fk'], 'cloned' => ['fi'], 'residual' => ['fr']];
+            foreach ($expected as $name => $keys) {
+                self::assertSame($keys, $schema->getTable($db, $name)->implicitIndexes, $name);
+                $sql->query("ALTER TABLE {$name} ADD KEY ab(a,b)");
+            }
+            $remaining = count($expected);
+            $cdc->setOnTransaction(static function () use ($cdc, &$remaining): void {
+                if (--$remaining === 0) {
+                    $cdc->stop();
+                }
+            })->subscribe();
+            $schema = SchemaRepository::fromCheckpoint($cdc->getCheckpoint());
+            foreach ($expected as $name => $keys) {
+                $actual = array_unique(array_column($sql->query("SHOW INDEX FROM {$name}"), 'Key_name'));
+                self::assertEqualsCanonicalizing($keys ? ['ab'] : ['ab', 'fe'], $actual, $name);
+                self::assertEqualsCanonicalizing($actual, array_keys($schema->getTable($db, $name)->indexes()), $name);
+            }
+        });
+    }
+
+    public function testCompressedProbeOnlyNeedsSessionPrivilegeOnStrictRetry(): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db): void {
             if (!(int) $sql->query('SELECT @@global.innodb_strict_mode AS enabled')[0]['enabled']) {
                 self::markTestSkipped('需启用 innodb_strict_mode');
             }
-            $sql->query('CREATE TABLE compressed_t (id INT PRIMARY KEY, v INT, KEY k(v))
-                ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
-            $this->config->setDetectImplicitIndexes(true);
-            $cdc = new MysqlCdc($this->config);
+            $user = 'probe_' . bin2hex(random_bytes(6));
+            $password = bin2hex(random_bytes(12));
+            $sql->query("CREATE USER '{$user}'@'%' IDENTIFIED BY '{$password}'");
             try {
-                $cdc->initialize();
-                self::fail('压缩表不能创建临时副本');
-            } catch (BootstrapException $e) {
-                self::assertStringContainsString('compressed_t', $e->getMessage());
-                self::assertNotNull($e->getPrevious());
+                $sql->query("GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO '{$user}'@'%'");
+                $sql->query("GRANT SELECT, CREATE TEMPORARY TABLES ON `{$db}`.* TO '{$user}'@'%'");
+                $sql->query('CREATE TABLE ordinary (id INT PRIMARY KEY, v INT, KEY k(v))');
+                $this->config->setUser($user);
+                $this->config->setPassword($password);
+                $this->config->setDetectImplicitIndexes(true);
+                $cdc = new MysqlCdc($this->config);
+                $before = $cdc->initialize();
+                self::assertArrayHasKey('ordinary', $before->tables);
+                $sql->query('CREATE TABLE compressed_t (id INT, CONSTRAINT fk FOREIGN KEY(id) REFERENCES ordinary(id))
+                    ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
+                foreach (['reset', 'initialize'] as $method) {
+                    if ($method === 'initialize') {
+                        $cdc->clear();
+                    }
+                    try {
+                        $cdc->$method();
+                        self::fail('缺少调整会话变量的权限');
+                    } catch (BootstrapException $e) {
+                        self::assertStringContainsString('compressed_t', $e->getMessage());
+                        self::assertSame(1227, $e->getPrevious()?->getCode());
+                    }
+                    self::assertEquals($method === 'reset' ? $before : null, $cdc->getCheckpoint());
+                }
+                $this->config->setDetectImplicitIndexes(false);
+                self::assertArrayHasKey('compressed_t', $cdc->initialize()->tables);
+                $sql->query("GRANT SESSION_VARIABLES_ADMIN ON *.* TO '{$user}'@'%'");
+                $this->config->setDetectImplicitIndexes(true);
+                $refreshed = SchemaRepository::fromCheckpoint($cdc->syncSchema());
+                self::assertSame(['fk'], $refreshed->getTable($db, 'compressed_t')->implicitIndexes);
+            } finally {
+                $sql->query("DROP USER '{$user}'@'%'");
             }
-            self::assertNull($cdc->getCheckpoint());
-            $this->config->setDetectImplicitIndexes(false);
-            self::assertArrayHasKey('compressed_t', $cdc->initialize()->tables);
         });
     }
 

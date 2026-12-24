@@ -13,6 +13,7 @@ use Throwable;
 final class ImplicitIndexDetector
 {
     private const INDEX_LIMIT = 64;
+    private const COMPRESSED_TEMP_TABLE = 3500;
 
     /** @return list<string> 按原表索引顺序返回，列序相同的多个索引共用一个探测键。 */
     public static function detect(Closure $query, string $table, array $indexes): array
@@ -64,23 +65,58 @@ final class ImplicitIndexDetector
             }
         }
 
-        $query("CREATE TEMPORARY TABLE {$temp} LIKE " . self::quote($table));
+        $create = "CREATE TEMPORARY TABLE {$temp} LIKE " . self::quote($table);
+        $created = false;
         $removed = null;
         try {
+            $created = self::tryCreate($query, $create);
+            if (!$created) {
+                // 副本仍可能保留压缩选项。恢复严格模式后须在探测 ALTER 中一并清除。
+                $query('SET SESSION innodb_strict_mode = OFF');
+                try {
+                    $query($create);
+                    $created = true;
+                } finally {
+                    self::cleanup($query, 'SET SESSION innodb_strict_mode = ON', !$created);
+                }
+                array_unshift($add, 'ROW_FORMAT=DYNAMIC', 'KEY_BLOCK_SIZE=0');
+            }
             self::check($table, $query("SHOW INDEX FROM {$temp}"), $indexes);
             $query("ALTER TABLE {$temp} " . implode(', ', $add));
             $removed = self::check($table, $query("SHOW INDEX FROM {$temp}"), $indexes + $probes, $candidates);
         } finally {
-            try {
-                $query("DROP TEMPORARY TABLE {$temp}");
-            } catch (Throwable $cleanup) {
-                // 查询断线后清理也可能失败，优先保留首次异常及其传输故障分类。
-                if ($removed !== null) {
-                    throw $cleanup;
-                }
+            if ($created) {
+                self::cleanup($query, "DROP TEMPORARY TABLE {$temp}", $removed === null);
             }
         }
         return $removed;
+    }
+
+    /** 仅在严格模式阻止创建压缩副本时返回 false，允许当前会话重试一次。 */
+    private static function tryCreate(Closure $query, string $create): bool
+    {
+        try {
+            $query($create);
+            return true;
+        } catch (MySqlException $error) {
+            if ($error->getCode() !== self::COMPRESSED_TEMP_TABLE
+                || (int) $query('SELECT @@SESSION.innodb_strict_mode AS strict_mode')[0]['strict_mode'] !== 1) {
+                throw $error;
+            }
+            return false;
+        }
+    }
+
+    /** 断线时恢复和清理也可能失败，保留最初的异常及其传输故障分类。 */
+    private static function cleanup(Closure $query, string $sql, bool $alreadyFailed): void
+    {
+        try {
+            $query($sql);
+        } catch (Throwable $error) {
+            if (!$alreadyFailed) {
+                throw $error;
+            }
+        }
     }
 
     /** 仅本批候选允许整体消失。截断、列序变化或缺少探测键都不能作为隐式来源的证据。 */

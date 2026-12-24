@@ -1571,4 +1571,30 @@ flowchart TD
 - 仅读取普通非唯一 BTREE 候选，不依赖当前是否有外键。LIKE 复制、删除约束后仍可能留有自动生成的索引。按有序列去重，使用随机临时表名与探测键名，标识符按 MySQL 规则引用。副本为空，添加同列 UNIQUE 可覆盖原键，无需复制行或重建外键。优先每表一次 ALTER，按 64 减原索引数保守分批。
 - 每批以原表重新创建副本。ALTER 前核对原索引清单，之后验证探测键为预期的完整唯一键。原候选被覆盖而消失时标记隐式，显式键应保留。结果按原索引顺序输出，原表结构只增加 implicitIndexes。SQLite 断点沿用 v9，XA 载荷沿用 v5。
 - 仅对成功创建的临时表执行 DROP TEMPORARY TABLE。在异常路径也清理，保留最初的异常及驱动原因。采集连接退出时关闭。探测失败不发布快照，也不回退为普通字典结果。跨连接或跨批次不共享临时对象。
-- 有候选时需要 [CREATE TEMPORARY TABLES 权限](https://dev.mysql.com/doc/refman/8.4/en/create-temporary-table.html)。表空间、压缩表、分区或引擎限制可能阻止创建副本。每批增加 5 次查询，包括创建、两次 SHOW INDEX、一次 ALTER 和清理。没有候选的表不增加查询。探测不会增加运行期的连接数。
+- 有候选时需要 [CREATE TEMPORARY TABLES 权限](https://dev.mysql.com/doc/refman/8.4/en/create-temporary-table.html)。表空间、分区或引擎限制可能阻止创建副本。压缩表见[专门流程](#compressed-probe)。正常每批增加 5 次查询，包括创建、两次 SHOW INDEX、一次 ALTER 和清理。没有候选的表不增加查询。探测不会增加运行期的连接数。
+
+<a id="compressed-probe"></a>
+
+### 压缩表的会话级重试
+
+对应 [S317 至 S321](RFC.md#probe-privileges)。ImplicitIndexDetector 只在首次 CREATE TEMPORARY TABLE ... LIKE 收到 MySQL 3500 时进入以下分支。沿用 LIKE 保留索引来源，不能根据 SHOW CREATE 重写一份显式键定义。无需新开关、额外连接或持久化格式。
+
+```mermaid
+flowchart TD
+    A[创建临时副本] -->|直接成功| B[常规探测]
+    A -->|其他错误| X[采集失败]
+    A -->|3500| C[读取当前会话 innodb_strict_mode]
+    C -->|开启| D[仅当前会话临时关闭]
+    C -->|已关闭仍然报错| X
+    D -->|设置失败| X
+    D -->|成功| E[重试原建表语句一次]
+    E -->|成功或失败| F[恢复会话原值]
+    F -->|建表及恢复均成功| G[核对清单并用 DYNAMIC 和 KEY_BLOCK_SIZE=0 探测]
+    F -->|失败| H[清理已创建的副本并停止]
+    B --> I[核对结果并清理]
+    G --> I
+```
+
+- MySQL 的[临时表压缩规则](https://dev.mysql.com/doc/refman/8.4/en/innodb-compression-usage.html)允许非严格模式创建非压缩副本，但副本仍可能保留原表选项。恢复严格模式后在同一条探测 ALTER 中清除压缩选项，避免再次触发 3500。正常成功的路径不读取或修改会话变量。
+- 只有当前连接确实需要关闭严格模式时才涉及[受限会话变量权限](https://dev.mysql.com/doc/refman/8.4/en/system-variable-privileges.html)。每批独立处理，成功的重试批共 9 条 SQL。禁止修改 GLOBAL、修改源表或将关闭严格模式的范围扩展到其他探测。
+- 关闭成功后在 finally 中恢复。外层按建表成功标记执行 DROP TEMPORARY TABLE，覆盖已建表但恢复失败的情况。重建失败优先于恢复失败，恢复失败优先于清理失败。沿用采集器的异常传播、关闭连接和原子发布规则。

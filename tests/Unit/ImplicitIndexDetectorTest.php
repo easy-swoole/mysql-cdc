@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Runtime\ImplicitIndexDetector;
+use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
@@ -97,6 +98,98 @@ final class ImplicitIndexDetectorTest extends TestCase
         $this->expectException(BootstrapException::class);
         $this->expectExceptionMessage('索引名额');
         ImplicitIndexDetector::detect(static fn() => self::fail(), 't', array_fill(0, 64, self::KEY));
+    }
+
+    public function testCompressedCopyRestoresModeBeforeInspectingAndAltering(): void
+    {
+        $commands = [];
+        $query = static function (string $sql) use (&$commands) {
+            $commands[] = $sql;
+            return match (count($commands)) {
+                1 => throw new MySqlException('compressed', 3500),
+                2 => [['strict_mode' => '1']],
+                6 => [self::row('fk')],
+                8 => [self::row(explode('`', $commands[6])[3], unique: true)],
+                default => true,
+            };
+        };
+        self::assertSame(['fk'], ImplicitIndexDetector::detect($query, 'orders', ['fk' => self::KEY]));
+        $temp = explode(' ', $commands[0])[3];
+        self::assertSame([
+            "CREATE TEMPORARY TABLE {$temp} LIKE `orders`",
+            'SELECT @@SESSION.innodb_strict_mode AS strict_mode',
+            'SET SESSION innodb_strict_mode = OFF',
+            $commands[0],
+            'SET SESSION innodb_strict_mode = ON',
+            "SHOW INDEX FROM {$temp}",
+            "ALTER TABLE {$temp} ROW_FORMAT=DYNAMIC, KEY_BLOCK_SIZE=0, ADD UNIQUE INDEX "
+                . rtrim($temp, '`') . "_0` (`a`)",
+            "SHOW INDEX FROM {$temp}",
+            "DROP TEMPORARY TABLE {$temp}",
+        ], $commands);
+    }
+
+    #[TestWith(['other', ['CREATE']])]
+    #[TestWith(['read', ['CREATE', 'SELECT']])]
+    #[TestWith(['disabled', ['CREATE', 'SELECT']])]
+    #[TestWith(['denied', ['CREATE', 'SELECT', 'OFF']])]
+    #[TestWith(['retry', ['CREATE', 'SELECT', 'OFF', 'CREATE', 'ON']])]
+    #[TestWith(['restore', ['CREATE', 'SELECT', 'OFF', 'CREATE', 'ON', 'DROP']])]
+    #[TestWith(['alter', ['CREATE', 'SHOW', 'ALTER', 'DROP']])]
+    #[TestWith(['drop', ['CREATE', 'SHOW', 'ALTER', 'SHOW', 'DROP']])]
+    public function testProbeRetriesOnlyInitialCompressionErrorAndPreservesCause(string $failure, array $expected): void
+    {
+        $steps = [];
+        $query = static function (string $sql) use (&$steps, $failure) {
+            $step = match ($sql) {
+                'SET SESSION innodb_strict_mode = OFF' => 'OFF',
+                'SET SESSION innodb_strict_mode = ON' => 'ON',
+                default => explode(' ', $sql, 2)[0],
+            };
+            $steps[] = $step;
+            if ($step === 'CREATE') {
+                if ($failure === 'other') {
+                    throw new MySqlException('other', 1142);
+                }
+                if (count($steps) === 1 && !in_array($failure, ['alter', 'drop'], true)) {
+                    throw new MySqlException('disabled', 3500);
+                }
+                if ($failure === 'retry') {
+                    throw new MySqlException('retry', 3500);
+                }
+            }
+            if ($step === 'SELECT') {
+                if ($failure === 'read') {
+                    throw new MySqlException('read', 2013);
+                }
+                return [['strict_mode' => $failure === 'disabled' ? '0' : '1']];
+            }
+            if ($step === 'OFF' && $failure === 'denied') {
+                throw new MySqlException('denied', 1227);
+            }
+            if ($step === 'ON') {
+                throw new MySqlException('restore', 2013);
+            }
+            if ($step === 'SHOW') {
+                $temp = explode('`', $sql)[1];
+                return count($steps) === 2 ? [self::row('k')] : [self::row($temp . '_0', unique: true)];
+            }
+            if ($step === 'ALTER' && $failure === 'alter') {
+                throw new MySqlException('alter', 3500);
+            }
+            if ($step === 'DROP') {
+                throw new MySqlException('drop', 3500);
+            }
+            return true;
+        };
+        try {
+            ImplicitIndexDetector::detect($query, 'orders', ['k' => self::KEY]);
+            self::fail('探测异常必须上报');
+        } catch (BootstrapException $error) {
+            self::assertStringContainsString('orders', $error->getMessage());
+            self::assertSame($failure, $error->getPrevious()?->getMessage());
+        }
+        self::assertSame($expected, $steps);
     }
 
     #[TestWith(['create', 1])]
