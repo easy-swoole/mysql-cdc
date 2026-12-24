@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
@@ -162,6 +163,42 @@ final class XaTest extends MySqlTestCase
     }
 
     /** 子进程确认普通事务后保持读取，父进程观察 SQLite 的真实提交再发送 SIGKILL。 */
+    public function testImplicitIndexProbePermissionFailurePreservesPreparedXa(): void
+    {
+        $user = getenv('CDC_SUBSCRIBER_USER');
+        if (!$user) {
+            self::markTestSkipped('需要 CDC_SUBSCRIBER_USER 指向仅授予复制与读表权限的账号');
+        }
+        $this->runXa(function () use ($user): void {
+            $this->sql->query("ALTER TABLE {$this->table} ADD KEY k(v)");
+            $this->config->setUser($user);
+            $this->config->setPassword((string) getenv('CDC_SUBSCRIBER_PASSWORD'));
+            $this->cdc->initialize();
+            $this->prepare($this->a, 1);
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
+            $this->nextTransaction();
+            $before = $this->cdc->getCheckpoint();
+            $pending = $this->cdc->getPendingXaTransactions();
+            self::assertCount(1, $pending);
+            $this->config->setDetectImplicitIndexes(true);
+            self::assertEquals($before, $this->cdc->initialize());
+            foreach (['syncSchema', 'reset'] as $operation) {
+                try {
+                    $this->cdc->$operation();
+                    self::fail('缺少临时表权限时应停止采集');
+                } catch (BootstrapException $e) {
+                    self::assertStringContainsString($this->table, $e->getMessage());
+                    self::assertNotNull($e->getPrevious());
+                }
+                self::assertEquals($before, $this->cdc->getCheckpoint());
+                self::assertEquals($pending, $this->cdc->getPendingXaTransactions());
+            }
+            $this->resolve($this->a, true);
+            $this->nextTransaction();
+            self::assertSame([], $this->cdc->getPendingXaTransactions());
+        });
+    }
+
     public function testKillAfterLaterTransactionThenCommitAcrossRotation(): void
     {
         $this->runXa(function (): void {

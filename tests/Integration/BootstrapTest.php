@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Runtime\SchemaSnapshotReader;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
@@ -75,10 +76,22 @@ final class BootstrapTest extends MySqlTestCase
             $restored = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->initialize());
             $show = static fn(string $name) => $sql->query("SHOW CREATE TABLE {$name}")[0]['Create Table'];
             self::assertSame($show('implicit_t'), str_replace(['explicit_t', 'fk_b'], ['implicit_t', 'fk_a'], $show('explicit_t')));
-            $initial = SchemaRepository::fromCheckpoint($cdc->reset());
+            $base = $cdc->reset();
+            $initial = SchemaRepository::fromCheckpoint($base);
+            $this->config->setDetectImplicitIndexes(true);
+            self::assertEquals($base, $cdc->initialize());
+            $fresh = $cdc->syncSchema();
+            self::assertSame([$base->file, $base->position], [$fresh->file, $fresh->position]);
+            $detected = SchemaRepository::fromCheckpoint($fresh);
+            $reset = $cdc->reset();
+            self::assertSame($fresh->schemaMetadata, $reset->schemaMetadata);
+            $this->config->setDetectImplicitIndexes(false);
+            $reopened = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->initialize());
             foreach (['implicit_t' => 'fk_a', 'explicit_t' => 'fk_b', 'cloned_t' => 'fk_a', 'dropped_t' => 'fk_d'] as $name => $key) {
                 $known = $name === 'explicit_t' ? [] : [$key];
-                self::assertSame($known, $restored->getTable($db, $name)->implicitIndexes);
+                foreach ([$restored, $detected, $reopened] as $repo) {
+                    self::assertSame($known, $repo->getTable($db, $name)->implicitIndexes, $name);
+                }
                 // 标准字典看不到来源。仅记录采集能力，不能按名称误删显式索引。
                 self::assertSame([], $initial->getTable($db, $name)->implicitIndexes);
                 $ddl = "ALTER TABLE {$name} ADD INDEX ab(a,b)";
@@ -86,13 +99,86 @@ final class BootstrapTest extends MySqlTestCase
                 $actual = array_column($sql->query("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS
                     WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$name}' ORDER BY INDEX_NAME"), 'INDEX_NAME');
                 self::assertSame($known ? ['ab'] : ['ab', $key], $actual, $name);
-                foreach ([$continuous, $restored, $initial] as $repository) {
+                foreach ([$continuous, $restored, $initial, $detected, $reopened] as $repository) {
                     $repository->apply($db, $ddl);
                     $indexes = array_keys($repository->getTable($db, $name)->indexes());
                     sort($indexes);
                     self::assertSame($repository === $initial ? ['ab', $key] : $actual, $indexes, $name);
                 }
             }
+        });
+    }
+
+    public function testParallelImplicitIndexDetectionLeavesSourceUntouched(): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db): void {
+            $sql->query('CREATE TABLE p (a INT PRIMARY KEY, b INT, UNIQUE KEY ab(a,b))');
+            $sql->query('CREATE TABLE mix (id INT PRIMARY KEY, x INT, y INT, z INT, w INT,
+                KEY fw(w), CONSTRAINT fw FOREIGN KEY(w) REFERENCES p(a),
+                CONSTRAINT fx FOREIGN KEY(x) REFERENCES p(a),
+                CONSTRAINT fzy FOREIGN KEY(z,y) REFERENCES p(a,b))');
+            $sql->query('INSERT INTO p VALUES (1,2)');
+            $sql->query('INSERT INTO mix VALUES (10,1,2,1,1)');
+            for ($i = 0; $i < 30; ++$i) {
+                $sql->query("CREATE TABLE `copy``{$i}` LIKE mix");
+            }
+            $sql->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
+            $version = ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']);
+            $status = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
+            $before = $sql->query($status);
+            $definition = $sql->query('SHOW CREATE TABLE mix');
+            $rows = $sql->query('SELECT * FROM mix');
+            [$columns, $metadata] = (new SchemaSnapshotReader($sql->query(...)))->read($version, true);
+            $this->config->setDetectImplicitIndexes(true);
+            $cdc = new MysqlCdc($this->config);
+            $initial = $cdc->initialize();
+            self::assertSame($columns, $initial->tables);
+            self::assertSame($metadata, $initial->schemaMetadata);
+            self::assertSame($before, $sql->query($status));
+            self::assertSame($definition, $sql->query('SHOW CREATE TABLE mix'));
+            self::assertSame($rows, $sql->query('SELECT * FROM mix'));
+            $schema = SchemaRepository::fromCheckpoint($initial);
+            foreach (['mix', 'copy`0', 'copy`29'] as $name) {
+                self::assertSame(['fx', 'fzy'], $schema->getTable($db, $name)->implicitIndexes);
+            }
+
+            // 真实订阅回放覆盖索引，再复用已被淘汰的索引名。
+            $sql->query('ALTER TABLE mix ADD KEY xy(x,y), ADD KEY zyw(z,y,w), ADD KEY wy(w,y)');
+            $sql->query('ALTER TABLE mix ADD KEY fx(y)');
+            $count = 0;
+            $cdc->setOnTransaction(static function () use ($cdc, &$count): void {
+                if (++$count === 2) {
+                    $cdc->stop();
+                }
+            })->subscribe();
+            $table = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable($db, 'mix');
+            self::assertSame([], $table->implicitIndexes);
+            $actual = array_unique(array_column($sql->query('SHOW INDEX FROM mix'), 'Key_name'));
+            self::assertEqualsCanonicalizing(['PRIMARY', 'fw', 'xy', 'zyw', 'wy', 'fx'], $actual);
+            self::assertEqualsCanonicalizing($actual, array_keys($table->indexes()));
+        });
+    }
+
+    public function testImplicitIndexProbeRejectsCompressedTableInStrictMode(): void
+    {
+        $this->withDatabase(function (Connection $sql): void {
+            if (!(int) $sql->query('SELECT @@global.innodb_strict_mode AS enabled')[0]['enabled']) {
+                self::markTestSkipped('需启用 innodb_strict_mode');
+            }
+            $sql->query('CREATE TABLE compressed_t (id INT PRIMARY KEY, v INT, KEY k(v))
+                ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
+            $this->config->setDetectImplicitIndexes(true);
+            $cdc = new MysqlCdc($this->config);
+            try {
+                $cdc->initialize();
+                self::fail('压缩表不能创建临时副本');
+            } catch (BootstrapException $e) {
+                self::assertStringContainsString('compressed_t', $e->getMessage());
+                self::assertNotNull($e->getPrevious());
+            }
+            self::assertNull($cdc->getCheckpoint());
+            $this->config->setDetectImplicitIndexes(false);
+            self::assertArrayHasKey('compressed_t', $cdc->initialize()->tables);
         });
     }
 

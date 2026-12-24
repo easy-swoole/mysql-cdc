@@ -92,6 +92,6 @@ final class SnapshotBuilder
                     $read($worker->query(...));
                 }, $transport, $source);
             });
-        return $reader->read($version);
+        return $reader->read($version, $config->isDetectImplicitIndexes());
     }
 }

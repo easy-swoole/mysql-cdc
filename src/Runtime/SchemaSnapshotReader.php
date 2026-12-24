@@ -20,7 +20,7 @@ final class SchemaSnapshotReader
     private const EXTRA_CONNECTIONS = 3;
 
     /**
-     * @param Closure(string):array $query
+     * @param Closure(string):(array|bool) $query
      * @param null|Closure(Closure):void $withWorker 在独立会话内执行查询任务并关闭连接
      */
     public function __construct(
@@ -30,7 +30,7 @@ final class SchemaSnapshotReader
     }
 
     /** @return array{array, array} 按表名组织的有序列及库表元数据。 */
-    public function read(int $version): array
+    public function read(int $version, bool $detectImplicitIndexes = false): array
     {
         $rows = ($this->query)("SELECT t.TABLE_COLLATION, t.ENGINE, c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION,
                 c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.CHARACTER_SET_NAME,
@@ -73,19 +73,22 @@ final class SchemaSnapshotReader
                 $byTable[$table][$name]['prefixes'][$index['SEQ_IN_INDEX'] - 1] = (int) $index['SUB_PART'];
             }
         }
-        $this->readIndexes($byTable, $version);
+        $this->readIndexes($byTable, $version, $detectImplicitIndexes);
         foreach ($byTable as $table => $definitions) {
-            $metadata['tables'][$table]['indexes'] = $definitions;
+            if (!isset($metadata['tables'][$table])) {
+                throw new BootstrapException("索引所属表不在列清单中：{$table}");
+            }
+            $metadata['tables'][$table] = array_replace($metadata['tables'][$table], $definitions);
         }
         return [$tables, $metadata];
     }
 
     /** 在原表名下替换索引，协程完成顺序不影响快照顺序。 */
-    private function readIndexes(array &$byTable, int $version): void
+    private function readIndexes(array &$byTable, int $version, bool $detect): void
     {
         if (count($byTable) < self::PARALLEL_THRESHOLD || !$this->withWorker || Coroutine::getCid() < 0) {
             foreach ($byTable as $table => $indexes) {
-                $byTable[$table] = self::orderedIndexes($this->query, (string) $table, $indexes, $version);
+                $byTable[$table] = self::indexMetadata($this->query, (string) $table, $indexes, $version, $detect);
             }
             return;
         }
@@ -93,11 +96,11 @@ final class SchemaSnapshotReader
         $tables = array_keys($byTable);
         $next = 0;
         $failure = null;
-        $read = static function (Closure $query) use ($tables, $version, &$byTable, &$next, &$failure): void {
+        $read = static function (Closure $query) use ($tables, $version, $detect, &$byTable, &$next, &$failure): void {
             while ($failure === null && isset($tables[$next])) {
                 // 领取表名期间没有 I/O，每张表只交给一个协程。
                 $table = $tables[$next++];
-                $byTable[$table] = self::orderedIndexes($query, (string) $table, $byTable[$table], $version);
+                $byTable[$table] = self::indexMetadata($query, (string) $table, $byTable[$table], $version, $detect);
             }
         };
         $done = new Channel(self::EXTRA_CONNECTIONS);
@@ -132,8 +135,9 @@ final class SchemaSnapshotReader
     }
 
     /** STATISTICS 不区分默认和显式算法，也没有多个唯一键的声明顺序。 */
-    private static function orderedIndexes(Closure $query, string $table, array $indexes, int $version): array
-    {
+    private static function indexMetadata(
+        Closure $query, string $table, array $indexes, int $version, bool $detect,
+    ): array {
         $quoted = str_replace('`', '``', $table);
         $ddl = $query("SHOW CREATE TABLE `{$quoted}`")[0]['Create Table'];
         $ordered = [];
@@ -151,6 +155,13 @@ final class SchemaSnapshotReader
         if ($indexes) {
             throw new BootstrapException("建表语句缺少索引：{$table}." . array_key_first($indexes));
         }
-        return $ordered;
+        $metadata = ['indexes' => $ordered];
+        if ($detect) {
+            $implicit = ImplicitIndexDetector::detect($query, $table, $ordered);
+            if ($implicit) {
+                $metadata['implicitIndexes'] = $implicit;
+            }
+        }
+        return $metadata;
     }
 }

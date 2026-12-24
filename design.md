@@ -1000,7 +1000,7 @@ flowchart TD
 
 在同一连续日志历史中，[PREVIOUS_GTIDS 表示之前日志的 GTID 集合](https://dev.mysql.com/doc/refman/8.4/en/replication-gtids-lifecycle.html)。以完整 UUID、标签、序号检查成员关系。区间按左闭右开解析，完整检查所有标识、范围和尾部后才允许作出肯定或否定判断。未知编码只影响筛选，不得掩盖物理历史错误。顺序检查时 true 排除本文件，false 允许扫完本文件后早停，null 只允许继续按实际事件查找。无需维护持久化索引。
 
-字典查询和 P0、P1 仍由主连接负责。有索引表达到 32 张且已处于协程时，由主连接和至多 3 个临时连接分担 SHOW CREATE TABLE。各工作协程独占连接，核对 UUID、数据库、版本及大小写模式，沿用主连接配置和固定会话设置。只共享待处理表序列和按表名存放的结果。完成后按原顺序合并，遇错停止分配，等所有任务退出后传播首个错误。所有辅助查询及关闭均在 P1 之前完成。保留索引次序和显式算法，以便日后切换引擎时正确演进。
+字典查询和 P0、P1 仍由主连接负责。有索引表达到 32 张且已处于协程时，由主连接和至多 3 个临时连接分担 SHOW CREATE TABLE 和可选的[隐式索引探测](#index-probe)。各工作协程独占连接，核对 UUID、数据库、版本及大小写模式，沿用主连接配置和固定会话设置。只共享待处理表序列和按表名存放的结果。完成后按原顺序合并，遇错停止分配，等所有任务退出后传播首个错误。所有辅助查询及关闭均在 P1 之前完成。保留索引次序和显式算法，以便日后切换引擎时正确演进。
 
 ```mermaid
 flowchart TD
@@ -1543,6 +1543,32 @@ flowchart TD
 2. **统一判定**　普通字符列和 ENUM、SET 各自按类别计数。复用 Collation 规范化已提供的编号，二进制列使用 binary，冲突在创建 RowDecoder 前拒绝。没有元数据时不查当前库。TransactionBoundary 在完整流内记录本组是否实际演进订阅结构，组尾统一拒绝含结构变化的普通回滚。rows 仍逐行返回，不缓存整笔事务。只提供片段的独立 decode 保持原契约。
 3. **SQL 复用**　SQL 模块以 WeakMap 按不可变 Table 身份惰性缓存结构信息。值只引用列和候选列表，不引用表、事件或镜像。主键优先，每行依据 before 重新选择完整候选。DDL 产生新 Table 后自然隔离。未调用 toSql 的消费者无额外建表开销。
 
-**外键索引**　[两版 InnoDB 实测](RFC.md#member-results)表明，STATISTICS 和 SHOW CREATE 无法区分自动建立的索引与显式同名索引。LIKE 复制和 DROP FOREIGN KEY 后仍可能触发自动替换。连续 DDL 已知的隐式来源随 SQLite 快照保存。仅从字典初始化时保留已有索引，不按约束名或当前外键列表推断来源。此时后续新增覆盖索引可能导致普通索引清单与源库不同。引入 UNKNOWN 枚举本身无法恢复该信息，本轮不改索引模型。
+**外键索引**　默认关闭[临时表探测](#index-probe)。[两版 InnoDB 实测](RFC.md#member-results)表明，STATISTICS 和 SHOW CREATE 无法区分自动建立的索引与显式同名索引。LIKE 复制和 DROP FOREIGN KEY 后仍可能触发自动替换。连续 DDL 已知的隐式来源随 SQLite 快照保存。仅从字典初始化时保留已有索引，不按约束名或当前外键列表推断来源。此时后续新增覆盖索引可能导致普通索引清单与源库不同。可在采集时用空副本验证，沿用已有的 implicitIndexes。
 
 **独立进程查询**　轻量级断点查询保留待决。运行态查询沿用 getState()，不为此增加定时器、后台连接或 SQLite 轮询。
+
+<a id="index-probe"></a>
+
+## 初始化时探测隐式索引
+
+对应 [S310 至 S316](RFC.md#index-probe-cases)。Config 的 detectImplicitIndexes 默认 false。SnapshotBuilder 只将选项传给 SchemaSnapshotReader，不交给订阅会话或 SchemaRepository。字典与 SHOW CREATE 确定索引定义、顺序和算法后，逐表调用 ImplicitIndexDetector。每项工作沿用当前采集连接，不能在另一会话操作临时表。
+
+```mermaid
+flowchart TD
+    A[P0 与数据字典] --> B[按表核对 SHOW CREATE]
+    B --> C{开启且有候选}
+    C -->|否| H[合并有序表定义]
+    C -->|是| D[创建空临时副本并核对原索引]
+    D --> E[按列序批量添加唯一探测键]
+    E --> F[核对 SHOW INDEX 并记录消失的候选]
+    F --> G[删除会话临时表]
+    G -->|还有批次| D
+    G -->|完成| H
+    H --> I[P1 和原有采集窗口校验]
+    I --> J[按原子发布规则写入 SQLite]
+```
+
+- 仅读取普通非唯一 BTREE 候选，不依赖当前是否有外键。LIKE 复制、删除约束后仍可能留有自动生成的索引。按有序列去重，使用随机临时表名与探测键名，标识符按 MySQL 规则引用。副本为空，添加同列 UNIQUE 可覆盖原键，无需复制行或重建外键。优先每表一次 ALTER，按 64 减原索引数保守分批。
+- 每批以原表重新创建副本。ALTER 前核对原索引清单，之后验证探测键为预期的完整唯一键。原候选被覆盖而消失时标记隐式，显式键应保留。结果按原索引顺序输出，原表结构只增加 implicitIndexes。SQLite 断点沿用 v9，XA 载荷沿用 v5。
+- 仅对成功创建的临时表执行 DROP TEMPORARY TABLE。在异常路径也清理，保留最初的异常及驱动原因。采集连接退出时关闭。探测失败不发布快照，也不回退为普通字典结果。跨连接或跨批次不共享临时对象。
+- 有候选时需要 [CREATE TEMPORARY TABLES 权限](https://dev.mysql.com/doc/refman/8.4/en/create-temporary-table.html)。表空间、压缩表、分区或引擎限制可能阻止创建副本。每批增加 5 次查询，包括创建、两次 SHOW INDEX、一次 ALTER 和清理。没有候选的表不增加查询。探测不会增加运行期的连接数。

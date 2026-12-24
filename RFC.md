@@ -211,6 +211,7 @@ $cdc->setOnTransaction($consume)->subscribe(StartupMode::RESUME);
 
 | 开关 | 开启后的行为 | 不覆盖的情形 |
 |---|---|---|
+| `setDetectImplicitIndexes(true)` | 仅在采集快照时用会话临时表识别隐式索引，默认关闭 | 有候选表时需要 CREATE TEMPORARY TABLES。探测失败不发布快照，见 [S310 至 S316](#index-probe-cases) |
 | `setCheckCascadingForeignKeys(true)` | 采集时拒绝目标库已有的 CASCADE、SET NULL 外键，运行时拒绝订阅库新增此类外键 | 不补造缺失的级联行事件 |
 | `setAllowPartialRowImages(true)` | 允许订阅交付部分列，缺列没有键，SQL NULL 有键且值为 null | 不填补缺失列。局部 JSON 差异仍需完整旧文档 |
 
@@ -758,6 +759,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S310 至 S316](#index-probe-cases) | [临时表探测验证](#index-probe-results) | [采集阶段探测](design.md#index-probe) |
 | [S302 至 S309](#member-cases) | [成员、结构与 SQL 验证](#member-results) | [结构复用与索引来源限制](design.md#member-and-layout) |
 | [S292 至 S301](#contract-cases) | [名称、异常与确认验证](#contract-results) | [消费契约](design.md#contract-design) |
 | [S280 至 S291](#boundary-cases) | [排序规则、事务边界和展开限制验证](#boundary-results) | [统一事务边界](design.md#boundary-design) |
@@ -2247,9 +2249,48 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | S308 宽表 | 8、128、512 列，首列为主键。各生成 5,000 条 DELETE，核对模板和参数。结构只按需分析一次，最后引用释放后可回收。记录耗时，不规定机器相关阈值。 |
 | S309 独立验证 | MySQL 8.0、8.4 分别构造隐式外键索引和显式同名索引，比较 SHOW CREATE、字典采集、连续演进及 SQLite 重开后 ADD KEY ab(a,b) 的索引集合。另测 LIKE 和先删外键。记录差异，不按名称猜测来源。 |
 
+<a id="index-probe-cases"></a>
+
+### S310 至 S316　初始化探测隐式索引
+
+```php
+$config->setDetectImplicitIndexes(true);
+$cdc = new MysqlCdc($config);
+$checkpoint = $cdc->initialize();
+```
+
+开关默认关闭，原有只读采集账号可继续使用。仅在首次采集、reset（含 afterGtid）和 syncSchema 读取字典时生效。开启后不会修补已有断点。普通恢复、重连、换源、seek 和实时 DDL 演进不执行探测。需要刷新时沿用 syncSchema 的结构适用性前提。
+
+采集范围是订阅库的全部表。表过滤只影响交付，不能用来跳过探测。每批只修改会话内的空副本，不复制数据行。除原有权限外，有候选时采集账号还需在订阅库具备 `CREATE TEMPORARY TABLES`。分区、表空间或存储引擎限制可能导致 MySQL 拒绝创建副本。此时采集报错，不发布部分结果。
+
+| 场景 | 输入与验收 |
+|---|---|
+| S310 开关和权限 | 关闭时临时表 SQL 为零。开启后仅有主键、唯一键、前缀、表达式、HASH、FULLTEXT 或 SPATIAL 索引时也不建临时表。有候选而账号缺少 CREATE TEMPORARY TABLES 时明确失败。 |
+| S311 同名与残留 | 复用 S309。开启后首次采集的隐式清单依次为 [k]、[]、[k]、[k]。重开 SQLite 后新增 ab(a,b)，仅显式组保留 k，其余均只剩 ab。关闭时的限制仍见 S309。 |
+| S312 多候选 | 同表含隐式 x、隐式 (z,y) 及显式 w。通常只建一张空临时表，一次 ALTER 添加三个唯一索引。仅前两项进入 implicitIndexes。相同有序列组合并探测，保留每个原索引名。库表列使用字典拼写，覆盖反引号、数字名。 |
+| S313 资源限制 | 按每张副本最多 64 个索引保守分批，每批从原表重新 LIKE。若无空位或服务器拒绝建表、加键、读取或清理，则停止。压缩表在严格模式下创建临时副本失败，应报告表名及原因。 |
+| S314 结果可信 | 对照临时表 ALTER 前后索引，原始清单不符、探测键缺失或变为前缀、无关索引消失等均拒绝。创建成功后总是尝试 DROP TEMPORARY TABLE。首次失败没有断点，reset、syncSchema 失败保留原位点、表结构和待决 XA。 |
+| S315 窗口和连接 | 采集在 P0 和 P1 之间。串行和并发采集结果一致，每张副本的全部操作使用同一连接，连接总数沿用 S107。源表定义和数据不变，隔离环境 ROW 模式无其他写入时 GTID 集合和文件位置不变。 |
+| S316 重采集与续读 | 原有断点切换开关后直接恢复，结构不变。syncSchema 只刷新结构，reset 采集新起点。已探测的断点即使关闭开关也保留来源。DDL 回放不依赖临时表权限，不在 SQLite 中保存探测表和探测键。 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="index-probe-results"></a>
+
+### 临时表探测验证
+
+基于 ac2ee3c 的工作区。PHP 8.5.11、PHPUnit 10.5.67。未加载 ext-zstd 时通过 3,145 项单元测试、18,744 个断言。加载 ext-zstd 0.19.1 后，使用两套独立的 Docker GTID 主备执行单元、集成和兼容性套件，均无跳过。
+
+| MySQL | binlog_row_metadata | 测试数 | 断言 | 结果 |
+|---|---|---:|---:|---|
+| 8.0.46 | MINIMAL | 4,847 | 68,800 | 通过 |
+| 8.4.13 | FULL | 4,847 | 68,803 | 通过 |
+
+- [采集与回放](tests/Integration/BootstrapTest.php) 验证了 S309 的四种建表路径。开启探测并重开 SQLite 后，新增覆盖索引只在显式组保留原索引。32 张表串行和并发快照完全一致，探测前后源表定义、行、GTID 集合及文件位点均相同。继续订阅，覆盖 fx 和 fzy 后复用 fx，最终索引与 SHOW INDEX 一致。
+- [失败与恢复](tests/Integration/XaTest.php) 验证受限账号可直接续读。缺少临时表权限时 syncSchema 和 reset 均失败，断点和待决 XA 不变，随后收到 XA COMMIT 可正常交付。两版严格模式下，压缩表首次探测失败未写入断点。
+- [单元测试](tests/Unit/ImplicitIndexDetectorTest.php) 覆盖候选筛选、转义、去重、分批、索引清单不一致及清理失败。另在两版 MySQL 为仅有复制和读表权限的账号加授库级 CREATE TEMPORARY TABLES，实测 32 个显式索引和 1 个隐式外键索引分两批探测，快照保留全部 33 个索引，仅标记 generated_fk。
 
 <a id="member-results"></a>
 
@@ -2274,7 +2315,7 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | LIKE 复制第一张表 | ab | ab | ab、k |
 | 自动建索引后先删除外键 | ab | ab | ab、k |
 
-后三列出现差异的根因是现有字典采集无法判定 k 的来源。多保留的普通索引不会被选作唯一定位键，但后续同名建索引可能触发重复索引错误。此项记录实测边界，未承诺从字典还原隐式来源。
+后三列出现差异的根因是仅凭标准字典无法判定 k 的来源。默认关闭探测时仍适用，开启后的行为见 [S310 至 S316](#index-probe-cases)。多保留的普通索引不会被选作唯一定位键，但后续同名建索引可能触发重复索引错误。此项记录实测边界，未承诺从字典还原隐式来源。
 
 <a id="contract-results"></a>
 
