@@ -16,7 +16,7 @@ use PDO;
 /** @internal 分支头、块和断点的写入由 CheckpointStore 的同一事务保护。 */
 final class XaStore
 {
-    private const VERSION = 6;
+    private const VERSION = 7;
     // 版本、准备时间、行数、块数、总字节数、分支摘要。
     private const HEADER_SIZE = 21 + 32;
 

@@ -102,7 +102,7 @@ final class SchemaRepository
         return $changes;
     }
 
-    /** 导出指定库的有序列和索引，供后续与消费位点一起保存。 */
+    /** 导出指定库的有序列和主键，供后续与消费位点一起保存。 */
     public function snapshot(string $database): array
     {
         $database = $this->normalize($database);

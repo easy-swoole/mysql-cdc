@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Config;
@@ -43,25 +44,23 @@ final class DirectResumeTest extends ReplicaTestCase
                 ++$connecting;
                 $connect();
             });
-            $identity = null;
             $error = new \RuntimeException('读取字典失败');
             foreach ([0, 1] as $index) {
                 $operation = static function (Connection $db, array $source) use (
-                    &$connections, &$identity, $error, $fail,
-                ): int {
+                    &$connections, $error, $fail,
+                ): Checkpoint {
                     $connections[] = $db;
-                    $identity = $source;
                     self::assertTrue($db->isConnected());
                     $logs = $db->query('SHOW BINARY LOGS');
                     if ($fail) {
                         throw $error;
                     }
-                    return count($logs);
+                    self::assertCount(1, $logs);
+                    return new Checkpoint($source['uuid'], 'test', $logs[0]['Log_name'], 4, [], [], 0);
                 };
                 try {
-                    $count = SourceInspector::withConnection(clone $config, $operation, $transport, $identity);
+                    SourceInspector::inspect($config, false, $operation, $transport);
                     self::assertFalse($fail);
-                    self::assertSame(1, $count);
                 } catch (\RuntimeException $caught) {
                     self::assertTrue($fail);
                     self::assertSame($error, $caught);
@@ -69,7 +68,7 @@ final class DirectResumeTest extends ReplicaTestCase
                 self::assertFalse($connections[$index]->isConnected());
             }
             self::assertNotSame($connections[0], $connections[1]);
-            self::assertSame(1, $connecting);
+            self::assertSame(2, $connecting);
         });
     }
 

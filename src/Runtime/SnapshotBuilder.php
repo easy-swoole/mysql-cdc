@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Runtime;
 
-use Closure;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBaseline;
@@ -20,8 +19,8 @@ use EasySwoole\Mysqli\Protocol\Connection;
 /** @internal 在同一实例固定起点，采集结构、验证窗口并重建起始集合。 */
 final class SnapshotBuilder
 {
-    // 主连接和并行采集会话必须看到相同的物理列，8.0.30 起显式显示生成的不可见主键。
-    private const SNAPSHOT_SESSION = "SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''"
+    // 8.0.30 起显式显示生成的不可见主键。
+    private const SNAPSHOT_SESSION = "SET SESSION sql_mode = ''"
         . " /*!80030 , SESSION show_gipk_in_create_table_and_information_schema = ON */";
 
     public static function capture(
@@ -33,7 +32,7 @@ final class SnapshotBuilder
         $version = ServerVersion::number($source['version'])
             ?? throw new BootstrapException("无法识别源版本：{$source['version']}");
         $sql = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
-        // 专用采集连接使用固定引号和转义规则，避免受源库默认 SQL_MODE 影响。
+        // 专用采集连接使用固定转义规则，避免受源库默认 SQL_MODE 影响。
         $connection->query(self::SNAPSHOT_SESSION);
         $baseline = $config->isGtidMode() && !$schemaOnly ? new GtidBaseline() : null;
         if ($afterGtid !== null) {
@@ -43,7 +42,7 @@ final class SnapshotBuilder
         }
         // 记录采集前的起点。结束时只允许同一文件内可验证的普通行事务和独立视图变更。
         $before = SourceInspector::position($connection, $sql);
-        [$tables, $metadata] = self::dictionary($connection, $source, $config, $transport, $version);
+        [$tables, $metadata] = self::dictionary($connection, $config);
         [$file, $position] = $before;
         [$lastFile, $end] = SourceInspector::position($connection, $sql);
         if ($lastFile !== $file || $end < $position) {
@@ -76,9 +75,8 @@ final class SnapshotBuilder
             $tables, $metadata, $lowerCaseTableNames, gtidSet: $baseline->value(), sourceAddress: $config->address());
     }
 
-    private static function dictionary(
-        Connection $connection, array $source, Config $config, ?TransportFailure $transport, int $version,
-    ): array {
+    private static function dictionary(Connection $connection, Config $config): array
+    {
         if ($config->isCheckCascadingForeignKeys()) {
             $cascade = $connection->query("SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
                 WHERE CONSTRAINT_SCHEMA = DATABASE() AND (UPDATE_RULE IN ('CASCADE','SET NULL')
@@ -87,13 +85,6 @@ final class SnapshotBuilder
                 throw new BootstrapException("级联外键可能缺少行事件：{$cascade[0]['TABLE_NAME']}.{$cascade[0]['CONSTRAINT_NAME']}");
             }
         }
-        $reader = new SchemaSnapshotReader($connection->query(...),
-            static function (Closure $read) use ($config, $source, $transport): void {
-                SourceInspector::withConnection(clone $config, static function (Connection $worker) use ($read): void {
-                    $worker->query(self::SNAPSHOT_SESSION);
-                    $read($worker->query(...));
-                }, $transport, $source);
-            });
-        return $reader->read($version, $config->isDetectImplicitIndexes());
+        return (new SchemaSnapshotReader($connection->query(...)))->read();
     }
 }

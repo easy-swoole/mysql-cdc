@@ -51,7 +51,6 @@ final class TableEvolutionTest extends TestCase
         $table = $r->getTable('shop', 't');
         self::assertSame(['b','a','c'], $table->getColumnNames());
         self::assertSame(['b'], $table->getPrimaryKey());
-        self::assertSame(['a','c'], $table->getIndexes()['ix']['columns']);
         $r->apply('shop', 'ALTER TABLE t CHANGE a z INT, ADD a VARCHAR(10)');
         self::assertSame(['b','z','c','a'], $r->getTable('shop', 't')->getColumnNames());
     }
@@ -71,7 +70,7 @@ final class TableEvolutionTest extends TestCase
         }
     }
 
-    public function testAlterPublishesNewColumnOrderAndRenamesIndexMembers(): void
+    public function testAlterPublishesNewColumnOrderAndPreservesPrimaryKeyOrder(): void
     {
         $schema = OrdersSchema::create();
         $before = $schema->getTable('shop', 'orders');
@@ -81,7 +80,7 @@ final class TableEvolutionTest extends TestCase
         $table = $schema->getTable('shop', 'orders');
         self::assertSame(['id', 'tenant', 'name'], $before->getColumnNames());
         self::assertSame(['tenant', 'id', 'status', 'title'], $table->getColumnNames());
-        self::assertSame(['title', 'id'], $table->getIndexes()['ix']['columns']);
+        self::assertSame(['tenant', 'id'], $table->getPrimaryKey());
         self::assertSame("enum('a,b','x''y')", $table->getColumn('status')['COLUMN_TYPE']);
         self::assertSame('latin1_swedish_ci', $table->getColumn('status')['COLLATION_NAME']);
     }
@@ -102,7 +101,7 @@ final class TableEvolutionTest extends TestCase
         $column = $schema->getTable('db', 't')->getColumn('a');
         self::assertSame($nullable, $column['IS_NULLABLE']);
         self::assertSame('auto_increment', $column['EXTRA']);
-        self::assertSame('MUL', $column['COLUMN_KEY']);
+        self::assertArrayNotHasKey('COLUMN_KEY', $column);
     }
 
     public function testPositionUsesFinalNamesAndPreservesEqualTypeColumns(): void

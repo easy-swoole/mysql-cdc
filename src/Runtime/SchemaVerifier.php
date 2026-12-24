@@ -19,38 +19,12 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
-use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\TransactionLimits;
 
 /** @internal 共用连续性检查，分段判断历史结构适用性和采集窗口安全性。 */
 final class SchemaVerifier
 {
-    /** 刷新替换整个库。索引同名同定义也可能已被重建，不能据此继承来源。 */
-    public static function verifyRefresh(Checkpoint $old, Checkpoint $fresh, bool $detected): void
-    {
-        if ($detected || !self::hasImplicitIndexes($old)) {
-            return;
-        }
-        foreach ($fresh->schemaMetadata['tables'] ?? [] as $table => $metadata) {
-            foreach ($metadata['indexes'] as $name => $index) {
-                if (SnapshotCodec::decodeIndex($index)->isImplicitCandidate()) {
-                    throw new BootstrapException("旧断点含隐式索引，刷新时未探测候选索引 {$table}.{$name}，请开启 setDetectImplicitIndexes(true)");
-                }
-            }
-        }
-    }
-
-    private static function hasImplicitIndexes(Checkpoint $checkpoint): bool
-    {
-        foreach ($checkpoint->schemaMetadata['tables'] ?? [] as $metadata) {
-            if (!empty($metadata['implicitIndexes'])) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     public static function verifyReset(
         array $current, BinlogScanner $scanner, Checkpoint $checkpoint, array $upper,
         string $file, int $position, int $end, ?TransactionLimits $limits = null,

@@ -7,7 +7,6 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
-use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
@@ -163,7 +162,7 @@ final class XaTest extends MySqlTestCase
         self::assertCount($pending, $this->savedIds());
     }
 
-    public function testRejectedRefreshPreservesIndexOriginAndPendingXa(): void
+    public function testRefreshPreservesPendingXaAcrossForeignKeyIndexChange(): void
     {
         $this->runXa(function (): void {
             $table = $this->table . '_child';
@@ -179,13 +178,9 @@ final class XaTest extends MySqlTestCase
                 $before = $this->cdc->getCheckpoint();
                 $pending = $this->cdc->getPendingXaTransactions();
                 self::assertCount(1, $pending);
-                try {
-                    $this->cdc->syncSchema();
-                    self::fail('刷新将丢失从建表 DDL 获得的隐式来源');
-                } catch (BootstrapException $e) {
-                    self::assertStringContainsString('setDetectImplicitIndexes(true)', $e->getMessage());
-                }
-                self::assertEquals($before, $this->cdc->getCheckpoint());
+                $fresh = $this->cdc->syncSchema();
+                self::assertSame($before->position, $fresh->position);
+                self::assertSame($before->gtidSet, $fresh->gtidSet);
                 self::assertSame($pending, $this->cdc->getPendingXaTransactions());
                 $this->sql->query("ALTER TABLE {$table} ADD KEY ab(a,b)");
                 $this->sql->query("ALTER TABLE {$table} ADD KEY {$table}(b)");
@@ -193,7 +188,7 @@ final class XaTest extends MySqlTestCase
                 $this->nextTransaction();
                 $this->nextTransaction();
                 $schema = SchemaRepository::fromCheckpoint($this->cdc->getCheckpoint());
-                self::assertSame(['b'], $schema->getTable('cdc_test', $table)->indexes()[$table]->columns());
+                self::assertSame(['id'], $schema->getTable('cdc_test', $table)->getPrimaryKey());
                 $this->resolve($this->a, true);
                 self::assertSame(1, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
                 self::assertSame([], $this->cdc->getPendingXaTransactions());
@@ -203,7 +198,7 @@ final class XaTest extends MySqlTestCase
         });
     }
 
-    public function testImplicitIndexProbePermissionFailurePreservesPreparedXa(): void
+    public function testReadOnlyRefreshPreservesPreparedXa(): void
     {
         $user = getenv('CDC_SUBSCRIBER_USER');
         if (!$user) {
@@ -220,19 +215,10 @@ final class XaTest extends MySqlTestCase
             $before = $this->cdc->getCheckpoint();
             $pending = $this->cdc->getPendingXaTransactions();
             self::assertCount(1, $pending);
-            $this->config->setDetectImplicitIndexes(true);
             self::assertEquals($before, $this->cdc->initialize());
-            foreach (['syncSchema', 'reset'] as $operation) {
-                try {
-                    $this->cdc->$operation();
-                    self::fail('缺少临时表权限时应停止采集');
-                } catch (BootstrapException $e) {
-                    self::assertStringContainsString($this->table, $e->getMessage());
-                    self::assertNotNull($e->getPrevious());
-                }
-                self::assertEquals($before, $this->cdc->getCheckpoint());
-                self::assertEquals($pending, $this->cdc->getPendingXaTransactions());
-            }
+            $fresh = $this->cdc->syncSchema();
+            self::assertSame($before->position, $fresh->position);
+            self::assertEquals($pending, $this->cdc->getPendingXaTransactions());
             $this->resolve($this->a, true);
             $this->nextTransaction();
             self::assertSame([], $this->cdc->getPendingXaTransactions());
@@ -278,26 +264,65 @@ final class XaTest extends MySqlTestCase
         });
     }
 
-    public function testPreparedDescendingIndexSurvivesRestart(): void
+    /** S346、S349。XA 和普通事务的文件在后续换键、重开后仍能按原键反向定位。 */
+    public function testMixedAlterDoesNotChangeEarlierSpilledKeys(): void
     {
         $this->runXa(function (): void {
             $this->config->setTransactionBufferBytes(1);
-            $this->sql->query("ALTER TABLE {$this->table} ADD INDEX iv(v(5) DESC,id)");
+            $this->sql->query("ALTER TABLE {$this->table} DROP v, ADD a INT NOT NULL, ADD b INT NOT NULL");
+            $this->cdc->initialize();
+            $this->sql->query("XA START {$this->a}");
+            $this->sql->query("INSERT INTO {$this->table} VALUES(1,7,8)");
+            $this->sql->query("XA END {$this->a}");
+            $this->sql->query("XA PREPARE {$this->a}");
+            $this->pending[$this->a] = true;
+            $this->sql->query("INSERT INTO {$this->table} VALUES(2,8,9)");
+            $ordinary = $this->nextTransaction();
+            $this->cdc = new MysqlCdc($this->config);
+            $this->resolve($this->a, true);
+            $xa = $this->nextTransaction();
+            self::assertTrue($xa->isXa());
+            $ddl = "ALTER TABLE {$this->table} ADD KEY ix(a), MODIFY b INT NOT NULL FIRST, "
+                . "DROP PRIMARY KEY, ADD PRIMARY KEY(a,b), ADD UNIQUE KEY uk(id)";
+            $this->sql->query($ddl);
+            $change = $this->nextTransaction();
+            self::assertCount(1, $change->getEvents());
+            self::assertSame($ddl, $change->getEvents()[0]->getSql());
+            $this->cdc = new MysqlCdc($this->config);
+            $this->sql->query("DELETE FROM {$this->table} WHERE id=1");
+            $delete = $this->nextTransaction()->getEvents()[0];
+            self::assertSame(['b' => 8, 'id' => 1, 'a' => 7], $delete->getBefore());
+            self::assertSame([7,8], $delete->toSql()->parameters);
+            self::assertSame([1], $delete->toSql(['id'])->parameters);
+            foreach ([1 => $xa, 2 => $ordinary] as $id => $transaction) {
+                self::assertTrue($transaction->getEvents()->isFileBacked());
+                $inverse = $transaction->toBackEvents()[0];
+                self::assertSame(['id'], $inverse->getPrimaryKey());
+                self::assertSame([$id], $inverse->toSql()->parameters);
+            }
+        });
+    }
+
+    public function testPreparedDescendingPrimaryKeySurvivesRestart(): void
+    {
+        $this->runXa(function (): void {
+            $this->config->setTransactionBufferBytes(1);
+            $this->sql->query("ALTER TABLE {$this->table} DROP PRIMARY KEY, MODIFY v VARBINARY(30) NOT NULL, ADD PRIMARY KEY(v(5) DESC,id)");
             $this->cdc = new MysqlCdc($this->config);
             $this->cdc->initialize();
             $this->prepare($this->a, 1);
-            $this->sql->query("INSERT INTO {$this->table} VALUES (2,NULL)");
+            $this->sql->query("INSERT INTO {$this->table} VALUES (2,0x02)");
             self::assertFalse($this->nextTransaction()->isXa());
             $this->cdc = new MysqlCdc($this->config);
             $this->resolve($this->a, true);
             $tx = $this->nextTransaction();
             self::assertTrue($tx->isXa());
             self::assertTrue($tx->getEvents()->isFileBacked());
-            $index = $tx->getEvents()[0]->getSchema()->indexes()['iv'];
-            self::assertSame(['v', 'id'], $index->columns());
-            self::assertSame(5, $index->parts[0]->prefixLength);
-            self::assertTrue($index->parts[0]->descending);
-            self::assertFalse($index->parts[1]->descending);
+            $table = $tx->getEvents()[0]->getSchema();
+            self::assertSame(['v', 'id'], $table->getPrimaryKey());
+            self::assertSame(5, $table->primaryKey[0]->prefixLength);
+            self::assertTrue($table->primaryKey[0]->descending);
+            self::assertFalse($table->primaryKey[1]->descending);
         });
     }
 

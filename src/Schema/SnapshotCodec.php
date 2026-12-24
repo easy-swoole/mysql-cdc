@@ -6,7 +6,6 @@ namespace EasySwoole\MysqlCdc\Schema;
 
 use EasySwoole\MysqlCdc\Schema\Builder\ColumnResolver;
 use EasySwoole\MysqlCdc\Schema\Enum\GeneratedType;
-use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\Parser\Lexer;
 use EasySwoole\MysqlCdc\Schema\Parser\TypeParser;
 
@@ -33,7 +32,7 @@ final class SnapshotCodec
         $s->finish();
         return new Column(
             $row['COLUMN_NAME'], $type, $row['IS_NULLABLE'] === 'YES', $row['COLLATION_NAME'],
-            self::decodeAttributes($row, $normalized), $row['ORDINAL_POSITION'], $row['COLUMN_KEY'],
+            self::decodeAttributes($row, $normalized), $row['ORDINAL_POSITION'],
         );
     }
 
@@ -54,27 +53,13 @@ final class SnapshotCodec
         );
     }
 
-    public static function decodeIndex(array $row, ?string $name = null, bool $implicit = false): Index
-    {
-        $kind = IndexType::tryFrom(strtolower($row['type'] ?? 'btree'))
-            ?? throw new SchemaException("不支持的索引类型：{$row['type']}");
-        $parts = [];
-        foreach ($row['columns'] as $i => $column) {
-            $parts[] = new IndexPart($column, $row['prefixes'][$i] ?? null, $row['descending'][$i] ?? false);
-        }
-        return new Index(
-            $row['unique'], $parts,
-            kind: $kind, name: $name, implicit: $implicit, explicitAlgorithm: $row['explicitAlgorithm'] ?? false,
-        );
-    }
-
     public static function decodeTable(array $rows, array $metadata): Table
     {
         if (!isset($metadata['collation'])) {
             throw new SchemaException('快照缺少表默认排序规则');
         }
-        if (!is_array($metadata['indexes'] ?? null)) {
-            throw new SchemaException('快照缺少索引定义');
+        if (!is_array($metadata['primaryKey'] ?? null) || !array_is_list($metadata['primaryKey'])) {
+            throw new SchemaException('快照缺少有序主键定义');
         }
         $columns = [];
         $raw = $metadata['rawExpressions'] ?? [];
@@ -85,12 +70,24 @@ final class SnapshotCodec
             $columns[] = self::decodeColumn($row, !in_array($row['COLUMN_NAME'], $raw, true));
         }
 
-        $indexes = [];
-        $implicit = $metadata['implicitIndexes'] ?? [];
-        foreach ($metadata['indexes'] as $name => $index) {
-            $indexes[$name] = self::decodeIndex($index, (string) $name, in_array((string) $name, $implicit, true));
+        $primaryKey = [];
+        foreach ($metadata['primaryKey'] as $part) {
+            $primaryKey[] = new IndexPart($part['column'], $part['prefixLength'] ?? null, $part['descending'] ?? false);
         }
-        return new Table($columns, $metadata['collation'], $indexes, $metadata['engine'] ?? 'INNODB');
+        return new Table($columns, $metadata['collation'], $primaryKey, $metadata['engine'] ?? 'INNODB');
+    }
+
+    /** 采集、DDL 和事务载荷共用同一主键成员格式。 */
+    public static function primaryPart(string $column, ?int $length, bool $descending): array
+    {
+        $part = ['column' => $column];
+        if ($length !== null) {
+            $part['prefixLength'] = $length;
+        }
+        if ($descending) {
+            $part['descending'] = true;
+        }
+        return $part;
     }
 
     /** @param array<string,Table> $tables */
@@ -116,13 +113,12 @@ final class SnapshotCodec
     {
         $metadata = [
             'collation' => $table->collation,
-            'indexes' => $table->getIndexes(),
+            'primaryKey' => array_map(static fn(IndexPart $part) => self::primaryPart(
+                $part->column, $part->prefixLength, $part->descending,
+            ), $table->primaryKey),
         ];
         if ($table->engine !== 'INNODB') {
             $metadata['engine'] = $table->engine;
-        }
-        if ($table->implicitIndexes) {
-            $metadata['implicitIndexes'] = $table->implicitIndexes;
         }
         foreach ($table->columns() as $column) {
             if (!$column->attributes->expressionNormalized) {

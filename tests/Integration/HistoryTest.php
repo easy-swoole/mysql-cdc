@@ -489,7 +489,7 @@ final class HistoryTest extends MySqlTestCase
             self::assertTrue(self::next($cdc)->isDdl());
             $event = self::next(new MysqlCdc($this->config))->getEvents()[0];
             self::assertSame(['id'=>2, 'status'=>80, '金额'=>370, 'e'=>'秋', 'v'=>'ö', 's'=>'é'], $event->getAfter());
-            self::assertSame(['status'], $event->getSchema()->getIndexes()['new_ix']['columns']);
+            self::assertContains('status', $event->getSchema()->getColumnNames());
         });
     }
 

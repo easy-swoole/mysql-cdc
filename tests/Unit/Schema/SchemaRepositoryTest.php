@@ -137,7 +137,7 @@ final class SchemaRepositoryTest extends TestCase
         self::assertSame(['é'], $v->columnType->members);
     }
 
-    public function testCheckpointRestoresQualifiedNamesIndexesAndDatabaseDefaults(): void
+    public function testCheckpointRestoresQualifiedNamesPrimaryKeyAndDatabaseDefaults(): void
     {
         $source = new SchemaRepository();
         $source->apply('', 'CREATE DATABASE Shop DEFAULT CHARSET latin1');
@@ -160,8 +160,8 @@ final class SchemaRepositoryTest extends TestCase
         $table = $folded->getTable('shop', 'orders');
         self::assertSame(['id'], $table->getPrimaryKey());
         self::assertSame('MEMORY', $table->engine);
-        self::assertSame(['value_code'], $table->indexes()['ix']->columns());
-        self::assertSame([6], $table->indexes()['ix']->toArray()['prefixes'] ?? []);
+        self::assertSame(['id'], $table->getPrimaryKey());
+        self::assertSame('value_code', $table->getColumn('value_code')['COLUMN_NAME']);
         $folded->apply('shop', 'CREATE TABLE NewTable (v VARCHAR(8))');
         self::assertSame('latin1', $folded->getTable('SHOP', 'newtable')->getColumn('v')['CHARACTER_SET_NAME']);
         self::assertSame($snapshot, $exact->snapshot('Shop'));
@@ -191,10 +191,10 @@ final class SchemaRepositoryTest extends TestCase
         yield '缺少库排序规则' => [[], '快照缺少库默认排序规则'];
         yield '缺少表定义' => [['collation' => 'latin1_bin', 'tables' => []], '快照缺少表定义'];
         yield '缺少表排序规则' => [
-            ['collation' => 'latin1_bin', 'tables' => ['orders' => ['indexes' => []]]], '快照缺少表默认排序规则',
+            ['collation' => 'latin1_bin', 'tables' => ['orders' => ['primaryKey' => []]]], '快照缺少表默认排序规则',
         ];
-        yield '缺少索引' => [
-            ['collation' => 'latin1_bin', 'tables' => ['orders' => ['collation' => 'latin1_bin']]], '快照缺少索引定义',
+        yield '缺少有序主键' => [
+            ['collation' => 'latin1_bin', 'tables' => ['orders' => ['collation' => 'latin1_bin']]], '快照缺少有序主键定义',
         ];
     }
 

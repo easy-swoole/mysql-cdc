@@ -451,7 +451,8 @@ final class SubscribeTest extends MySqlTestCase
                 foreach ([true, false] as $prepared) {
                     foreach ([$update->toBackEvents(), $insert->toBackEvents(),
                         $insert->getEvents(), $update->getEvents()] as $step => $events) {
-                        self::executeStatement($sql, $events[0]->toSql(), $prepared);
+                        $locator = $composite ? ['tenant', 'k'] : null;
+                        self::executeStatement($sql, $events[0]->toSql($locator), $prepared);
                         $rows = $sql->query("SELECT k,n,HEX(data) AS bytes, flags FROM {$b} ORDER BY tenant");
                         self::assertSame(match ($step) {
                             1 => [$sentinel],
@@ -504,7 +505,8 @@ final class SubscribeTest extends MySqlTestCase
             foreach ([true, false] as $prepared) {
                 foreach ([[$delete->toBackEvents(), $changed], [$update->toBackEvents(), $initial],
                     [$update->getEvents(), $changed], [$delete->getEvents(), $deleted]] as [$events, $expected]) {
-                    self::executeStatement($sql, $events[0]->toSql(), $prepared);
+                    $locator = $width === 64 ? null : ['tenant', 's'];
+                    self::executeStatement($sql, $events[0]->toSql($locator), $prepared);
                     self::assertSame($expected, $read());
                 }
             }

@@ -122,7 +122,7 @@ final class SchemaDecoderTest extends TestCase
         self::assertSame(['a' => null], $row->after);
     }
 
-    public function testDropAndRecreateDatabaseUsesNewCollationAndIndexes(): void
+    public function testIndexOnlyChangesAfterDatabaseRecreationKeepTheNewCollationAndColumns(): void
     {
         $events = [
             self::query('DROP DATABASE cdc_test', ''),
@@ -136,8 +136,8 @@ final class SchemaDecoderTest extends TestCase
         ];
         $rows = iterator_to_array((new SchemaDecoder(self::checkpoint()))->decode($events));
         self::assertSame('latin1_swedish_ci', $rows[0]->schema->collation);
-        self::assertArrayHasKey('by_a', $rows[0]->schema->indexes());
-        self::assertArrayNotHasKey('by_a', $rows[1]->schema->indexes());
+        self::assertSame($rows[0]->schema->getColumns(), $rows[1]->schema->getColumns());
+        self::assertSame($rows[0]->schema->getPrimaryKey(), $rows[1]->schema->getPrimaryKey());
     }
 
     public function testForeignCharsetIsFilteredOnlyForUnrelatedTables(): void

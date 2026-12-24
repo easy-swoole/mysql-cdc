@@ -28,10 +28,12 @@ final class SqlTest extends SubscriptionTestCase
         $old = \WeakReference::create($original->getSchema());
         $plan = TablePlan::forTable($old->get());
         self::assertSame([1], $original->toSql()->parameters);
-        self::assertSame([2], $delete(['u' => 2])->toSql()->parameters);
+        self::assertSame([2], $original->toSql(locator: ['u'])->parameters);
+        self::assertSame([1], $original->toSql()->parameters);
+        self::assertSame([2], $delete(['u' => 2])->toSql(['u'])->parameters);
         self::assertSame($plan, TablePlan::forTable($schema->getTable('test', 't')));
         try {
-            $delete(['n' => 1])->toSql();
+            $delete(['u' => 2])->toSql();
             self::fail('不能沿用上一行的唯一键');
         } catch (SqlGenerationException $error) {
             self::assertSame('NO_LOCATOR', $error->reason);
@@ -39,10 +41,76 @@ final class SqlTest extends SubscriptionTestCase
         }
         $schema->apply('test', 'ALTER TABLE t DROP PRIMARY KEY');
         self::assertNotSame($plan, TablePlan::forTable($schema->getTable('test', 't')));
-        self::assertSame([2], $delete(['id' => 1, 'u' => 2])->toSql()->parameters);
+        self::assertSame([2], $delete(['id' => 1, 'u' => 2])->toSql(['u'])->parameters);
         self::assertSame([1], $original->toSql()->parameters);
         unset($original);
         self::assertNull($old->get());
+    }
+
+    public function testExplicitLocatorOverridesPrimaryForBothDirections(): void
+    {
+        $event = $this->row('id INT PRIMARY KEY, tenant INT, code INT',
+            ['id' => 100, 'tenant' => 7, 'code' => 1], ['id' => 100, 'tenant' => 7, 'code' => 2]);
+        $key = ['tenant', 'code'];
+        $sql = $event->toSql(locator: $key);
+        self::assertSame('UPDATE `test`.`t` SET `code` = ? WHERE `tenant` = ? AND `code` = ?', $sql->sql);
+        self::assertSame([2,7,1], $sql->parameters);
+        $reverse = $this->tx($event)->toBackEvents()[0];
+        self::assertSame([1,7,2], $reverse->toSql($key)->parameters);
+        self::assertSame([1,100], $reverse->toSql()->parameters);
+        self::assertSame([2,100], $event->toSql()->parameters);
+    }
+
+    public function testUniqueColumnsNeedExplicitLocator(): void
+    {
+        $event = $this->row('a INT NOT NULL,b INT NOT NULL, UNIQUE(b,a)', ['a' => 1,'b' => 2], null);
+        self::assertSame([2,1], $event->toSql(['b','a'])->parameters);
+        $insert = $this->tx($event)->toBackEvents()[0];
+        self::assertSame([1,2], $insert->toSql()->parameters);
+        self::assertSame([1], $this->tx($insert)->toBackEvents()[0]->toSql(['a'])->parameters);
+        $this->assertNoLocator($event, null);
+    }
+
+    #[TestWith([[]])]
+    #[TestWith([['missing']])]
+    #[TestWith([['id','g']])]
+    #[TestWith([['id','n']])]
+    #[TestWith([['after_only']])]
+    public function testExplicitLocatorCannotFallBackToAvailablePrimaryKey(array $locator): void
+    {
+        $columns = 'id INT PRIMARY KEY, g INT AS (id+1), n INT, after_only INT';
+        $before = ['id' => 1, 'g' => 2, 'n' => null];
+        foreach ([null, ['id' => 1, 'n' => 3, 'after_only' => 4]] as $after) {
+            $event = $this->row($columns, $before, $after);
+            $this->assertNoLocator($event, $locator);
+            self::assertStringEndsWith('WHERE `id` = ?', $event->toSql()->sql);
+        }
+    }
+
+    #[TestWith(['JSON', '{"n":1}'])]
+    #[TestWith(['POINT', "\0\0\0\0\1\1\0\0\0" . "\0\0\0\0\0\0\0\0" . "\0\0\0\0\0\0\0\0"])]
+    public function testExplicitLocatorRequiresAnExactComparison(string $type, string $value): void
+    {
+        $event = $this->row("id INT PRIMARY KEY, v {$type}", ['id' => 3, 'v' => $value], null);
+        $this->expectException(SqlGenerationException::class);
+        $this->expectExceptionMessage('UNSUPPORTED_VALUE');
+        $event->toSql(['v']);
+    }
+
+    public function testPrefixCannotUseAutomaticLocator(): void
+    {
+        $event = $this->row('a VARCHAR(10), b INT, PRIMARY KEY(a(3),b)', ['a' => 'abcde','b' => 1], null);
+        $this->assertNoLocator($event, null);
+    }
+
+    private function assertNoLocator(Event $event, ?array $locator): void
+    {
+        try {
+            $event->toSql($locator);
+            self::fail('不能在定位列不可用时生成 SQL');
+        } catch (SqlGenerationException $error) {
+            self::assertSame('NO_LOCATOR', $error->reason);
+        }
     }
 
     #[TestWith([8])]

@@ -8,7 +8,6 @@ use EasySwoole\MysqlCdc\Schema\Column;
 use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum;
-use EasySwoole\MysqlCdc\Schema\Index;
 use EasySwoole\MysqlCdc\Schema\IndexPart;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
@@ -17,7 +16,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\CharsetOption;
 use EasySwoole\MysqlCdc\Schema\Statement\ColumnDefinition;
 use EasySwoole\MysqlCdc\Schema\Table;
 
-/** @internal 先确定表级选项，再按原列身份处理变更，最后按最终列序绑定索引。 */
+/** @internal 先确定表级选项，再按原列身份处理变更，最后绑定历史主键和新增主键。 */
 final class TableEditor
 {
     /** @var list<ColumnSlot> */
@@ -25,7 +24,7 @@ final class TableEditor
     /** @var array<string,ColumnSlot> */
     private array $original = [];
     private array $moves = [];
-    private readonly IndexResolver $indexes;
+    private readonly PrimaryKeyResolver $primaryKey;
     private string $collation;
     private string $engine;
 
@@ -62,7 +61,7 @@ final class TableEditor
             'MERGE' => 'MRG_MYISAM',
             default => $this->engine,
         };
-        $this->indexes = new IndexResolver($this->source, $this->engine);
+        $this->primaryKey = new PrimaryKeyResolver($this->source?->primaryKey ?? []);
         foreach ($operations as $operation) {
             $this->apply($operation);
         }
@@ -131,7 +130,7 @@ final class TableEditor
                 $slot->column = $slot->column->withFlags(generatedDefault: $operation->flag);
                 return;
             default:
-                $this->indexes->apply($operation);
+                $this->primaryKey->apply($operation);
         }
     }
 
@@ -151,10 +150,7 @@ final class TableEditor
             $this->moves[] = [$slot, $definition->after];
         }
         if ($definition->primary) {
-            $this->indexes->addIndex('PRIMARY', new Index(true, [new IndexPart($column->name)]));
-        }
-        if ($definition->unique) {
-            $this->indexes->addIndex(null, new Index(true, [new IndexPart($column->name)]));
+            $this->primaryKey->add([new IndexPart($column->name)]);
         }
     }
 
@@ -209,7 +205,7 @@ final class TableEditor
             }
             $name = IdentifierCase::lower($column->name);
             $final[$name] = $column;
-            // 新增同名列排在改名的原列之前时，MySQL 会先把旧索引绑定到新列。
+            // 新增同名列排在改名的原列之前时，MySQL 会先把旧主键绑定到新列。
             if ($slot->original !== null) {
                 $targets[IdentifierCase::lower($slot->original->name)] ??= $column;
             } elseif (isset($this->original[$name]) && !isset($targets[$name])) {
@@ -217,11 +213,12 @@ final class TableEditor
                 $replaced[$name] = $this->original[$name]->original;
             }
         }
-        [$indexes, $keys] = $this->indexes->resolve($targets, $final, $replaced);
+        $primaryKey = $this->primaryKey->resolve($targets, $final, $replaced);
+        $keys = array_fill_keys(array_column($primaryKey, 'column'), true);
         $columns = [];
         foreach ($final as $column) {
-            $columns[] = $column->withPosition(count($columns) + 1, $keys[$column->name] ?? '');
+            $columns[] = $column->withPosition(count($columns) + 1, isset($keys[$column->name]));
         }
-        return new Table($columns, $this->collation, $indexes, engine: $this->engine);
+        return new Table($columns, $this->collation, $primaryKey, engine: $this->engine);
     }
 }

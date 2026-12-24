@@ -101,12 +101,12 @@ final class SchemaMysqlTest extends MySqlTestCase
         self::assertSame($collation, $snapshot['metadata']['collation'], $ddl);
         $columns = $tables = [];
         foreach ($sql->query('SELECT c.TABLE_NAME, t.TABLE_COLLATION, t.ENGINE, c.COLUMN_NAME, c.ORDINAL_POSITION,
-                c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.CHARACTER_SET_NAME, c.COLLATION_NAME,
+                c.COLUMN_TYPE, c.IS_NULLABLE, c.CHARACTER_SET_NAME, c.COLLATION_NAME,
                 c.EXTRA, c.GENERATION_EXPRESSION FROM information_schema.COLUMNS c
                 JOIN information_schema.TABLES t USING(TABLE_SCHEMA,TABLE_NAME)
                 WHERE c.TABLE_SCHEMA = DATABASE() ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION') as $row) {
             $name = $row['TABLE_NAME'];
-            $tables[$name] = ['collation' => $row['TABLE_COLLATION'], 'indexes' => []];
+            $tables[$name] = ['collation' => $row['TABLE_COLLATION'], 'primaryKey' => []];
             $engine = strtoupper($row['ENGINE']);
             if ($engine !== 'INNODB') {
                 $tables[$name]['engine'] = $engine;
@@ -116,36 +116,17 @@ final class SchemaMysqlTest extends MySqlTestCase
             self::assertSame(self::canonicalSchema($row), self::canonicalSchema(SnapshotCodec::decodeColumn($row)->toArray()), $ddl);
             $columns[$name][] = $row;
         }
-        foreach ($sql->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, COLLATION
-                FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
-                ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX') as $row) {
-            $table = $row['TABLE_NAME'];
-            $key = $row['INDEX_NAME'];
-            $tables[$table]['indexes'][$key]['unique'] = !(bool) $row['NON_UNIQUE'];
-            $tables[$table]['indexes'][$key]['columns'][] = $row['COLUMN_NAME'];
-            if ($row['INDEX_TYPE'] !== 'BTREE') {
-                $tables[$table]['indexes'][$key]['type'] = $row['INDEX_TYPE'];
+        foreach ($sql->query("SELECT TABLE_NAME, COLUMN_NAME, SUB_PART, COLLATION
+                FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME = 'PRIMARY'
+                ORDER BY TABLE_NAME, SEQ_IN_INDEX") as $row) {
+            $part = ['column' => $row['COLUMN_NAME']];
+            if ($row['SUB_PART'] !== null) {
+                $part['prefixLength'] = (int) $row['SUB_PART'];
             }
             if ($row['COLLATION'] === 'D') {
-                $tables[$table]['indexes'][$key]['descending'][$row['SEQ_IN_INDEX'] - 1] = true;
+                $part['descending'] = true;
             }
-            if ($row['SUB_PART'] !== null) {
-                $tables[$table]['indexes'][$key]['prefixes'][$row['SEQ_IN_INDEX'] - 1] = (int) $row['SUB_PART'];
-            }
-        }
-        // STATISTICS 只给出生效类型。SHOW CREATE TABLE 还保留了引擎接受的显式算法。
-        foreach ($tables as $table => $definition) {
-            if (!$definition['indexes']) {
-                continue;
-            }
-            $quoted = str_replace('`', '``', (string) $table);
-            $create = $sql->query("SHOW CREATE TABLE `{$quoted}`")[0]['Create Table'];
-            preg_match_all('/^  (?:PRIMARY KEY|(?:UNIQUE )?KEY `((?:``|[^`])+)`) \(.*\) USING (BTREE|HASH)\b/m', $create, $matches, PREG_SET_ORDER);
-            foreach ($matches as [, $name, $algorithm]) {
-                $key = $name === '' ? 'PRIMARY' : str_replace('``', '`', $name);
-                self::assertSame($algorithm, $tables[$table]['indexes'][$key]['type'] ?? 'BTREE', $ddl);
-                $tables[$table]['indexes'][$key]['explicitAlgorithm'] = true;
-            }
+            $tables[$row['TABLE_NAME']]['primaryKey'][] = $part;
         }
         // 仅这组复杂表达式分别断言原文和服务器输出，其他用例继续逐字比较。
         if ($this->dataName() === '本地/生成列表达式保留原文') {
@@ -154,14 +135,6 @@ final class SchemaMysqlTest extends MySqlTestCase
             self::assertStringContainsString('case when', strtolower($columns['t'][1]['GENERATION_EXPRESSION']));
             unset($snapshot['metadata']['tables']['t']['rawExpressions']);
             unset($columns['t'][1]['GENERATION_EXPRESSION'], $snapshot['tables']['t'][1]['GENERATION_EXPRESSION']);
-        }
-        // STATISTICS 只返回索引本身。隐式来源额外验证其引用和下一条 DDL 的实际删除行为。
-        foreach ($snapshot['metadata']['tables'] as $name => $definition) {
-            foreach ($definition['implicitIndexes'] ?? [] as $key) {
-                self::assertArrayHasKey($key, $tables[$name]['indexes'], $ddl);
-                self::assertFalse($tables[$name]['indexes'][$key]['unique'], $ddl);
-            }
-            unset($snapshot['metadata']['tables'][$name]['implicitIndexes']);
         }
         self::assertSame(self::canonicalSchema($columns), self::canonicalSchema($snapshot['tables']), $ddl);
         self::assertSame(self::canonicalSchema($tables), self::canonicalSchema($snapshot['metadata']['tables']), $ddl);

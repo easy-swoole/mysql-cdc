@@ -14,30 +14,26 @@ use RuntimeException;
 use Throwable;
 use WeakMap;
 
-/** @internal 只识别驱动故障和发生阶段。并发连接按异常对象区分，保留原始异常链。 */
+/** @internal 只识别驱动故障和发生阶段。按异常对象区分建连和查询，保留原始异常链。 */
 final class TransportFailure
 {
     /** @var WeakMap<Throwable, bool> */
     private WeakMap $connectFailures;
 
-    /** @param Closure(callable):void $duringConnect 仅主连接对外显示建连阶段。 */
+    /** @param Closure(callable):void $duringConnect 对外显示建连阶段。 */
     public function __construct(private readonly Closure $duringConnect)
     {
         $this->connectFailures = new WeakMap();
     }
 
-    public static function connect(?self $transport, callable $connect, bool $worker = false): void
+    public static function connect(?self $transport, callable $connect): void
     {
         if ($transport === null) {
             $connect();
             return;
         }
         try {
-            if ($worker) {
-                $connect();
-            } else {
-                ($transport->duringConnect)($connect);
-            }
+            ($transport->duringConnect)($connect);
         } catch (Throwable $error) {
             $transport->connectFailures[$error] = true;
             throw $error;

@@ -50,11 +50,11 @@ final class CheckpointStoreTest extends TestCase
         new Checkpoint('u', 'db', 'log', 3, [], [], 0);
     }
 
-    public function testResumeKeepsImplicitIndexesWithoutAcquisitionPrivileges(): void
+    public function testResumeKeepsPrimaryKeyWithoutSecondaryIndexes(): void
     {
         $schema = new SchemaRepository();
         $schema->apply('shop', 'CREATE TABLE p (id INT PRIMARY KEY)');
-        $schema->apply('shop', 'CREATE TABLE t (a INT, b INT, CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))');
+        $schema->apply('shop', 'CREATE TABLE t (a INT, b INT PRIMARY KEY, CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))');
         $snapshot = $schema->snapshot('shop');
         $store = new CheckpointStore($this->path);
         $store->initialize(new Checkpoint(
@@ -65,9 +65,10 @@ final class CheckpointStoreTest extends TestCase
         $config = new Config(['user' => 'reader', 'database' => 'shop', 'sqlitePath' => $this->path]);
         $saved = Bootstrap::load($config, new CheckpointStore($this->path), StartupMode::RESUME);
         $restored = SchemaRepository::fromCheckpoint($saved->checkpoint);
-        self::assertSame(['k'], $restored->getTable('shop', 't')->implicitIndexes);
+        self::assertSame(['b'], $restored->getTable('shop', 't')->getPrimaryKey());
+        self::assertSame(['collation','primaryKey'], array_keys($saved->checkpoint->schemaMetadata['tables']['t']));
         $restored->apply('shop', 'ALTER TABLE t ADD KEY ab(a,b)');
-        self::assertSame(['ab'], array_keys($restored->getTable('shop', 't')->indexes()));
+        self::assertSame($snapshot, $restored->snapshot('shop'));
     }
 
     public function testDuplicateInitializationPreservesFirstSnapshot(): void
@@ -233,8 +234,8 @@ final class CheckpointStoreTest extends TestCase
         $replacement = $store->load();
         $db = new PDO('sqlite:' . $this->path);
         $schema = json_decode($db->query('SELECT schema_json FROM cdc_checkpoint')->fetchColumn(), true);
-        self::assertSame(10, $schema['version']);
-        $schema['version'] = 9;
+        self::assertSame(11, $schema['version']);
+        $schema['version'] = 10;
         $db->prepare('UPDATE cdc_checkpoint SET schema_json = ?')->execute([json_encode($schema, JSON_THROW_ON_ERROR)]);
         $db->exec("ALTER TABLE cdc_checkpoint ADD COLUMN history_digest TEXT DEFAULT 'legacy'");
         $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop']));
@@ -257,7 +258,7 @@ final class CheckpointStoreTest extends TestCase
         $snapshot = $this->saveOrders();
         $store = new CheckpointStore($this->path);
         $before = $store->load();
-        unset($snapshot['metadata']['tables']['orders']['indexes']);
+        unset($snapshot['metadata']['tables']['orders']['primaryKey']);
         try {
             $store->initialize(new Checkpoint(
                 'source', 'shop', 'log', 4, $snapshot['tables'], $snapshot['metadata'], 0,

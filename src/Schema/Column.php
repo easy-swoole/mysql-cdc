@@ -19,7 +19,6 @@ final class Column
         public readonly ?string $collation,
         public readonly ColumnAttributes $attributes,
         public readonly int $position = 0,
-        public readonly string $key = '',
     ) {
         $this->charset = $collation === null ? null : Charset::fromCollation($collation);
     }
@@ -31,7 +30,7 @@ final class Column
             'IS_NULLABLE' => $this->nullable ? 'YES' : 'NO', 'CHARACTER_SET_NAME' => $this->charset,
             'COLLATION_NAME' => $this->collation, 'EXTRA' => $this->attributes->extra(),
             'GENERATION_EXPRESSION' => $this->attributes->expression,
-            'ORDINAL_POSITION' => $this->position, 'COLUMN_KEY' => $this->key,
+            'ORDINAL_POSITION' => $this->position,
         ];
     }
 
@@ -52,17 +51,17 @@ final class Column
 
     public function withName(string $name): self
     {
-        return new self($name, $this->columnType, $this->nullable, $this->collation, $this->attributes, $this->position, $this->key);
+        return new self($name, $this->columnType, $this->nullable, $this->collation, $this->attributes, $this->position);
     }
 
     public function withFlags(?bool $invisible = null, ?bool $generatedDefault = null, ?string $onUpdate = null): self
     {
         $attributes = $this->attributes->withFlags($invisible, $generatedDefault, $onUpdate);
-        return new self($this->name, $this->columnType, $this->nullable, $this->collation, $attributes, $this->position, $this->key);
+        return new self($this->name, $this->columnType, $this->nullable, $this->collation, $attributes, $this->position);
     }
 
-    public function withPosition(int $position, string $key): self
+    public function withPosition(int $position, bool $primary): self
     {
-        return new self($this->name, $this->columnType, $key !== 'PRI' && $this->nullable, $this->collation, $this->attributes, $position, $key);
+        return new self($this->name, $this->columnType, !$primary && $this->nullable, $this->collation, $this->attributes, $position);
     }
 }

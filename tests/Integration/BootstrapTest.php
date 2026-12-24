@@ -7,12 +7,11 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\DisconnectPhase;
-use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Exception\SqlGenerationException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\ReconnectAction;
 use EasySwoole\MysqlCdc\Runtime\SchemaSnapshotReader;
-use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\ServerVersion;
 use EasySwoole\MysqlCdc\StartupMode;
@@ -25,38 +24,12 @@ use PHPUnit\Framework\Attributes\TestWith;
 #[Group('ddl')]
 final class BootstrapTest extends MySqlTestCase
 {
-    public function testRestoredIndexesFollowTheOriginalDeclarations(): void
+    public function testRestoredColumnsAndPrimaryKeysFollowTheOriginalDeclarations(): void
     {
         $this->withDatabase($this->verifySnapshot(...));
     }
 
-    public function testDescendingKeyAndImplicitIndexSurviveRefreshAndResume(): void
-    {
-        $this->withDatabase(function (Connection $sql, string $db): void {
-            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
-            $sql->query('CREATE TABLE child (a INT,b INT,KEY rev(a DESC),CONSTRAINT fk FOREIGN KEY ix(a) REFERENCES p(id))');
-            $this->config->setDetectImplicitIndexes(true);
-            $cdc = new MysqlCdc($this->config);
-            foreach ([$cdc->initialize(), $cdc->syncSchema()] as $checkpoint) {
-                $table = SchemaRepository::fromCheckpoint($checkpoint)->getTable($db, 'child');
-                self::assertSame(['fk'], $table->implicitIndexes);
-                self::assertTrue($table->indexes()['rev']->parts[0]->descending);
-            }
-            $sql->query('ALTER TABLE child ADD c INT');
-            $cdc = new MysqlCdc($this->config);
-            $this->consumeTransactions($cdc, 1);
-            $table = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable($db, 'child');
-            self::assertSame(['fk'], $table->implicitIndexes);
-            $sql->query('ALTER TABLE child ADD KEY ab(a,b DESC)');
-            $this->consumeTransactions($cdc, 1);
-            $table = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable($db, 'child');
-            self::assertSame([], $table->implicitIndexes);
-            self::assertTrue($table->indexes()['ab']->parts[1]->descending);
-            self::assertEqualsCanonicalizing(['ab', 'rev'], array_keys($table->indexes()));
-        });
-    }
-
-    public function testHiddenGeneratedPrimaryKeysAcrossSnapshotWorkersAndResume(): void
+    public function testHiddenGeneratedPrimaryKeysAcrossBatchCaptureAndResume(): void
     {
         $this->withDatabase(function (Connection $sql, string $db): void {
             if (ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']) < 80030) {
@@ -72,7 +45,6 @@ final class BootstrapTest extends MySqlTestCase
             try {
                 $sql->query("SET SESSION {$variable} = OFF");
                 self::assertStringNotContainsString('my_row_id', $sql->query('SHOW CREATE TABLE g0')[0]['Create Table']);
-                $this->config->setDetectImplicitIndexes(true);
                 $cdc = new MysqlCdc($this->config);
                 $initial = $cdc->initialize();
                 $reset = $cdc->reset();
@@ -135,293 +107,130 @@ final class BootstrapTest extends MySqlTestCase
         });
     }
 
-    private function consumeTransactions(MysqlCdc $cdc, int $remaining): void
+    /** S350。比对字典、顺序回放与重启，真实主键不受 COLUMN_KEY 展示值影响。 */
+    public function testPrimaryKeysAgreeAfterRenameLikeAndReload(): void
     {
-        $cdc->setOnTransaction(static function () use ($cdc, &$remaining): void {
-            if (--$remaining === 0) {
-                $cdc->stop();
+        $this->withDatabase(function (Connection $sql, string $db): void {
+            $sql->query('CREATE TABLE only_unique (id INT NOT NULL UNIQUE, v INT)');
+            $sql->query('CREATE TABLE composite (id INT, v INT, PRIMARY KEY(v DESC,id))');
+            $keys = ['only_unique' => [], 'composite' => ['v','id']];
+            if (ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']) >= 80030) {
+                $sql->query('SET SESSION sql_generate_invisible_primary_key = ON');
+                $sql->query('CREATE TABLE generated_pk (id INT, v INT) ENGINE=InnoDB');
+                $sql->query('SET SESSION sql_generate_invisible_primary_key = OFF');
+                $keys['generated_pk'] = ['my_row_id'];
             }
-        })->subscribe(StartupMode::RESUME);
-        self::assertSame(0, $remaining);
-    }
-
-    #[TestWith(['RENAME INDEX k TO k', 'k'])]
-    #[TestWith(['RENAME KEY k TO K', 'K'])]
-    #[TestWith(['RENAME INDEX k TO k2', 'k2'])]
-    #[TestWith(['RENAME INDEX k TO k2, ADD KEY ab(a,b)', 'k2'])]
-    #[TestWith(['ADD KEY ab(a,b), RENAME INDEX k TO k2', 'k2'])]
-    public function testRenamedImplicitIndexAfterRestart(string $alter, string $name): void
-    {
-        $this->withDatabase(function (Connection $sql, string $db) use ($alter, $name): void {
-            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
-            $sql->query('CREATE TABLE child (a INT, b INT, CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))');
-            $this->config->setDetectImplicitIndexes(true);
             $cdc = new MysqlCdc($this->config);
             $initial = SchemaRepository::fromCheckpoint($cdc->initialize());
-            self::assertSame(['k'], $initial->getTable($db, 'child')->implicitIndexes);
-            $sql->query("ALTER TABLE child {$alter}");
-            $this->consumeTransactions($cdc, 1);
-
-            $reader = new MysqlCdc($this->config);
-            $restored = SchemaRepository::fromCheckpoint($reader->initialize(StartupMode::RESUME));
-            self::assertSame([], $restored->getTable($db, 'child')->implicitIndexes);
-            if (!str_contains($alter, 'ADD KEY')) {
-                $sql->query('ALTER TABLE child ADD KEY ab(a,b)');
-                $this->consumeTransactions($reader, 1);
+            foreach ($keys as $name => $primary) {
+                self::assertSame($primary, $initial->getTable($db, $name)->getPrimaryKey());
+                $sql->query("ALTER TABLE {$name} RENAME COLUMN v TO amount");
+                $sql->query("CREATE TABLE copy_{$name} LIKE {$name}");
             }
-            $keys = array_unique(array_column($sql->query('SHOW INDEX FROM child'), 'Key_name'));
-            self::assertEqualsCanonicalizing([$name, 'ab'], $keys);
-            $schema = SchemaRepository::fromCheckpoint($reader->getCheckpoint());
-            self::assertEqualsCanonicalizing($keys, array_keys($schema->getTable($db, 'child')->indexes()));
-            $sql->query("ALTER TABLE child DROP KEY {$name}");
-            $this->consumeTransactions($reader, 1);
-            $schema = SchemaRepository::fromCheckpoint($reader->getCheckpoint());
-            self::assertSame(['ab'], array_keys($schema->getTable($db, 'child')->indexes()));
-        });
-    }
-
-    #[TestWith(['ALTER TABLE child DROP KEY k, ADD KEY k(a)', 'child'])]
-    #[TestWith(['RENAME TABLE child TO renamed', 'renamed'])]
-    #[TestWith(['DROP TABLE child', 'other'])]
-    public function testRefreshDoesNotGuessIndexOrigin(string $maintenance, string $candidate): void
-    {
-        $this->withDatabase(function (Connection $sql, string $db) use ($maintenance, $candidate): void {
-            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
-            $sql->query('CREATE TABLE child (a INT, b INT, CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))');
-            $this->config->setDetectImplicitIndexes(true);
-            $cdc = new MysqlCdc($this->config);
-            $before = $cdc->initialize();
-            $original = $sql->query('SHOW CREATE TABLE child');
-            // 在已追平的隔离库模拟没有进入 binlog 的维护。
-            $sql->query('SET SESSION sql_log_bin = OFF');
-            try {
-                $sql->query($maintenance);
-                if ($candidate === 'other') {
-                    $sql->query('CREATE TABLE other (a INT, KEY k(a))');
-                } elseif ($candidate === 'child') {
-                    self::assertSame($original, $sql->query('SHOW CREATE TABLE child'));
+            $remaining = count($keys) * 2;
+            $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$remaining): void {
+                self::assertTrue($tx->isDdl());
+                if (--$remaining === 0) {
+                    $cdc->stop();
                 }
-            } finally {
-                $sql->query('SET SESSION sql_log_bin = ON');
-            }
-
-            $this->config->setDetectImplicitIndexes(false);
-            try {
-                $cdc->syncSchema();
-                self::fail('不能用未探测的结构覆盖已知来源');
-            } catch (BootstrapException $e) {
-                self::assertStringContainsString("{$candidate}.k", $e->getMessage());
-            }
-            self::assertEquals($before, $cdc->getCheckpoint());
-            $this->config->setDetectImplicitIndexes(true);
+            })->subscribe(StartupMode::RESUME);
+            $restored = (new MysqlCdc($this->config))->initialize(StartupMode::RESUME);
             $fresh = $cdc->syncSchema();
-            self::assertSame([$before->file, $before->position], [$fresh->file, $fresh->position]);
-            $schema = SchemaRepository::fromCheckpoint($fresh);
-            self::assertSame($candidate === 'renamed' ? ['k'] : [], $schema->getTable($db, $candidate)->implicitIndexes);
-            if ($candidate === 'child') {
-                $sql->query('ALTER TABLE child ADD KEY ab(a,b)');
-                $this->consumeTransactions($cdc, 1);
-                $schema = SchemaRepository::fromCheckpoint($cdc->getCheckpoint());
-                self::assertSame(['k', 'ab'], array_keys($schema->getTable($db, 'child')->indexes()));
+            foreach ([$restored, $fresh] as $saved) {
+                $schema = SchemaRepository::fromCheckpoint($saved);
+                foreach ($keys as $name => $primary) {
+                    $table = $schema->getTable($db, $name);
+                    self::assertEquals($table, $schema->getTable($db, "copy_{$name}"));
+                    self::assertSame($name === 'composite' ? ['amount','id'] : $primary, $table->getPrimaryKey());
+                    self::assertContains('amount', $table->getColumnNames());
+                }
             }
+            self::assertEquals($fresh->tables, $restored->tables);
+            self::assertEquals($fresh->schemaMetadata, $restored->schemaMetadata);
         });
     }
 
-    public function testImplicitIndexOriginAcrossInitialSnapshotAndDdlReplay(): void
+    /** S343。两种来源可以拥有完全相同的列、键名和后续 DDL，最终唯一性却不同。 */
+    public function testAmbiguousIndexNamesNeverProvideAutomaticLocators(): void
     {
         $this->withDatabase(function (Connection $sql, string $db): void {
+            $sql->query('CREATE TABLE parent (id INT PRIMARY KEY)');
+            $sql->query('CREATE TABLE generated_key (a INT NOT NULL,b INT NOT NULL,n INT,
+                CONSTRAINT a FOREIGN KEY(a) REFERENCES parent(id))');
+            $sql->query('ALTER TABLE generated_key DROP FOREIGN KEY a');
+            $sql->query('CREATE TABLE manual_key (a INT NOT NULL,b INT NOT NULL,n INT, KEY a(a))');
             $cdc = new MysqlCdc($this->config);
             $cdc->initialize();
-            $statements = [
-                'CREATE TABLE p (id INT PRIMARY KEY)',
-                'CREATE TABLE implicit_t (a INT, b INT, CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES p(id))',
-                'CREATE TABLE explicit_t (a INT, b INT, KEY fk_b(a), CONSTRAINT fk_b FOREIGN KEY (a) REFERENCES p(id))',
-                'CREATE TABLE cloned_t LIKE implicit_t',
-                'CREATE TABLE dropped_t (a INT, b INT, CONSTRAINT fk_d FOREIGN KEY (a) REFERENCES p(id))',
-                'ALTER TABLE dropped_t DROP FOREIGN KEY fk_d',
-            ];
-            $continuous = new SchemaRepository();
-            foreach ($statements as $ddl) {
-                $sql->query($ddl);
-                $continuous->apply($db, $ddl);
-            }
-            $this->consumeTransactions($cdc, count($statements));
-            $restored = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->initialize());
-            $show = static fn(string $name) => $sql->query("SHOW CREATE TABLE {$name}")[0]['Create Table'];
-            self::assertSame($show('implicit_t'), str_replace(['explicit_t', 'fk_b'], ['implicit_t', 'fk_a'], $show('explicit_t')));
-            $base = $cdc->reset();
-            $initial = SchemaRepository::fromCheckpoint($base);
-            $this->config->setDetectImplicitIndexes(true);
-            self::assertEquals($base, $cdc->initialize());
-            $fresh = $cdc->syncSchema();
-            self::assertSame([$base->file, $base->position], [$fresh->file, $fresh->position]);
-            $detected = SchemaRepository::fromCheckpoint($fresh);
-            $reset = $cdc->reset();
-            self::assertSame($fresh->schemaMetadata, $reset->schemaMetadata);
-            $this->config->setDetectImplicitIndexes(false);
-            $reopened = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->initialize());
-            foreach (['implicit_t' => 'fk_a', 'explicit_t' => 'fk_b', 'cloned_t' => 'fk_a', 'dropped_t' => 'fk_d'] as $name => $key) {
-                $known = $name === 'explicit_t' ? [] : [$key];
-                foreach ([$restored, $detected, $reopened] as $repo) {
-                    self::assertSame($known, $repo->getTable($db, $name)->implicitIndexes, $name);
+            foreach (['generated_key', 'manual_key'] as $name) {
+                foreach (['ADD UNIQUE KEY(a,b)', 'DROP INDEX a'] as $change) {
+                    $ddl = "ALTER TABLE {$name} {$change}";
+                    $sql->query($ddl);
+                    $cdc = new MysqlCdc($this->config);
+                    $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, $ddl): void {
+                        self::assertTrue($tx->isDdl());
+                        self::assertSame($ddl, $tx->getEvents()[0]->getSql());
+                        $cdc->stop();
+                    })->subscribe(StartupMode::RESUME);
                 }
-                // 标准字典看不到来源。仅记录采集能力，不能按名称误删显式索引。
-                self::assertSame([], $initial->getTable($db, $name)->implicitIndexes);
-                $ddl = "ALTER TABLE {$name} ADD INDEX ab(a,b)";
-                $sql->query($ddl);
-                $actual = array_column($sql->query("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS
-                    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$name}' ORDER BY INDEX_NAME"), 'INDEX_NAME');
-                self::assertSame($known ? ['ab'] : ['ab', $key], $actual, $name);
-                foreach ([$continuous, $restored, $initial, $detected, $reopened] as $repository) {
-                    $repository->apply($db, $ddl);
-                    $indexes = array_keys($repository->getTable($db, $name)->indexes());
-                    sort($indexes);
-                    self::assertSame($repository === $initial ? ['ab', $key] : $actual, $indexes, $name);
+                $schema = SchemaRepository::fromCheckpoint($cdc->getCheckpoint());
+                self::assertSame([], $schema->getTable($db, $name)->getPrimaryKey());
+            }
+            self::assertSame([], $sql->query('SHOW INDEX FROM generated_key'));
+            self::assertSame(['a_2','a_2'], array_column($sql->query('SHOW INDEX FROM manual_key'), 'Key_name'));
+            $sql->query('INSERT INTO generated_key VALUES(7,8,10),(7,8,20)');
+            $sql->query('UPDATE generated_key SET n=11 WHERE n=10');
+            $sql->query('INSERT INTO manual_key VALUES(7,8,10)');
+            $sql->query('DELETE FROM manual_key');
+            $seen = [];
+            $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$seen): void {
+                $seen[] = $tx->getEvents();
+                if (count($seen) === 4) {
+                    $cdc->stop();
+                }
+            })->subscribe(StartupMode::RESUME);
+            self::assertCount(1, $seen[1]);
+            self::assertSame(['a' => 7, 'b' => 8, 'n' => 11], $seen[1][0]->getAfter());
+            foreach ([$seen[1][0], $seen[3][0]] as $event) {
+                try {
+                    $event->toSql();
+                    self::fail('没有主键，不应自动按唯一键定位');
+                } catch (SqlGenerationException $error) {
+                    self::assertSame('NO_LOCATOR', $error->reason);
                 }
             }
+            self::assertSame([7,8], $seen[3][0]->toSql(locator: ['a','b'])->parameters);
         });
     }
 
-    public function testParallelImplicitIndexDetectionLeavesSourceUntouched(): void
+    /** S348。字典采集不依赖在业务库建表、修改严格模式或创建临时副本的权限。 */
+    public function testBatchCaptureWithSelectAndReplicationGrants(): void
     {
         $this->withDatabase(function (Connection $sql, string $db): void {
-            $sql->query('CREATE TABLE p (a INT PRIMARY KEY, b INT, UNIQUE KEY ab(a,b))');
-            $sql->query('CREATE TABLE mix (id INT PRIMARY KEY, x INT, y INT, z INT, w INT,
-                KEY fw(w), CONSTRAINT fw FOREIGN KEY(w) REFERENCES p(a),
-                CONSTRAINT fx FOREIGN KEY(x) REFERENCES p(a),
-                CONSTRAINT fzy FOREIGN KEY(z,y) REFERENCES p(a,b))');
-            $sql->query('INSERT INTO p VALUES (1,2)');
-            $sql->query('INSERT INTO mix VALUES (10,1,2,1,1)');
-            for ($i = 0; $i < 30; ++$i) {
-                $sql->query("CREATE TABLE `copy``{$i}` LIKE mix");
-            }
-            $sql->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
-            $version = ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']);
-            $status = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
-            $before = $sql->query($status);
-            $definition = $sql->query('SHOW CREATE TABLE mix');
-            $rows = $sql->query('SELECT * FROM mix');
-            [$columns, $metadata] = (new SchemaSnapshotReader($sql->query(...)))->read($version, true);
-            $this->config->setDetectImplicitIndexes(true);
-            $cdc = new MysqlCdc($this->config);
-            $initial = $cdc->initialize();
-            self::assertSame($columns, $initial->tables);
-            self::assertSame($metadata, $initial->schemaMetadata);
-            self::assertSame($before, $sql->query($status));
-            self::assertSame($definition, $sql->query('SHOW CREATE TABLE mix'));
-            self::assertSame($rows, $sql->query('SELECT * FROM mix'));
-            $schema = SchemaRepository::fromCheckpoint($initial);
-            foreach (['mix', 'copy`0', 'copy`29'] as $name) {
-                self::assertSame(['fx', 'fzy'], $schema->getTable($db, $name)->implicitIndexes);
-            }
-
-            // 真实订阅回放覆盖索引，再复用已被淘汰的索引名。
-            $sql->query('ALTER TABLE mix ADD KEY xy(x,y), ADD KEY zyw(z,y,w), ADD KEY wy(w,y)');
-            $sql->query('ALTER TABLE mix ADD KEY fx(y)');
-            $this->consumeTransactions($cdc, 2);
-            $table = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable($db, 'mix');
-            self::assertSame([], $table->implicitIndexes);
-            $actual = array_unique(array_column($sql->query('SHOW INDEX FROM mix'), 'Key_name'));
-            self::assertEqualsCanonicalizing(['PRIMARY', 'fw', 'xy', 'zyw', 'wy', 'fx'], $actual);
-            self::assertEqualsCanonicalizing($actual, array_keys($table->indexes()));
-        });
-    }
-
-    public function testCompressedImplicitIndexesSurviveSnapshotAndReplay(): void
-    {
-        $this->withDatabase(function (Connection $sql, string $db): void {
-            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
-            $sql->query('CREATE TABLE ci (a INT, b INT, CONSTRAINT fi FOREIGN KEY(a) REFERENCES p(id))
-                ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
-            $sql->query('CREATE TABLE ce (a INT, b INT, KEY fe(a), CONSTRAINT fe FOREIGN KEY(a) REFERENCES p(id))
-                ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8');
-            $sql->query('CREATE TABLE ck (a INT, b INT, CONSTRAINT fk FOREIGN KEY(a) REFERENCES p(id))
-                ENGINE=InnoDB KEY_BLOCK_SIZE=8');
-            $sql->query('CREATE TABLE cloned LIKE ci');
-            $sql->query('CREATE TABLE residual (a INT, b INT, CONSTRAINT fr FOREIGN KEY(a) REFERENCES p(id))
-                ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
-            $sql->query('ALTER TABLE residual DROP FOREIGN KEY fr');
-            $sql->query('INSERT INTO p VALUES (1)');
-            $sql->query('INSERT INTO ci VALUES (1,2)');
-            $sql->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
-            $version = ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']);
-            $status = $version >= 80400 ? 'SHOW BINARY LOG STATUS' : 'SHOW MASTER STATUS';
-            $before = $sql->query($status);
-            $definition = $sql->query('SHOW CREATE TABLE ci');
-            $rows = $sql->query('SELECT * FROM ci');
-            $this->config->setDetectImplicitIndexes(true);
-            $initial = (new MysqlCdc($this->config))->initialize();
-            $reader = new SchemaSnapshotReader($sql->query(...));
-            foreach ([1, 0] as $mode) {
-                $sql->query("SET SESSION innodb_strict_mode = {$mode}");
-                $settings = 'SELECT @@session.innodb_strict_mode, @@global.innodb_strict_mode';
-                $original = $sql->query($settings);
-                [, $metadata] = $reader->read($version, true);
-                self::assertSame($original, $sql->query($settings));
-                self::assertSame($initial->schemaMetadata, $metadata);
-            }
-            self::assertSame($before, $sql->query($status));
-            self::assertSame($definition, $sql->query('SHOW CREATE TABLE ci'));
-            self::assertSame($rows, $sql->query('SELECT * FROM ci'));
-
-            $this->config->setDetectImplicitIndexes(false);
-            $cdc = new MysqlCdc($this->config);
-            $schema = SchemaRepository::fromCheckpoint($cdc->initialize());
-            $expected = ['ci' => ['fi'], 'ce' => [], 'ck' => ['fk'], 'cloned' => ['fi'], 'residual' => ['fr']];
-            foreach ($expected as $name => $keys) {
-                self::assertSame($keys, $schema->getTable($db, $name)->implicitIndexes, $name);
-                $sql->query("ALTER TABLE {$name} ADD KEY ab(a,b)");
-            }
-            $this->consumeTransactions($cdc, count($expected));
-            $schema = SchemaRepository::fromCheckpoint($cdc->getCheckpoint());
-            foreach ($expected as $name => $keys) {
-                $actual = array_unique(array_column($sql->query("SHOW INDEX FROM {$name}"), 'Key_name'));
-                self::assertEqualsCanonicalizing($keys ? ['ab'] : ['ab', 'fe'], $actual, $name);
-                self::assertEqualsCanonicalizing($actual, array_keys($schema->getTable($db, $name)->indexes()), $name);
-            }
-        });
-    }
-
-    public function testCompressedProbeOnlyNeedsSessionPrivilegeOnStrictRetry(): void
-    {
-        $this->withDatabase(function (Connection $sql, string $db): void {
-            if (!(int) $sql->query('SELECT @@global.innodb_strict_mode AS enabled')[0]['enabled']) {
-                self::markTestSkipped('需启用 innodb_strict_mode');
-            }
-            $user = 'probe_' . bin2hex(random_bytes(6));
-            $password = bin2hex(random_bytes(12));
+            $sql->query('CREATE TABLE m (a INT, KEY k(a) USING BTREE) ENGINE=MEMORY');
+            $sql->query('CREATE TABLE old_table (a INT, KEY k(a)) ENGINE=MyISAM');
+            $sql->query('CREATE TABLE compressed (a INT, KEY k(a)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
+            $sql->query('CREATE TABLE general_space (b INT, a INT, PRIMARY KEY(a,b), KEY k(b)) TABLESPACE innodb_system');
+            $user = 'capture_' . bin2hex(random_bytes(6));
+            $password = bin2hex(random_bytes(16));
             $sql->query("CREATE USER '{$user}'@'%' IDENTIFIED BY '{$password}'");
             try {
-                $sql->query("GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO '{$user}'@'%'");
-                $sql->query("GRANT SELECT, CREATE TEMPORARY TABLES ON `{$db}`.* TO '{$user}'@'%'");
-                $sql->query('CREATE TABLE ordinary (id INT PRIMARY KEY, v INT, KEY k(v))');
+                $sql->query("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '{$user}'@'%'");
+                $sql->query("GRANT SELECT ON `{$db}`.* TO '{$user}'@'%'");
                 $this->config->setUser($user);
                 $this->config->setPassword($password);
-                $this->config->setDetectImplicitIndexes(true);
                 $cdc = new MysqlCdc($this->config);
-                $before = $cdc->initialize();
-                self::assertArrayHasKey('ordinary', $before->tables);
-                $sql->query('CREATE TABLE compressed_t (id INT, CONSTRAINT fk FOREIGN KEY(id) REFERENCES ordinary(id))
-                    ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
-                foreach (['reset', 'initialize'] as $method) {
-                    if ($method === 'initialize') {
-                        $cdc->clear();
+                foreach ([$cdc->initialize(), $cdc->reset(), $cdc->syncSchema()] as $saved) {
+                    $schema = SchemaRepository::fromCheckpoint($saved);
+                    foreach (['m' => 'MEMORY', 'old_table' => 'MYISAM', 'compressed' => 'INNODB'] as $name => $engine) {
+                        $table = $schema->getTable($db, $name);
+                        self::assertSame($engine, $table->engine);
+                        self::assertSame(['a'], $table->getColumnNames());
+                        self::assertSame([], $table->getPrimaryKey());
                     }
-                    try {
-                        $cdc->$method();
-                        self::fail('缺少调整会话变量的权限');
-                    } catch (BootstrapException $e) {
-                        self::assertStringContainsString('compressed_t', $e->getMessage());
-                        self::assertSame(1227, $e->getPrevious()?->getCode());
-                    }
-                    self::assertEquals($method === 'reset' ? $before : null, $cdc->getCheckpoint());
+                    $table = $schema->getTable($db, 'general_space');
+                    self::assertSame(['b','a'], $table->getColumnNames());
+                    self::assertSame(['a','b'], $table->getPrimaryKey());
                 }
-                $this->config->setDetectImplicitIndexes(false);
-                self::assertArrayHasKey('compressed_t', $cdc->initialize()->tables);
-                $sql->query("GRANT SESSION_VARIABLES_ADMIN ON *.* TO '{$user}'@'%'");
-                $this->config->setDetectImplicitIndexes(true);
-                $refreshed = SchemaRepository::fromCheckpoint($cdc->syncSchema());
-                self::assertSame(['fk'], $refreshed->getTable($db, 'compressed_t')->implicitIndexes);
             } finally {
                 $sql->query("DROP USER '{$user}'@'%'");
             }
@@ -457,7 +266,6 @@ final class BootstrapTest extends MySqlTestCase
                     self::assertSame(CheckpointError::NOT_FOUND, $e->reason);
                 }
                 self::assertNull($cdc->getCheckpoint());
-                $this->config->setDetectImplicitIndexes(true);
                 $initial = (new MysqlCdc($this->config))->initialize();
                 self::assertEquals($initial, $cdc->initialize(StartupMode::RESUME));
                 $sql->query('CREATE TABLE added (a INT, b INT, CONSTRAINT fk_new FOREIGN KEY(a) REFERENCES p(id))
@@ -493,8 +301,8 @@ final class BootstrapTest extends MySqlTestCase
             $saved = $cdc->getCheckpoint();
             self::assertSame($firstEnd, $saved->position);
             $schema = SchemaRepository::fromCheckpoint($saved);
-            self::assertSame(['fk_a'], $schema->getTable($db, 'existing')->implicitIndexes);
-            self::assertSame(['fk_new'], $schema->getTable($db, 'added')->implicitIndexes);
+            self::assertSame(['a','b'], $schema->getTable($db, 'existing')->getColumnNames());
+            self::assertSame(['a','b'], $schema->getTable($db, 'added')->getColumnNames());
             $sql->query('ALTER TABLE existing ADD KEY ab(a,b)');
             $sql->query('ALTER TABLE added RENAME COLUMN a TO parent_id');
             $sql->query('ALTER TABLE added ADD KEY ab(parent_id,b)');
@@ -507,7 +315,7 @@ final class BootstrapTest extends MySqlTestCase
         foreach (['existing', 'added'] as $name) {
             $keys = array_unique(array_column($sql->query("SHOW INDEX FROM {$name}"), 'Key_name'));
             self::assertSame(['ab'], array_values($keys));
-            self::assertSame(['ab'], array_keys($schema->getTable($db, $name)->indexes()));
+            self::assertSame([], $schema->getTable($db, $name)->getPrimaryKey());
         }
     }
 
@@ -528,14 +336,13 @@ final class BootstrapTest extends MySqlTestCase
             $sql->query("CREATE TABLE {$name} (a INT, KEY ix (a) USING HASH) ENGINE={$engine}");
         }
 
-        // 达到并发阈值，保留原有不同引擎、索引算法和声明顺序的断言。
+        // 覆盖原并发阈值，只有唯一键的表仍无主键。
         for ($i = 0; $i < 32; ++$i) {
             $sql->query("CREATE TABLE parallel_{$i} (a INT NOT NULL, b INT NOT NULL,
                 UNIQUE KEY z USING BTREE (b,a), UNIQUE KEY a (a))");
         }
         $sql->query("SET SESSION sql_quote_show_create = 1, SESSION sql_mode = ''");
-        $version = ServerVersion::number($sql->query('SELECT VERSION() AS v')[0]['v']);
-        [$columns, $metadata] = (new SchemaSnapshotReader($sql->query(...)))->read($version);
+        [$columns, $metadata] = (new SchemaSnapshotReader($sql->query(...)))->read();
         $initial = (new MysqlCdc($this->config))->initialize();
         self::assertSame($columns, $initial->tables);
         self::assertSame($metadata, $initial->schemaMetadata);
@@ -545,45 +352,25 @@ final class BootstrapTest extends MySqlTestCase
             $sql->query($ddl);
         }
 
-        // 源端已经变化，重启必须恢复最初的引擎和索引声明。
+        // 源端已经变化，重启必须恢复最初的引擎和字段声明。
         $restored = (new MysqlCdc($this->config))->initialize();
         self::assertEquals($initial, $restored);
         $schema = SchemaRepository::fromCheckpoint($restored);
         self::assertSame($initial->schemaMetadata, $schema->snapshot($db)['metadata']);
         self::assertSame($mode === 1, $schema->hasTable(strtoupper($db), 'MEM`TABLE'));
-        // 两种引擎都会忽略 USING HASH，恢复后应保留默认算法的语义。
         foreach ($hashTables as $name => $engine) {
-            $table = $schema->getTable($db, $name);
-            self::assertSame($engine, $table->engine);
-            $index = $table->indexes()['ix'];
-            self::assertSame(IndexType::BTREE, $index->kind, $engine);
-            self::assertFalse($index->explicitAlgorithm, $engine);
+            self::assertSame($engine, $schema->getTable($db, $name)->engine);
         }
-        $memory = $schema->getTable($db, 'Mem`Table');
-        self::assertSame('MEMORY', $memory->engine);
-        self::assertSame(['id', 'a', 'b'], $memory->getColumnNames());
-        self::assertFalse($memory->indexes()['PRIMARY']->explicitAlgorithm);
-        self::assertTrue($memory->indexes()['a`ix']->explicitAlgorithm);
-        self::assertTrue($memory->indexes()['ib']->explicitAlgorithm);
-        $n = $schema->getTable($db, 'n');
-        self::assertSame('INNODB', $n->engine);
-        self::assertTrue($n->indexes()['z']->explicitAlgorithm);
-        self::assertFalse($n->indexes()['a']->explicitAlgorithm);
-        self::assertSame([null, 'id'], $schema->getTable($db, 'expr')->indexes()['fx']->columns());
-        $geo = $schema->getTable($db, 'geo');
-        self::assertSame(IndexType::SPATIAL, $geo->indexes()['sx']->kind);
-        self::assertSame(IndexType::FULLTEXT, $geo->indexes()['ft']->kind);
-        self::assertSame(['z', 'a'], array_keys($schema->getTable($db, 'u')->indexes()));
-
+        self::assertSame('MEMORY', $schema->getTable($db, 'Mem`Table')->engine);
+        self::assertSame('INNODB', $schema->getTable($db, 'n')->engine);
+        self::assertSame([], $schema->getTable($db, 'u')->getPrimaryKey());
+        self::assertSame(['pt','txt'], $schema->getTable($db, 'geo')->getColumnNames());
+        self::assertSame(['id','v'], $schema->getTable($db, 'expr')->getColumnNames());
         foreach ($changes as $ddl) {
             $schema->apply($db, $ddl);
         }
-        self::assertSame('PRI', $schema->getTable($db, 'u')->getColumn('a')['COLUMN_KEY']);
-        self::assertSame('MEMORY', $schema->getTable($db, 'n')->engine);
-        foreach ($sql->query('SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE FROM information_schema.STATISTICS
-                WHERE TABLE_SCHEMA = DATABASE()') as $row) {
-            $index = $schema->getTable($db, $row['TABLE_NAME'])->indexes()[$row['INDEX_NAME']];
-            self::assertSame($row['INDEX_TYPE'], $index->kind->name, $row['TABLE_NAME'] . '.' . $row['INDEX_NAME']);
-        }
+        $current = (new MysqlCdc($this->config))->syncSchema();
+        self::assertSame($initial->position, $current->position);
+        self::assertEquals($schema->snapshot($db), SchemaRepository::fromCheckpoint($current)->snapshot($db));
     }
 }

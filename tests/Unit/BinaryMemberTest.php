@@ -146,10 +146,10 @@ final class BinaryMemberTest extends SubscriptionTestCase
             $rows[] = SnapshotCodec::normalizeDictionaryColumn([
                 'COLUMN_NAME' => $name, 'COLUMN_TYPE' => $type, 'CHARACTER_SET_NAME' => $charset,
                 'COLLATION_NAME' => $charset, 'ORDINAL_POSITION' => count($rows) + 1, 'IS_NULLABLE' => 'YES',
-                'COLUMN_KEY' => '', 'EXTRA' => '', 'GENERATION_EXPRESSION' => '',
+                'EXTRA' => '', 'GENERATION_EXPRESSION' => '',
             ]);
         }
-        $metadata = ['collation' => 'utf8mb4_0900_ai_ci', 'indexes' => []];
+        $metadata = ['collation' => 'utf8mb4_0900_ai_ci', 'primaryKey' => []];
         $checkpoint = new Checkpoint('source', 'test', 'log.1', 300, ['t' => $rows],
             ['collation' => $metadata['collation'], 'tables' => ['t' => $metadata]], 0);
         $this->store->initialize($checkpoint, true);

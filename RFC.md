@@ -2,9 +2,11 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-> **开发版使用 v10 断点和 v6 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v10 验证记录](#key-part-results)。
+> **开发版使用 v11 断点和 v7 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v11 验证记录](#primary-results)。
 
-[三阶段实现](#roadmap) · [支持范围](#scope) · [启动与清空](#startup) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [GTID Set 与主备切换](#failover) · [切换验收](#failover-cases) · [表匹配和扩展事件](#extended) · [兼容性验证入口](#compatibility-cli) · [SQLite 空间回收](#vacuum) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [事务时间与指标](#metrics) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
+> **从 `acc59ad` 升级时的变化。** [历史结构](#schema-contract)只保留真实主键，不再探测和维护二级索引。无可用主键的 UPDATE 和 DELETE 需要调用方[显式指定定位列](#locator)。v10 断点及 v6 XA 载荷不兼容。不能用重置代替旧断点续读，重新建点前应先对齐下游与起点，并处理待决分支。
+
+[三阶段实现](#roadmap) · [支持范围](#scope) · [历史结构与主键](#schema-contract) · [启动与清空](#startup) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [GTID Set 与主备切换](#failover) · [切换验收](#failover-cases) · [表匹配和扩展事件](#extended) · [兼容性验证入口](#compatibility-cli) · [SQLite 空间回收](#vacuum) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [事务时间与指标](#metrics) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
 
 **阅读约定**　示例中的 P0、P1 等代表同一段日志中可恢复的文件和下一读取位置。除非另有说明，各例独立，订阅库为 `shop`，表使用 InnoDB，行镜像为 FULL。每个示例给出应断言的结果。第 3 节的预期是验收标准，当前实现与验证进度见[状态表](#verification)。已执行的测试单列在第 4 节。
 
@@ -20,7 +22,7 @@
 | 复制 | ROW，CRC32 或 NONE，允许网络 zlib 和 TLS | [事务压缩及 PARTIAL_JSON](#extended) 按实际事件解码。写入端会话设置也会影响日志 |
 | 表映射 | `binlog_row_metadata=MINIMAL` 或 `FULL` | 前者依赖连续的历史结构。后者额外核对日志提供的列名和成员 |
 | 行数据 | 默认要求 `binlog_row_image=FULL`，订阅还检查实际镜像 | 显式允许部分镜像后缺列仍缺失，不能据此还原完整的旧行 |
-| 结构 | 支持库表创建、删除、改名、增删改列、重排及索引演进 | 相关 DDL 必须记入日志，非 ASCII DDL 须使用 UTF-8 写入会话。跨订阅库迁表或缺少历史源表的 LIKE 停止 |
+| 结构 | 支持库表创建、删除、改名、增删改列、重排及主键演进 | 相关 DDL 必须记入日志，非 ASCII DDL 须使用 UTF-8 写入会话。跨订阅库迁表或缺少历史源表的 LIKE 停止 |
 | 事务 | 匿名、普通和带标签 GTID，普通事务、单阶段和两阶段 XA | 以文件和下一读取位置恢复。GTID 可用于下游去重。跨节点续读见[主备切换](#failover) |
 | 消费 | 单库、单复制连接、串行消费。同一 SQLite 路径同时只允许一个消费者 | 只交付首次采集起点以后的增量。无存量数据搬迁、任意历史回退或跨机选主 |
 
@@ -31,6 +33,34 @@
 - 组件不创建消费定时器、后台调度器或并行消费任务。心跳由 MySQL 通过当前复制连接发送。消费循环在处理事件或心跳时检查[断点刷新条件](#checkpoint-policy)。
 - 重连和[主备切换](#failover)先释放原复制连接，再按顺序尝试新连接。健康期间不消费备用节点的日志。初始表结构采集和源端检查使用的临时查询连接不参与持续消费。
 - 多库订阅由调用方分别创建 `Config` 和 `MysqlCdc`，为每个实例分配独立的 `serverId` 和 `sqlitePath`，可共用 `tempDir`。并行运行、进程或协程管理、定时任务和下游调度均由调用方实现。跨库事务按各库投影分别交付，各实例独立确认、重试和停止，不提供跨实例原子确认、全局顺序或统一去重。
+
+<a id="schema-contract"></a>
+
+### 历史结构与主键
+
+Schema 维护按位点解码、识别事务行为及生成 SQL 所需的历史定义。表过滤只限制交付，采集和演进仍覆盖订阅库所有基表。
+
+| 范围 | 契约 |
+|---|---|
+| 行映射 | 保留列名和顺序、类型和精度、字符集和排序规则、ENUM/SET 有序成员、可空性、生成列、不可见列、自增和自动更新时间等列属性。保留库表默认排序规则、名称大小写规则和存储引擎 |
+| 主键 | 保留真实 PRIMARY 的有序成员、前缀长度和方向，包括 MySQL 自动生成的不可见主键（GIPK）。`Table::getPrimaryKey()` 返回有序列名，无主键返回 `[]`。是否可用于 SQL 另按[定位规则](#locator)判断 |
+| 二级索引 | 识别普通、唯一、函数、全文、空间索引及其相关语法。不维护索引目录、算法、自动名称、外键支持索引来源或覆盖淘汰关系。移除 `Table::indexes()`、`Table::getIndexes()`、`Column::$key` 和列数组的 `COLUMN_KEY`。有序主键成员见 `Table::$primaryKey` |
+| 外键 | 保留 `setCheckCascadingForeignKeys(true)` 的采集及增量检查。是否可能缺失级联行事件与外键由哪个索引支持无关 |
+
+**采集。** 首次建点、`reset()`（含指定 GTID）和 `syncSchema()` 每次采集只用一条字典查询连接。批量读取 `COLUMNS` 与 `TABLES`、库默认排序规则和以下主键清单。按表名和键内序号组装，`SUB_PART` 标识前缀，`COLLATION` 的 D 标识降序。`COLUMN_KEY=PRI` 可能来自非空唯一键，也不能说明联合主键顺序。保留采集会话的 GIPK 可见性设置。
+
+```sql
+SELECT TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, COLLATION
+FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME = 'PRIMARY'
+ORDER BY TABLE_NAME, SEQ_IN_INDEX;
+```
+
+不执行逐表 `SHOW CREATE TABLE`，不派生字典查询协程或辅助连接，移除 `setDetectImplicitIndexes` 及临时表探测。源身份、位点、可选级联检查、GTID 基线和采集窗口的验证照常执行。字典查询连接与窗口核验所用的复制流分别计数。普通续读、重连、换源和跳转沿用历史结构，不读取当前字典补历史。
+
+**演进。** 按日志顺序应用列和主键变更，覆盖内联定义、联合键、删键换键、改名、同名重建、重排及 `CREATE TABLE ... LIKE`。同一条 ALTER 中逐项识别二级索引子句，继续处理其余列、主键、表属性及外键操作。纯索引 DDL 仍按现有过滤和事务规则交付原文及操作对象，回调成功后确认位点。无法可靠确定字段或主键时停止，不跳过后推进。
+
+**恢复。** 断点、待决 XA 准备段及大事务文件使用一致的历史结构定义。DDL 确认时原子发布位点与结构，刷新不得改写待决 XA 的历史定义。结构格式发生不兼容变更时同步更新断点和 XA 版本，拒绝旧格式，不迁移、不自动重置。调用方指定的 SQL 定位列不进快照。
 
 ### 责任边界
 
@@ -94,7 +124,7 @@ $cdc->setOnTransaction($consume)
 
 订阅通过 `setOnMissingXa()` 注册决策，跳转只使用本次方法的 `onMissingXa` 参数。两者均可省略，授权彼此独立。传入的 Transaction 只有结束段信息，事件列表为空、准备 GTID 为 null。未提供或返回 false 时抛 `XA_NOT_FOUND`，回调异常原样上抛。只有严格返回布尔 true 才跳过该段。订阅立即确认，跳转只更新候选状态，整次成功后才发布。跳过可能永久放弃该分支的行，不能据此推断它只涉及外库。业务回调仍忽略返回值。损坏的准备记录不允许走此路径。
 
-`syncSchema()` 供调用方已确认当前源结构适用于旧断点的场景使用。例如暂停写入并追平后，人工修正未写入日志的列名，再刷新结构。它不消费积压，也不越过一条待处理的 DDL。若旧位点后还有依赖旧列名的行，继续按历史结构续读。刷新校验采集窗口和[隐式索引来源](#index-lifecycle)，调用方负责确认旧断点到采集窗口之间的结构适用性。开启 `setCheckCascadingForeignKeys(true)` 后，检查覆盖快照采集和新增约束的 DDL。无来源的新表省略 ENGINE 约定为 InnoDB，其他引擎须显式声明。
+`syncSchema()` 供调用方已确认当前源结构适用于旧断点的场景使用。例如暂停写入并追平后，人工修正未写入日志的列名，再刷新结构。它不消费积压，也不越过一条待处理的 DDL。若旧位点后还有依赖旧列名的行，继续按历史结构续读。刷新校验源身份和采集窗口，不检查二级索引来源，调用方负责确认旧断点到采集窗口之间的结构适用性。开启 `setCheckCascadingForeignKeys(true)` 后，检查覆盖快照采集和新增约束的 DDL。无来源的新表省略 ENGINE 约定为 InnoDB，其他引擎须显式声明。
 
 #### 第二阶段　让下游直接识别 DDL 操作
 
@@ -211,7 +241,6 @@ $cdc->setOnTransaction($consume)->subscribe(StartupMode::RESUME);
 
 | 开关 | 开启后的行为 | 不覆盖的情形 |
 |---|---|---|
-| `setDetectImplicitIndexes(true)` | 仅在采集快照时用会话临时表识别隐式索引，默认关闭 | 有候选表时需要 CREATE TEMPORARY TABLES，压缩表可能还需 SESSION_VARIABLES_ADMIN。见[权限与验收](#probe-privileges) |
 | `setCheckCascadingForeignKeys(true)` | 采集时拒绝目标库已有的 CASCADE、SET NULL 外键，运行时拒绝订阅库新增此类外键 | 不补造缺失的级联行事件 |
 | `setAllowPartialRowImages(true)` | 允许订阅交付部分列，缺列没有键，SQL NULL 有键且值为 null | 不填补缺失列。局部 JSON 差异仍需完整旧文档 |
 
@@ -504,7 +533,7 @@ $config->setTransactionBufferBytes(8 * 1024 * 1024);
 - XA 的交付范围在准备时确定。过滤后零行仍持久化准备记录。重启变更规则后旧分支按准备时的结果交付，即使该表已被排除。不会补回以前未收集的行。新规则从实际重读的断点生效，可能改变未落盘批次的重放结果。
 - `tempDir` 留空或默认使用 `sys_get_temp_dir()`，使用已存在的本地可写目录。`transactionBufferBytes` 为正整数，默认 8 MiB，按事件估算开销决定何时转入临时文件。它与两个硬限制独立，不能限制单包、单行、单块、结构或应用持有对象的峰值。临时文件只在溢出时创建，读写失败抛 `TransactionBufferException`，不重连、不确认失败事务。文件由事件集合持有，释放最后引用后回收，不能用于恢复。
 - 业务始终按完整事务同步回调。`getEvents()` 和 `toBackEvents()` 返回只读 `EventCollection`，支持重复 foreach、count、从 0 开始的下标读取。文件集合推荐顺序遍历。连续递增或递减的下标访问按块推进，任意跳读最坏仍需扫描整个集合。`hasEvents()` 和 `getEventCount()` 无需解码。需要 PHP 数组时显式 `iterator_to_array($events)`，其内存由调用方承担。
-- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点使用 v10，XA 使用 v6，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
+- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
 - 同一语句跨表、跨行块复用一次来源 SQL，独立语句即使文本相同也分别计入缓存。未记录 ROWS_QUERY 时行事件 getSql() 为 null。确认后由用户保留的集合仍可访问。[语句和文件生命周期](#lifecycle-cases)覆盖过滤、逆向读取及 XA 恢复。
 - 普通事务的临时文件块和 SQLite 中的 XA 事件块均不压缩，不提供分块压缩开关。保留块校验和 XA 分支完整性校验。MySQL 网络协议压缩独立配置。
 - 调用方负责临时目录和 SQLite 所在磁盘的容量规划、待决分支等待时长统计与告警。组件不按超时删除分支。空间耗尽时报告写入错误，保留最后成功提交的断点。资源占用与满盘恢复按 [V02 至 V04](#capacity) 验收。
@@ -518,7 +547,7 @@ $config->setTransactionBufferBytes(8 * 1024 * 1024);
 | 故障 | 可交给 onDisconnect 的范围 |
 |---|---|
 | 1040 连接数耗尽 | 仅 CONNECT |
-| 1053 关机、3169 会话被终止 | 按实际操作阶段报告。主连接、采集工作连接和复制连接的握手均属 CONNECT |
+| 1053 关机、3169 会话被终止 | 按实际操作阶段报告。查询连接和复制连接的握手均属 CONNECT |
 | 1317 查询中断 | 仅正式续读中的复制命令被中断。初始化查询被取消时直接停止 |
 | 有限扫描 EOF | 达到目标即可正常结束。目标前的 EOF 单独不足以证明网络故障，仍报 HISTORY_MISMATCH。明确的传输故障走重连决策 |
 
@@ -661,15 +690,31 @@ $client->rawQuery($sql->toPlainText());
 ```
 
 - INSERT 从 after 写入全部可写列，包含不可见普通列和显式自增值，排除 VIRTUAL、STORED 生成列。DELETE 用 before 定位。UPDATE 用 before 定位，按历史列序写入 after 中发生变化的可写列，显式保留未变化的自动更新时间列。
-- 定位优先用完整主键，其次按历史索引顺序选第一个可用的唯一键。首版只用全部为 NOT NULL 普通列、无前缀、无表达式、before 中各值齐全且非 NULL 的键。联合键按索引列序连接。不跨镜像补键，不拼全行条件或 `LIMIT 1`。
+- UPDATE 和 DELETE 使用下面的定位规则。正反向统一从当前事件的 before 取值。
 - `toSql()` 仅检查当前事件。缺少定位键、所需字段或无法保真编码时抛 `SqlGenerationException`。逆向事件列表创建成功，不保证每条事件都能生成 SQL。应用可在第一条写入前完成整笔转换，如上例所示。
 - 原始 DML 的 `getSql()` 可能为空，也可能是多行共享的来源语句。生成时只读历史结构和当前镜像。DDL 的 `toSql()` 返回原文，`type=DDL`、`parameters=[]`。原文可能依赖源会话、影响外库或隐式提交，仅供审阅。含 DDL 和行事件的事务须单独处理，避免重复写入。
+
+<a id="locator"></a>
+
+#### 默认主键和显式定位列
+
+方法签名为 `Event::toSql(?array $locator = null): Sql`。`locator` 只作用于本次 UPDATE 或 DELETE 的 WHERE。INSERT、DDL 沿用原有生成规则。`Transaction::toBackEvents()` 仅负责逆序和镜像转换，调用者按需对逆向事件再次指定定位列。
+
+```php
+$event->toSql();                                      // 按事件当时的主键顺序定位
+$event->toSql(locator: ['order_no']);                 // 按业务单号定位
+$event->toSql(locator: ['tenant_id', 'order_no']);    // 按指定顺序组合条件
+```
+
+- 省略或传入 `null` 时，要求完整的真实主键，全部成员为可写、非空、无前缀的普通列。无主键或主键不完整时抛 `SqlGenerationException`，原因为 `NO_LOCATOR`。即使有非空唯一键也不自动选用。
+- 显式传入非空有序列名列表时，整组替代主键。只接收历史列名，不接收值或 SQL 表达式。列须可写，能按历史类型和排序规则可靠比较。调用方保证在目标表及对应历史阶段，这组列按实际比较语义唯一。组件不查目标库，不推断唯一性，不在 Config 或共享表结构中记住选择。
+- 两条路径都要求 before 中每一项存在且非 NULL。空列表、列不存在、生成列、缺值或 NULL 报 `NO_LOCATOR`，无法保真编码沿用 `UNSUPPORTED_VALUE`。JSON 和空间列不能用于等值定位。不回退到其他键，不跨镜像补值，不拼全行条件或 `LIMIT 1`。对照 [S53](#sql-cases) 和 [S343 至 S350](#schema-contract-cases)。
 
 #### 恢复边界
 
 跨事务恢复由调用方保存事务边界，按 binlog 最终结束段从新到旧遍历，每笔只调用一次 `toBackEvents()` 即可。以两阶段 XA 为例，先 PREPARE 的 A 在普通事务 B 提交之后才 COMMIT，交付顺序为 B、A，恢复顺序为 A、B。不能按准备时间或 GTID 数字排序。遇到 DDL 时单独处理结构边界。
 
-正向执行要求目标行处于变化前状态，反向要求处于变化后状态，两者都要求事件发生时的表结构。唯一键无法检测同键数据是否已被覆盖。应用负责隔离目标、检查结果、控制事务及重试。触发器、外键级联、自增计数器等副作用不在行值还原承诺内。
+正向执行要求目标行处于变化前状态，反向要求处于变化后状态，两者都要求事件发生时的表结构。定位条件无法检测同键数据是否已被覆盖。应用负责隔离目标、检查结果、控制事务及重试。触发器、外键级联、自增计数器等副作用不在行值还原承诺内。
 
 事件列表不包含事务控制语句。回滚状态不触发自动求逆。调用方结合 `getStatus()` 和历史引擎决定处理哪些操作。两个转换方法都不访问数据库或改变订阅状态。异常离开回调时沿用原有的未确认重试规则。
 
@@ -728,7 +773,7 @@ flowchart LR
 
 | 场景 | 现有证据 | 下一次验证 |
 |---|---|---|
-| S01、S03 至 S07、S09 至 S12 | 本轮复跑单元、集成、Docker 恢复及万行回放，详见[记录](#baseline) | 扩展并发采集和多文件历史样本 |
+| S01、S03 至 S07、S09 至 S12 | 本轮复跑单元、集成、Docker 恢复及万行回放，详见[记录](#baseline) | 扩展批量采集和多文件历史样本 |
 | S08、S13、S15、S16 | 两版本的 XA 集成测试通过。S08 共 37 次回调，应用 29 笔提交，另有 8 笔回滚 | 扩展待决分支数量和故障时序 |
 | S14、S17、S19、S20 | 已有用例，首轮未单独计分 | 按编号核对各分支，S20 区分结构演进与预期拒绝 |
 | S18、S21 至 S25 | 已有离线用例通过，包含日志样本与构造流 | 源端实际回滚分组另见 S36 |
@@ -748,22 +793,21 @@ flowchart LR
 | S46 | 两版本、两种元数据模式通过，含位字面量、DDL 回放、重启和重新采集 | 其他字符集的位字面量仍需逐一核对源端字节 |
 | S47、S50 | 低精度配置下离线及四组实机验证通过，含改列、重启、XA 提交及回滚 | 其他 PHP 小版本继续核对浮点格式 |
 | S48、S49 | 字段边界、上游场景和两份真实事件集合通过，详见[记录](docs/verification-history.md#field-results) | 增加真实字段样本时保留输入、源端字节及 PHP 预期值 |
-| [S51 至 S60](#sql-cases) | 逆向、定位和编码有离线测试，文本键已在双版本回放 | 补齐独立恢复库和全字段对照 |
+| [S51 至 S60](#sql-cases) | 逆向、定位和编码有离线测试，文本键已在双版本回放 | 显式定位见 [v11 验证](#primary-results)，补齐独立恢复库和全字段对照 |
 | [S61 至 S68](#phase1-cases) | 启动、缺失决策、结构刷新已实测，外键检测有离线测试 | 核对更多采集窗口及强杀场景 |
 | [S69 至 S72](#phase2-cases) | 离线覆盖操作分类与交付 | 补齐真实混合 DDL、重试及快照对照 |
 | [S73 至 S79](#phase3-cases) | 已实测跨文件定位、跳转与重置 | 补齐定位性能和故障矩阵 |
 | [S81 至 S90](#review-xa) | 部分离线和实机验证通过，详见[本轮记录](#architecture-results) | 区分模拟中断与真实强杀 |
 | [S91 至 S100](#scan-cases) | 离线和双版本样本通过，见[验证记录](#scan-results) | 目标组边界复核、定位期间崩溃轮转、跳转发布期间强杀仍待单独验证 |
-| [S101 至 S110](#recovery-cost) | 离线和双版本样本通过，见[文件头与采集验证](#header-results) | 补测百文件真实流量及并发采集窗口内的写入和轮转 |
+| [S101 至 S110](#recovery-cost) | 离线和双版本样本通过，见[文件头与采集验证](#header-results) | 批量采集见 [v11 验证](#primary-results)，补测百文件流量、窗口写入和轮转 |
 | [S111 至 S120](#checkpoint-cases) | 离线回归、双版本强杀恢复和本地规模测试通过，见[断点验证](#checkpoint-results) | 高延迟磁盘、真实下游与跳转发布时强杀仍需专项实测 |
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
-| [S330 至 S342](#key-parts) | [定位、索引成员和 GIPK 验证](#key-part-results) | [设计与边界](design.md#key-parts) |
-| [S322 至 S329](#index-lifecycle) | [索引演进与分权验证](#index-lifecycle-results) | [索引来源与分权](design.md#index-lifecycle) |
-| [S317 至 S321](#probe-privileges) | [压缩表验证](#compressed-probe-results) | [压缩表探测](design.md#compressed-probe) |
-| [S310 至 S316](#index-probe-cases) | [临时表探测验证](#index-probe-results) | [采集阶段探测](design.md#index-probe) |
-| [S302 至 S309](#member-cases) | [成员、结构与 SQL 验证](#member-results) | [结构复用与索引来源限制](design.md#member-and-layout) |
+| [S343 至 S350](#schema-contract-cases) | [v11 单元和双版本验证](#primary-results) | 新增定位类型时核对正反向值和未触及行 |
+| [S330 至 S342](#key-parts) | [旧版定位、索引成员和 GIPK 验证](#key-part-results) | SET 显式定位、主键成员和 GIPK 见 [v11 验证](#primary-results) |
+| [S310 至 S329](#index-probe-cases) | [旧探测](#index-probe-results)、[压缩表](#compressed-probe-results)、[刷新与分权](#index-lifecycle-results) | 探测场景已取消，分权续读见 [v11 验证](#primary-results) |
+| [S302 至 S309](#member-cases) | [成员、结构与 SQL 验证](#member-results) | S307、S309 见 [v11 验证](#primary-results) |
 | [S292 至 S301](#contract-cases) | [名称、异常与确认验证](#contract-results) | [消费契约](design.md#contract-design) |
 | [S280 至 S291](#boundary-cases) | [排序规则、事务边界和展开限制验证](#boundary-results) | [统一事务边界](design.md#boundary-design) |
 | [S270 至 S279](#ddl-default-cases) | [语句默认值与消费入口验证](#ddl-default-results) | [结构构建与校验分层](design.md#ddl-defaults) |
@@ -786,7 +830,7 @@ flowchart LR
 |---|---|---|---|
 | S01 | 固定 P0，比较 INSERT、UPDATE 和再加 1 条 ALTER 的两段日志 | 前两笔允许保留 P0，依次读到金额 37、38。含 ALTER 的窗口拒绝发布 | [HistoryTest](tests/Integration/HistoryTest.php) → Bootstrap、BinlogHistory |
 | S02 | 运维重置日志并重排两个 INT，复用源 UUID、文件名和合法偏移 | 不保证能探测替换。维护方先对齐下游和起点，按 S160 验收。普通停机改表见 S04 | [维护边界](#direct-resume) |
-| S03 | 2 行、2 次 ALTER，逐事务恢复。latin1 配置，中文列、État 和 Étape 忽略大小写改名，重排同类型列 | 第一行 金额=37、État=8，第二行 status=80、金额=370。新索引指向 status。ENUM 和 SET 各自返回原成员 | [HistoryTest](tests/Integration/HistoryTest.php) → IdentifierCase、TableEditor、Layout |
+| S03 | 2 行、2 次 ALTER，逐事务恢复。latin1 配置，中文列、État 和 Étape 忽略大小写改名，重排同类型列 | 第一行 金额=37、État=8，第二行 status=80、金额=370。索引子句不影响 status 的映射。ENUM 和 SET 各自返回原成员 | [HistoryTest](tests/Integration/HistoryTest.php) → IdentifierCase、TableEditor、Layout |
 | S04 | 停机期间插入 2 行，改序、增删列、改名、轮转、同名重建，混入外库同名表 | 各版本列名和 NULL 按当时结构返回，重建后只见 latest=42，外库不混入 | [SchemaDecoderTest](tests/Integration/SchemaDecoderTest.php) → SchemaDecoder、SchemaRepository |
 | S05 | 1 次会话级 MINIMAL UPDATE，先严格后放行 | 默认拒绝且断点不变。放行后 before={id:1}、after={金额:22}、变化列仅金额 | [HistoryTest](tests/Integration/HistoryTest.php) → SubscriptionSession、Event |
 | S06 | DDL 回调抛异常、SQLite 中止、回调期间强杀进程 | 旧结构和位点保留，重启只重放未确认事务 | [SubscribeTest](tests/Integration/SubscribeTest.php) → SubscriptionSession、CheckpointStore |
@@ -810,7 +854,7 @@ flowchart LR
 | S17 | XA 分支 A 持有 id=1，普通事务 B 写 id=2。在回调中分别制造锁等待和死锁 | 1205 或 1213 向上传播。保留 A 的准备段，重试依次收到 id=2、id=1，待决数归零 | [XaTest](tests/Integration/XaTest.php) · `testSourceLockWaitInCallbackLeavesPreviousPrepareRecoverable`、`testCallbackDeadlockVictimCanRetryWhileXaIsPending` |
 | S18 | 重放 3 份各 40 个事件的 XA 日志，另注入准备段摘要错误、无效载荷和分支不匹配 | 匿名及带标签 GTID 正确恢复，单阶段提交直接交付。含订阅行的 XA 回滚应恢复原行并交付 ROLLED_BACK。损坏和不匹配的输入必须拒绝 | [离线 XaTest](tests/Unit/XaTest.php)、[用例来源](tests/fixtures/README.md) |
 | S19 | 1 笔跨 2 表事务包含 3 次插入、1 次更新、1 次删除。另以 2 行数据做 CREATE TABLE AS SELECT | 第一笔仅 1 次回调，事件依次为插入、插入、插入、更新、删除。建表事务先 DDL 再 2 行，一起确认 | [SubscribeTest](tests/Integration/SubscribeTest.php) · `testCommitGroupsStatementsAndOnlyWritesPositionForDml`、`testCreateSelectIncludesRowsBeforeAck` |
-| S20 | 回放本地、Canal 和 Maxwell 的 DDL 数据集，按数据集顺序执行，逐步重载快照 | 列序、类型、索引成员及引擎符合预期。合法但不支持的操作应停止。手写非法 SQL 的诊断细节不计入兼容性验收 | [DdlRegressionTest](tests/Unit/Schema/DdlRegressionTest.php)、[SchemaMysqlTest](tests/Integration/SchemaMysqlTest.php)、[样本数量及差异](tests/fixtures/README.md) |
+| S20 | 回放本地、Canal 和 Maxwell 的 DDL 数据集，按数据集顺序执行，逐步重载快照 | 列序、类型、主键成员及引擎符合预期。合法但不支持的操作应停止。手写非法 SQL 的诊断细节不计入兼容性验收 | [DdlRegressionTest](tests/Unit/Schema/DdlRegressionTest.php)、[SchemaMysqlTest](tests/Integration/SchemaMysqlTest.php)、[样本数量及差异](tests/fixtures/README.md) |
 
 <a id="rollback-cases"></a>
 
@@ -865,9 +909,9 @@ flowchart LR
 | 输入 | 预期结果 |
 |---|---|
 | `CREATE SPATIAL REFERENCE SYSTEM` 开头的有效语句 | 不生成表 DDL、不报「缺少 INDEX」。紧随其后的 INSERT id=9 是首笔业务回调 |
-| `CREATE SPATIAL INDEX sx ON shop.geo(pt)` | 1 条 DDL。确认后索引 sx 类型为 SPATIAL，列为 `['pt']`，重启仍存在 |
+| `CREATE SPATIAL INDEX sx ON shop.geo(pt)` | 1 条 DDL。保留原文和目标表。确认后重启，字段与主键不变 |
 
-另用 `CREATE UNIQUE INDEX uq ON shop.t(a)` 和 `CREATE FULLTEXT INDEX ft ON shop.docs(body)` 验证两个正例。预先准备无重复值的 a 和 TEXT 类型的 body。分别核对唯一属性、全文索引类型和列名。
+另用 `CREATE UNIQUE INDEX uq ON shop.t(a)` 和 `CREATE FULLTEXT INDEX ft ON shop.docs(body)` 验证两个正例。预先准备无重复值的 a 和 TEXT 类型的 body。分别核对 DDL 原文、目标表、确认位点及未改变的字段和主键。
 
 <a id="direct-cases"></a>
 
@@ -1085,7 +1129,7 @@ CREATE TABLE t (
 
 #### S44　普通断点和 XA 的历史结构
 
-沿用 [S37](#binary-members) 的二进制成员和行值，使用 `PRIMARY KEY(s,e)`、InnoDB 和 `utf8mb4_bin`。对照 DDL 确认后重开的 SQLite 列定义与 XA 结束段回调中的历史列定义，逐项比较列序、成员、排序规则、索引和引擎。准备段持久化后重启，预期成员原始字节、行值及主键顺序均保持一致，待决记录只在确认结束段后删除。
+沿用 [S37](#binary-members) 的二进制成员和行值，使用 `PRIMARY KEY(s,e)`、InnoDB 和 `utf8mb4_bin`。对照 DDL 确认后重开的 SQLite 列定义与 XA 结束段回调中的历史列定义，逐项比较列序、成员、排序规则、主键和引擎。准备段持久化后重启，预期成员原始字节、行值及主键顺序均保持一致，待决记录只在确认结束段后删除。
 
 另建 `t(id INT, v INT)`，准备段只含 `id=7`。严格模式在收到行时停止，准备段不落盘。允许部分镜像后重放并持久化准备段，再切回严格模式恢复，预期拒绝交付并保留待决记录和准备位点。再次允许部分镜像后重试结束段，预期交付 `['id' => 7]`，不补 `v`，回调确认后清除该分支。
 
@@ -1135,7 +1179,7 @@ INSERT INTO bits VALUES (1,1,3);
 
 - JSON DOUBLE 必须生成合法数字，读回后与解码出的双精度数逐位一致。`1.0`、`-0.0` 保留浮点形式，JSON 整数和定点数沿用原有表示。非有限值停止解码。
 - 普通事务与两阶段 XA 对相同 FLOAT、DOUBLE 镜像给出相同的 PHP float。按 IEEE 754 字节比较正负零、极小值和高精度小数。仅要求保留源端实际存入的精度。前后镜像分别校验，SQL NULL 及缺列保持原样。
-- XA 载荷使用当前格式 v6。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
+- XA 载荷使用当前格式。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
 
 #### S48　字段宽度与位图边界
 
@@ -1188,7 +1232,7 @@ INSERT INTO `shop`.`items` (`id`, `note`) VALUES (?, ?)
 DELETE FROM `shop`.`items` WHERE `id` = ?
 ```
 
-另测一条多行 INSERT 同时插入 `(7,NULL)` 和 `(8,NULL)`。即使两行共享来源 SQL，也只生成两条单行语句，参数分别为 `[7,null]` 和 `[8,null]`。去掉主键且无唯一键后，`toBackEvents()` 仍返回两条 DELETE，before.id 依次为 8、7，after 均为 null。原 INSERT 仍能生成 SQL，逆向 DELETE 在调用 `toSql()` 时才报 `NO_LOCATOR`。
+另测一条多行 INSERT 同时插入 `(7,NULL)` 和 `(8,NULL)`。即使两行共享来源 SQL，也只生成两条单行语句，参数分别为 `[7,null]` 和 `[8,null]`。去掉主键后，`toBackEvents()` 仍返回两条 DELETE，before.id 依次为 8、7，after 均为 null。原 INSERT 仍能生成 SQL，逆向 DELETE 在调用 `toSql()` 时才报 `NO_LOCATOR`。
 
 #### S52　更新联合主键
 
@@ -1204,13 +1248,13 @@ UPDATE `shop`.`orders` SET `id` = ?, `amount` = CAST(? AS DECIMAL(12,2)) WHERE `
 UPDATE `shop`.`orders` SET `id` = 100, `amount` = CAST('100.00' AS DECIMAL(12,2)) WHERE `tenant_id` = 7 AND `id` = 200
 ```
 
-#### S53　唯一键选择与部分镜像
+#### S53　显式定位与部分镜像
 
 下表的 `toSql()` 作用于原事件，最后一列先调用所属事务的 `toBackEvents()`，成功后再测试逆向事件。
 
 | 输入 | 原事件 SQL | 逆向结果 |
 |---|---|---|
-| 无主键，有 `UNIQUE(b,a)`，两列均为 NOT NULL，删除完整行 `a=1,b=2` | 条件按 b、a 排列，参数 `[2,1]` | INSERT 按列序绑定 `[1,2]` |
+| 无主键，有 `UNIQUE(b,a)`，两列均为 NOT NULL，删除完整行 `a=1,b=2` | 默认报 `NO_LOCATOR`。显式 `locator: ['b','a']` 时按 b、a 排列，参数 `[2,1]` | INSERT 按列序绑定 `[1,2]` |
 | 完整 DELETE 仅有普通索引、可空唯一键、前缀唯一键或函数唯一键 | 分别报 `NO_LOCATOR` | 均可生成逆向 INSERT |
 | S51 表的 DELETE 只有 before.id=7 | 删除成功 | 逆向缺 note，报 `INCOMPLETE_IMAGE` |
 | UPDATE 的 before 只有 id=7，after 有 id=7、note=NULL | 参数 `[null,7]` | 逆向缺旧 note，报 `INCOMPLETE_IMAGE` |
@@ -1308,7 +1352,7 @@ P0 后遇到独立 XA 结束段，结束位置 P1，之后有一笔普通事务 
 
 #### S66　级联约束在回调前拒绝
 
-开启检查，对订阅库子表分别执行 CREATE 带约束和 ALTER ADD FOREIGN KEY。将 ON DELETE、ON UPDATE 分别与 CASCADE、SET NULL 组合。每组都在该 DDL 回调前停止，断点、列和索引保持旧值。已有约束的初始化、重置和结构刷新同样拒绝发布。关闭检查时按原有 DDL 规则演进，零条合成级联行。
+开启检查，对订阅库子表分别执行 CREATE 带约束和 ALTER ADD FOREIGN KEY。将 ON DELETE、ON UPDATE 分别与 CASCADE、SET NULL 组合。每组都在该 DDL 回调前停止，断点、列和主键保持旧值。已有约束的初始化、重置和结构刷新同样拒绝发布。关闭检查时按原有 DDL 规则演进，零条合成级联行。
 
 #### S67　级联检查的作用范围
 
@@ -1400,7 +1444,7 @@ P0 已确认，接着两笔外库普通事务尚未刷新，P3 为独立 XA 结�
 
 #### S84　第二阶段 · 非默认排序规则定位
 
-S55、S60 增加 utf8mb4 的 0900_ai_ci、general_ci、unicode_ci、bin 和 latin1 的 swedish_ci、bin。分别用单列文本主键和含整数租户列的联合唯一键，构造不同租户同名及二进制排序下的大小写对照行。WHERE 表达式带历史列 COLLATE。预处理与纯文本各自正反执行 UPDATE、DELETE，比较命中行和未触及行，不能只检查是否报 1267。
+S55、S60 增加 utf8mb4 的 0900_ai_ci、general_ci、unicode_ci、bin 和 latin1 的 swedish_ci、bin。分别用单列文本主键和含整数租户列的联合唯一键（后者显式指定两列），构造不同租户同名及二进制排序下的大小写对照行。WHERE 表达式带历史列 COLLATE。预处理与纯文本各自正反执行 UPDATE、DELETE，比较命中行和未触及行，不能只检查是否报 1267。
 
 #### S85　第二阶段 · 空集合与自更新时间
 
@@ -1502,13 +1546,13 @@ H 在文件 001，P0 和 P1 在 002。分别覆盖真实轮转和无 STOP 的模
 
 探测中遇到缺失或不可信的集合，改用顺序查找。已发现的事件断档、CRC 错误和连接异常继续向上报告。不得根据文件头生成断点或绕过目标组完整性、S96 的失败处理、S97 发布前复核。查找期间新增文件不扩大 H。
 
-#### S107　有限并发采集
+#### S107　单连接批量采集
 
-有索引的表达到 32 张时，协程环境最多同时使用 4 条采集连接，包含主连接。保留逐表 SHOW CREATE TABLE。打乱完成顺序，对比串行快照的表顺序、多个唯一键、复合键顺序和显式 USING BTREE。少量表走串行，无索引表不逐表查询。V05 另测延迟与连接数。
+分别采集 1、31、32、100 张基表，混合无主键、多个唯一键、与物理列序相反的联合主键和 GIPK。按[采集契约](#schema-contract)只用一条字典连接。字段及表属性、库默认排序规则、主键清单各查询一次。可选级联检查单列，逐表查询、临时表和辅助连接均为零。V05 另测规模与耗时。
 
 #### S108　连接与采集窗口失败
 
-辅助连接必须与主连接的源 UUID、数据库、版本、大小写模式一致，并统一字符集、引号及 SQL_MODE。任一连接失败或来源不符立即停止分配新任务，等待已启动任务退出并关闭连接，不发布部分结构。并发查询仍完全位于 P0 与 P1 之间。采集期间出现 DDL 或轮转按原规则拒绝。
+字典查询在 P0 与 P1 之间完成。分别让字段或主键查询失败、返回找不到表或列的主键成员、窗口核验发现源身份变化、DDL 或轮转。每次均关闭连接且不发布部分结构。首次失败无断点，重置或刷新失败保留原状态。
 
 #### S109　新文件头整体确认
 
@@ -1618,7 +1662,7 @@ AUTO 首次尝试已加载 P0，但连接失败。若断点随后丢失，下次
 
 #### S132　状态码与阶段
 
-主连接、工作连接及复制握手遇 1053 均报告 CONNECT，采集查询遇同码为 INITIALIZE。1040 只允许 CONNECT，3169 按真实阶段报告，1317 只允许 SUBSCRIBE。用户回调同码错误原样抛出。
+查询连接及复制连接握手遇 1053 均报告 CONNECT，采集查询遇同码为 INITIALIZE。1040 只允许 CONNECT，3169 按真实阶段报告，1317 只允许 SUBSCRIBE。用户回调同码错误原样抛出。
 
 #### S133　有限扫描提前结束
 
@@ -2037,11 +2081,11 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 
 #### S217　第三批 · 传输故障归因
 
-并发采集时工作连接建连报 1040，主连接查询另报 1040。前者归 CONNECT，后者不重试。1317 只在正式续读阶段可重试。启动包装保留异常链，断线回调取得原抛出对象。业务回调抛出同类型、同文案错误也不得进入断线决策。
+采集连接建连报 1040，另测建连成功后字典查询报 1040。前者归 CONNECT，后者不重试。1317 只在正式续读阶段可重试。启动包装保留异常链，断线回调取得原抛出对象。业务回调抛出同类型、同文案错误也不得进入断线决策。
 
 #### S218　监控状态和确认边界
 
-初始落盘 500，批量 3。第一笔结束 661，下一笔回调内状态 PROCESSING，处理位置 661、落盘位置 500、未刷新 1。断线等待时状态 RECONNECTING，两个位置都回到 500，未刷新为 0。允许重试后重连次数加一，握手和初始格式描述不清零连续失败次数，同源续读的首个有效心跳清零。工作连接不得覆盖主连接阶段。停止优先显示 STOPPING。
+初始落盘 500，批量 3。第一笔结束 661，下一笔回调内状态 PROCESSING，处理位置 661、落盘位置 500、未刷新 1。断线等待时状态 RECONNECTING，两个位置都回到 500，未刷新为 0。允许重试后重连次数加一，握手和初始格式描述不清零连续失败次数，同源续读的首个有效心跳清零。停止优先显示 STOPPING。
 
 <a id="access-cases"></a>
 
@@ -2075,7 +2119,7 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 
 #### S225　查询连接生命周期
 
-主查询和字典工作连接各自独占，成功、查询异常、身份不符和建连失败时均释放。采集会话设置保持一致。主连接与工作连接的故障归因仍满足 S217、S218。复制流继续独立建连、关闭。
+字典采集只使用一条查询连接，成功、查询异常、身份不符和建连失败时均释放资源。连接与查询的故障归因仍满足 S217、S218。复制流继续独立建连、关闭。
 
 #### S226　模块迁移回归
 
@@ -2248,81 +2292,39 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | S304 字符列 | VARCHAR(8) 排序规则编号 8 对应 latin1_swedish_ci，历史定义为 ascii、VARBINARY 或其他排序规则时拒绝。分别验证列清单和默认值加例外两种编码，包含 TEXT、BLOB 及 FULL 中独立编号的 ENUM、SET。未提供排序规则时仍按历史结构解释。若给出逐列清单，则列数必须匹配对应类别，默认值的例外序号不得越界。 |
 | S305 物理宽度 | 精确可计算的 CHAR、BINARY、VARCHAR、VARBINARY 核对最大字节数，区分多字节字符与字节，TEXT、BLOB 核对长度前缀。矛盾时在 TABLE_MAP 停止，无后续交付或确认。 |
 | S306 结构回滚 | S34 的异常流在 rows、订阅和跳转均于 ROLLBACK 停止。用 RENAME COLUMN a TO b 后回滚再写 42，不能交出 b=42。普通回滚仍按原契约处理，上一组已提交的 DDL 不影响下一组。 |
-| S307 SQL 定位 | 同一 Table 分别以完整主键、仅有唯一键、无可用键的镜像生成 SQL，依次用主键、唯一键、报 NO_LOCATOR。ALTER 后按新结构选键，旧事件不受影响。 |
+| S307 SQL 定位 | 同一 Table 依次以完整主键、缺少主键但含完整唯一键、显式指定该唯一键、再次默认调用生成 DELETE。依次用主键、报 NO_LOCATOR、用指定列、报 NO_LOCATOR。ALTER 后按新结构定位，旧事件不受影响。 |
 | S308 宽表 | 8、128、512 列，首列为主键。各生成 5,000 条 DELETE，核对模板和参数。结构只按需分析一次，最后引用释放后可回收。记录耗时，不规定机器相关阈值。 |
-| S309 独立验证 | MySQL 8.0、8.4 分别构造隐式外键索引和显式同名索引，比较 SHOW CREATE、字典采集、连续演进及 SQLite 重开后 ADD KEY ab(a,b) 的索引集合。另测 LIKE 和先删外键。记录差异，不按名称猜测来源。 |
+| S309 隐式与显式同名 | 两种来源的普通索引都不进入快照。连续 DDL 和重开 SQLite 对照 [S343](#schema-contract-cases)，只核对行映射、主键及 SQL 行为。 |
 
 <a id="index-probe-cases"></a>
 
-### S310 至 S316　初始化探测隐式索引
+### S310 至 S327　取消临时表探测验收
 
-```php
-$config->setDetectImplicitIndexes(true);
-$cdc = new MysqlCdc($config);
-$checkpoint = $cdc->initialize();
-```
-
-开关默认关闭，原有只读采集账号可继续使用。仅在首次采集、reset（含 afterGtid）和 syncSchema 读取字典时生效。开启后不会修补已有断点。普通恢复、重连、换源、seek 和实时 DDL 演进不执行探测。需要刷新时沿用 syncSchema 的结构适用性前提。
-
-采集范围是订阅库的全部表。表过滤只影响交付，不能用来跳过探测。每批只修改会话内的空副本，不复制数据行。除原有权限外，有候选时采集账号还需在订阅库具备 `CREATE TEMPORARY TABLES`。分区、表空间或存储引擎限制可能导致 MySQL 拒绝创建副本。此时采集报错，不发布部分结果。
-
-| 场景 | 输入与验收 |
-|---|---|
-| S310 开关和权限 | 关闭时临时表 SQL 为零。开启后仅有主键、唯一键、前缀、降序、表达式、HASH、FULLTEXT 或 SPATIAL 索引时也不建临时表。有候选而账号缺少 CREATE TEMPORARY TABLES 时明确失败。 |
-| S311 同名与残留 | 复用 S309。开启后首次采集的隐式清单依次为 [k]、[]、[k]、[k]。重开 SQLite 后新增 ab(a,b)，仅显式组保留 k，其余均只剩 ab。关闭时的限制仍见 S309。 |
-| S312 多候选 | 同表含隐式 x、隐式 (z,y) 及显式 w。通常只建一张空临时表，一次 ALTER 添加三个唯一索引。仅前两项进入 implicitIndexes。相同有序列组合并探测，保留每个原索引名。库表列使用字典拼写，覆盖反引号、数字名。 |
-| S313 资源限制 | 按每张副本最多 64 个索引保守分批，每批从原表重新 LIKE。若无空位或最终无法建表、加键、读取或清理，则停止。压缩表遇到 3500 按 [S317 至 S321](#probe-privileges) 处理。 |
-| S314 结果可信 | 对照临时表 ALTER 前后索引，原始清单不符、探测键缺失或变为前缀、无关索引消失等均拒绝。创建成功后总是尝试 DROP TEMPORARY TABLE。首次失败没有断点，reset、syncSchema 失败保留原位点、表结构和待决 XA。 |
-| S315 窗口和连接 | 采集在 P0 和 P1 之间。串行和并发采集结果一致，每张副本的全部操作使用同一连接，连接总数沿用 S107。源表定义和数据不变，隔离环境 ROW 模式无其他写入时 GTID 集合和文件位置不变。 |
-| S316 重采集与续读 | 原有断点切换开关后直接恢复，结构不变。syncSchema 只刷新结构，reset 采集新起点。已探测的断点即使关闭开关也保留来源。DDL 回放不依赖临时表权限，不在 SQLite 中保存探测表和探测键。 |
+保留编号供追溯。S310 至 S316 的探测开关和分批、S317 至 S321 的压缩副本与权限、S322 至 S327 的索引来源和刷新拦截均退出验收。新场景见 [S107、S108](#recovery-cost) 和 [S343 至 S350](#schema-contract-cases)。第 4 节保留当时的实测记录。
 
 <a id="probe-privileges"></a>
+<a id="index-lifecycle"></a>
 
-### S317 至 S321　压缩表探测与订阅账号权限
+### S328 至 S329　账号分离和断点续读
 
-沿用 `setDetectImplicitIndexes(true)`。以下按完整订阅流程列出账号权限，额外权限只在采集结构时按需使用。表过滤不缩小采集范围。
+表过滤不缩小采集范围。以下按目标版本列出权限，所有引擎和压缩表使用相同的字典读取路径。
 
 | 使用场景 | 权限与范围 | 用途 |
 |---|---|---|
 | 仅用 RESUME 续读 | 全局 `REPLICATION CLIENT` 和 `REPLICATION SLAVE` | 复用已有断点，读取位置和复制流，无需业务库 SELECT。复制流可包含其他库的数据，表过滤不限制账号读取 binlog 的范围 |
 | 采集并订阅 | 订阅库 `SELECT`，全局 `REPLICATION CLIENT` 和 `REPLICATION SLAVE` | 采集字典、查看日志文件和位点、读取复制流。GTID、主备切换和 XA 无需 BACKUP_ADMIN 或 XA_RECOVER_ADMIN |
-| 开启探测且有候选 | 另需订阅库 `CREATE TEMPORARY TABLES` | 当前会话创建、修改和清理临时副本。无需业务表的 CREATE、ALTER、DROP 或写入权限 |
-| 严格模式下创建压缩副本返回 3500 | 另需全局 `SESSION_VARIABLES_ADMIN` 或已有的等效权限 | 只修改当前采集连接的 innodb_strict_mode。该权限允许修改其他受限会话变量，不能按库限定。无需授予 SUPER 或 SYSTEM_VARIABLES_ADMIN |
 
-未开启探测时，即使订阅库内有压缩表也沿用普通字典采集。权限不足时开启探测会明确失败，不自动关闭探测。不得修改全局设置。适用范围为 InnoDB 的 ROW_FORMAT=COMPRESSED 或 KEY_BLOCK_SIZE，与网络压缩和 binlog 事务压缩无关。
+采集不需要 `CREATE TEMPORARY TABLES`、`SESSION_VARIABLES_ADMIN`、业务表 DDL 或写权限。不为采集切换 `innodb_strict_mode` 或 `sql_require_primary_key`。
 
-| 场景 | 输入与验收 |
+| 场景 | 输入与预期 |
 |---|---|
-| S317 压缩表来源 | 分别使用 ROW_FORMAT=COMPRESSED、KEY_BLOCK_SIZE=8 和两者组合。隐式 k(a)、显式同名 k(a)、LIKE 复制、DROP FOREIGN KEY 后残留四组输出依次为 [k]、[]、[k]、[k]。重开断点新增覆盖索引后与源表一致。 |
-| S318 严格模式开启 | 只有首次 CREATE TEMPORARY TABLE ... LIKE 返回 3500 时允许重试一次。读取当前会话原值、临时关闭、重建、恢复后再核对索引。探测 ALTER 显式使用 ROW_FORMAT=DYNAMIC 和 KEY_BLOCK_SIZE=0。原表格式、数据、全局和会话原值均不变，隔离的 ROW 源位点和 GTID 集合不动。 |
-| S319 普通路径 | 会话严格模式本就关闭且能直接建副本，或普通表直接成功，每批仍为 5 条 SQL，零次 SET。无候选时零条探测 SQL。其他建表错误、ALTER 或清理阶段的 3500 均不进入重试。 |
-| S320 权限不足 | 仅有基础和临时表权限的账号可以探测普通表。严格模式下遇到压缩候选表，设置会话变量失败时报告表名和 1227 驱动原因。首次失败无断点，已有断点重采集失败不覆盖旧状态。 |
-| S321 失败清理 | 重建失败仍尝试恢复会话。恢复失败时停止，不执行探测 ALTER。成功创建的临时表总会尝试删除。多个阶段失败时保留首个未解决的异常，采集连接关闭，快照不发布。 |
-
-<a id="index-lifecycle"></a>
-
-### S322 至 S329　隐式索引演进、结构刷新与账号分离
-
-以 InnoDB 子表 `child(a INT,b INT,CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))` 为例。初始 k(a) 由 MySQL 自动创建。下表的 ab 均为 `ADD KEY ab(a,b)`，如列改名则使用新列名。
-
-| 场景 | 输入与验收 |
-|---|---|
-| S322 索引改名 | 分别执行 RENAME INDEX k TO k2、RENAME KEY k TO K 和 RENAME INDEX k TO k。改名后 implicitIndexes 为空。重开 SQLite 再加 ab，保留改名后的键和 ab，随后 DROP 已改名的键成功。 |
-| S323 同一 ALTER | 改名为 k2 与新增 ab 放在同一条 ALTER，交换两子句顺序均保留 k2 和 ab。改名后再改回 k 也保留 k。仅改表名、列名或切换可见性则保留原来源，加 ab 后只剩 ab。 |
-| S324 来源丢失 | 旧结构仍有隐式 k，关闭探测调用 syncSchema。新快照任一表存在未探测的完整升序普通 BTREE 候选时抛 BootstrapException，提示开启探测。位点、GTID 集合、结构及待决 XA 保持原样。 |
-| S325 全库判断 | 旧表改名，或旧表删除但另一张表有普通候选，仍按 S324 拒绝。即使旧索引已被同名显式键替换，SHOW CREATE 也可能相同，不能自动继承。开启探测重新采集后以探测结果为准。 |
-| S326 允许刷新 | 旧结构没有已知隐式键，或新库没有候选，或已成功探测，允许发布。仅主键、唯一、前缀、降序、表达式、HASH、FULLTEXT、SPATIAL 不算候选。无此保护的首次建点和 reset 仍按本次配置采集。 |
-| S327 拒绝后恢复 | 关闭探测的刷新被拒后，正常 RESUME，收到新增 ab 后只剩 ab，随后 ADD KEY k(b) 成功。待决 XA 仍可按原准备段提交。 |
-| S328 独立账号 | 初始化账号开启探测并建点。仅有两项复制权限的消费账号以 RESUME 打开同一 SQLite，消费已有压缩表的覆盖索引、新建压缩表的外键 DDL 和 INSERT，列名和索引集合与 MySQL 一致。文件和 GTID 模式分别验证。 |
+| S328 独立账号 | 用采集账号建点。仅有两项复制权限的账号以 RESUME 打开同一 SQLite，消费压缩表的加索引、外键 DDL 和 INSERT。文件和 GTID 模式下都交付原文，列序、值和主键与源表一致，无字典回查。 |
 | S329 缺失与重连 | 无断点的 RESUME 报 NOT_FOUND，不采集、不建点。已有断点时中断复制连接，返回 RETRY 后复用已确认结构和位点，后续事务正常交付，消费账号无需采集权限。 |
-
-`syncSchema()` 的保护范围是订阅库的当前快照，XA 准备段的历史表结构不参与判断。该规则可能拒绝只剩无关显式普通键的刷新。它不能补全首次关闭探测时未知的索引来源。遇到拒绝时，在确认结构仍适用于旧断点后用有权限的账号开启探测重新刷新，不用 reset 绕过检查。
 
 **独立进程示例**　两份 Config 使用同一订阅库、SQLite 路径、GTID 模式和对应源。消费进程独立配置有效的 serverId。两个进程先后运行，不能同时持有订阅锁。
 
 ```php
 // 采集进程，首次建点后退出。已有断点时 initialize() 只做恢复。
-$initialConfig->setDetectImplicitIndexes(true);
 (new MysqlCdc($initialConfig))->initialize();
 ```
 
@@ -2335,41 +2337,94 @@ $initialConfig->setDetectImplicitIndexes(true);
 
 <a id="key-parts"></a>
 
-### S330 至 S342　精确定位、索引成员与生成的不可见主键
+### S330 至 S342　精确定位、主键成员与生成的不可见主键
 
-[设计](design.md#key-parts)按以下三批验收。开发版断点 v10、XA 载荷 v6 保留每个索引成员的方向。旧格式缺少方向信息，拒绝读取，不自动重置。直接读取结构对象时，使用 `Index::columns()` 获取列名列表，使用 `Index::$parts` 获取成员及其 prefixLength、descending。`Table::getIndexes()` 仍输出紧凑数组。
+与[历史结构和定位契约](#schema-contract)配套。未指定定位列时仅使用真实主键。保留 SET 精度、主键定义和 GIPK 相关断言。
 
 **第一批　SET 定位。** 按历史定义的成员数选择模板，赋值仍绑定无符号十进制掩码。分别用预处理和纯文本执行 UPDATE、DELETE 及逆向事件，比较完整行集。只核对受影响行数不足以发现误改。
 
 | 场景 | 输入与验收 |
 |---|---|
 | S330 53 个成员 | 相邻掩码 9007199254740990 和 9007199254740991 只命中后者，列侧不加 CAST。 |
-| S331 54 个成员 | 唯一键掩码 9007199254740992 和 9007199254740993 只命中后者。即使不可见唯一索引未被优化器采用，前一行保持原值。 |
+| S331 54 个成员 | 显式指定 SET 列定位，唯一键掩码 9007199254740992 和 9007199254740993 只命中后者。即使不可见唯一索引未被优化器采用，前一行保持原值。 |
 | S332 64 个成员 | 主键掩码 9223372036854775809 和 18446744073709551615 均可定位，保留相邻行。预处理与纯文本写回同值的 BIT(64)、BIGINT UNSIGNED 和 SET 均不截断、不报 1292。 |
 | S333 联合键 | (tenant, flags) 中相同掩码分属两个租户，只修改目标租户。逆向使用新键值。SET 定位双侧转换时参数顺序和占位符偏移仍正确。 |
 
-**第二批　索引与外键。** 以 InnoDB 子表外键 k(a) 为例。除另有说明，k 为自动生成的支持索引。
+**第二批　主键成员。** S334、S335、S337、S339 的二级索引覆盖、外键索引命名及探测断言不再适用。级联保护仍按原有外键场景验收。
 
 | 场景 | 输入与验收 |
 |---|---|
-| S334 首列降序 | 普通、唯一、主键 (a DESC,b) 均保留 k。CREATE 和 ALTER 得到相同覆盖判断。 |
-| S335 尾部降序 | (a,b DESC) 可替代 k，但不能替代 (a,b) 的隐式索引。 |
-| S336 成员变化 | (a,b(5) DESC,c) 删除 a、改名 b 后，首成员仍为前缀 5 且降序，c 升序。函数成员保留位置与方向。 |
-| S337 外键命名 | CONSTRAINT fk FOREIGN KEY ix (a) 优先用 fk，只有 ix 时用 ix，匿名按列名派生。有覆盖键时不额外建键。后续按实际名称改名成功。 |
-| S338 结构恢复 | 快照、DDL、文件缓存及 SQLite 重开后的 XA 终态保留方向、前缀和成员顺序。恢复后无关 ALTER 不淘汰仍需的隐式键。 |
-| S339 探测 | 含降序成员的索引不作为隐式候选。与同列升序隐式键共存时只标记后者。临时副本方向变化则停止采集。刷新保护使用同一范围。 |
+| S336 成员变化 | 主键 `(a,b(5) DESC,c)`，b 为 VARCHAR(32)。删除 a、改名 b 为 code 后，主键为 `(code(5) DESC,c)`。默认定位报 NO_LOCATOR，不能当成完整列。 |
+| S338 结构恢复 | 对照字典采集、DDL 演进、文件缓存及 SQLite 重开后的 XA 终态，主键成员顺序、前缀和方向一致。 |
 
 **第三批　生成的不可见主键（GIPK）。** 在 MySQL 8.0.30 及以上的隔离测试实例中，写入会话开启自动生成，测试将全局 show_gipk_in_create_table_and_information_schema 设为 OFF。测试结束恢复原设置。
 
 | 场景 | 输入与验收 |
 |---|---|
 | S340 字典隐藏 | 初始化读到第一列 my_row_id、AUTO_INCREMENT、INVISIBLE 及 PRIMARY，业务列从 2 开始。服务端全局可见性保持关闭。 |
-| S341 并行采集 | 至少 32 张有索引的 GIPK 表触发并行采集，主连接和辅助连接得到相同结构，开启探测也可读取完整索引。 |
+| S341 批量采集 | 至少 32 张 GIPK 表只用一条字典查询连接。各表均读到 my_row_id 和 PRIMARY，无逐表查询。 |
 | S342 刷新恢复 | reset、syncSchema 及 RESUME 后字段顺序一致，刷新不推进位点。INSERT 按实际列映射，UPDATE 可用 my_row_id 定位。 |
+
+<a id="schema-contract-cases"></a>
+
+### S343 至 S350　历史主键与显式定位列
+
+在 MySQL 8.0、8.4 分别对照字典采集、连续消费和 SQLite 重开结果。涉及 SQL 的正例对照预处理和纯文本执行后的目标行与未触及行。反例验证生成阶段的异常，不能执行任何误定位语句。
+
+#### S343　同名索引不能证明业务列唯一
+
+关闭自动生成不可见主键，准备两张无主键表，列为 `a INT NOT NULL, b INT NOT NULL, n INT`。第一张用 `CONSTRAINT a FOREIGN KEY (a) REFERENCES parent(id)` 生成支持索引 a，随后执行 `DROP FOREIGN KEY a`，保留该索引。第二张显式声明 `KEY a(a)`。此时建点。分别在两个表上执行以下语句，将 t 换为实际表名。
+
+```sql
+ALTER TABLE t ADD UNIQUE KEY (a,b);
+ALTER TABLE t DROP INDEX a;
+```
+
+用独立测试连接核对源表。第一组原索引被覆盖，新增的唯一键名为 a，删除后无键。第二组保留显式索引 a，新增唯一键名为 a_2，删除 a 后仍有 a_2。两组都应交付两条 DDL，确认后均无真实主键。在已无唯一约束的一组写入 `(7,8,10)` 和 `(7,8,20)`，再执行 `UPDATE t SET n=11 WHERE n=10`。预期 UPDATE 交付一条行事件，n 从 10 到 11，a、b 分别为 7、8。默认 `toSql()` 报 `NO_LOCATOR`，不得生成会同时匹配两行的条件。在仍有唯一键的一组插入再删除 `(7,8,10)`，默认定位同样失败。调用方确认目标表唯一性后可显式指定 `['a','b']`。
+
+| 场景 | 输入 | 预期 |
+|---|---|---|
+| S344 业务键更新 | id=100 为主键，tenant=7。单号从 A001 改到 B001，另有租户 8 使用相同旧单号。对同一事件依次默认、指定 `['tenant','order_no']`、再次默认 | 默认两次都只用 id=100。显式条件按 tenant、order_no 排列，正向定位 (7,A001)，逆向重新指定后定位 (7,B001)。租户 8 不变 |
+| S345 不可定位 | 有可用主键时分别指定空列表、不存在的历史列、生成列、before 缺失的列、值为 NULL 的列。UPDATE 另测仅 after 有值 | UPDATE 和 DELETE 均报 NO_LOCATOR，不改用主键。无主键 INSERT 仍可生成，逆向 DELETE 需要单独提供可用定位列 |
+| S346 混合改表 | `t(id,a,b)` 原主键 id。同一 ALTER 添加普通索引和唯一索引，重排 b 到首列，删除主键并增加 `PRIMARY KEY(a,b)` | 只交付一条原始 DDL。确认后列序 b,id,a，主键顺序 a,b。改表前保留的事件仍按 id 定位，重开后新事件按 a,b 定位 |
+| S347 纯索引与刷新 | 对有主键的表 ADD、RENAME、DROP 二级索引。每次先让回调抛异常再重试。追平后在结构适用的前提下 `syncSchema()` | 失败不确认，重试原文和操作对象一致，确认后位点前进，字段和主键不变。刷新不受隐式来源影响，不动位点、GTID 集合和待决 XA |
+| S348 权限和引擎 | 按 S328 采集 MEMORY 显式 BTREE、MyISAM、InnoDB 压缩表、通用表空间表及开启 `sql_require_primary_key` 前已存在的无主键表。初始化、重置和刷新分别测试 | 逐表 SHOW CREATE、临时表 SQL、索引探测及字典辅助连接均为零。可见列、真实主键和引擎正确。开启级联检查后仍拒绝 CASCADE、SET NULL |
+| S349 历史结构 | XA 在主键 id 下准备，重启后交付终态，再消费换键 DDL。另以 1 字节缓存阈值保留换键前后的普通事务 | XA 和旧文件事件按 id 定位，新事件使用新键。快照及载荷无二级索引或调用方指定的定位列。旧版不兼容格式拒绝读取，不自动重建 |
+| S350 字典与回放 | 仅有非空 UNIQUE 的表、真实联合主键表、GIPK 表分别做初采、改列、LIKE、重开和重新采集 | 按源端真实 PRIMARY 核对每张表。仅有 UNIQUE 时即使 COLUMN_KEY 显示 PRI 也返回 `[]`。字段名、列序、主键成员及默认定位行为在各路径一致 |
 
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+> 各轮记录对应当时的代码版本和验收规则。临时表探测、二级索引维护、逐表并发采集和自动唯一键定位的旧结果仅供追溯。新规则的验证状态见[进度表](#verification)。
+
+<a id="primary-results"></a>
+
+### v11 历史主键、批量采集及显式定位
+
+以 `acc59ad` 为基线的本轮工作区。使用 PHP 8.5.11、Swoole 6.2.2、PHPUnit 10.5.67 和 zstd 0.19.1。Docker 中按版本各建一对 GTID 主备，确认没有副本独立初始化产生的额外 GTID 后运行。以下仅记录实际覆盖的范围。
+
+| Docker MySQL | PHPUnit 用例 | 断言 | 结果 |
+|---|---:|---:|---|
+| 8.0.46 | 4,859 | 69,403 | 全部通过，无跳过 |
+| 8.4.13 | 4,859 | 69,406 | 全部通过，无跳过 |
+
+每版运行 `unit,integration,compatibility` 三个套件，包含相同的 3,145 项单元测试、1,703 项集成测试及 11 项兼容性测试。在线改表实际使用 gh-ost 1.1.11、pt-online-schema-change 3.7.2。第一次搭建时，两台副本分别多出 5 个本地初始化 GTID，空闲换源前置断言失败。重新从相同复制历史建主备后按原断言通过。V05 采样单独计数。
+
+- [字段与主键](tests/Integration/SchemaMysqlTest.php)逐步对照 MySQL 字典。两个版本各独立运行 1,524 项，47,179 次断言通过。保留全部 Canal 和 Maxwell 输入，离线测试从既有样本提取列、主键和表属性。1 条重复二级索引名及 2 条引用不存在的二级索引列的样本改验结构，不再断言由解析器判断 SQL 合法性。按原统计口径 4,507 个上游步骤中应用 4,403 个，预期拒绝 104 个。
+- [初始化与恢复](tests/Integration/BootstrapTest.php)对照自动和显式同名索引，核对 S343 的真实键名、DDL 原文、行镜像及默认拒绝。另测 GIPK 隐藏、联合主键、只有唯一键的表、复制账号重连及低权限采集。测试连接为核对结果使用的 SHOW INDEX 和 SHOW CREATE 不计入组件采集。
+- S348 另用独立脚本先创建无主键的非空唯一键表、通用表空间表和压缩表，再打开全局 `sql_require_primary_key`。仅授予订阅库 SELECT 和两项复制权限的新连接确认设置生效。两版初始化、重置、刷新、重开均得到预期列和空主键。测试后恢复设置并清理表空间。
+- [定位单测](tests/Unit/SqlTest.php)验证同一事件切换定位列、显式优先、缺列和 NULL 拒绝、前缀主键及逆向新值。[双版本 SQL 回放](tests/Integration/SubscribeTest.php)以不同租户同一业务键为对照，覆盖六种文本排序规则及高位 SET 的预处理和纯文本执行。[DDL 重试](tests/Unit/DdlDeliveryTest.php)验证纯二级索引变更仍交付并确认。[XA 恢复](tests/Integration/XaTest.php)验证混合 ALTER 后旧事务文件的逆向定位仍用 id，新事件按 a、b 定位。
+- 断点 v10 和 XA v6 的拒绝分别见 [CheckpointStoreTest](tests/Unit/CheckpointStoreTest.php) 和 [XaTest](tests/Unit/XaTest.php)。没有测试旧格式迁移。
+
+**V05 字典读取采样**　[SnapshotTest](tests/Workload/SnapshotTest.php) 每表两个 INT 列、一个主键和一个普通索引。两版各 1 项、6,109 次断言通过。每档仅计一次字典读取，耗时为单次样本，不作为性能阈值。
+
+| MySQL | 100 张表 | 1,000 张表 | 5,000 张表 | 每档字典查询数 |
+|---|---:|---:|---:|---:|
+| 8.0.46 | 8.0 ms | 40.6 ms | 157.4 ms | 3 |
+| 8.4.13 | 8.6 ms | 29.7 ms | 448.6 ms | 3 |
+
+计时不含建表、清理、连接建立、日志核验及 SQLite 发布。首次清理 5,000 张表超过驱动默认 15 秒，单独延长测试 DROP DATABASE 的超时后复跑通过。未执行 V05 的持续写入及窗口内 DDL、轮转注入。
 
 <a id="key-part-results"></a>
 
@@ -2399,7 +2454,7 @@ $initialConfig->setDetectImplicitIndexes(true);
 | 8.0.46 | MINIMAL | 4,879 | 68,999 | 通过 |
 | 8.4.13 | FULL | 4,879 | 69,002 | 通过 |
 
-- S322、S323。[IndexResolverTest](tests/Unit/Schema/IndexResolverTest.php) 和 [BootstrapTest](tests/Integration/BootstrapTest.php) 对比改名、同名、只改大小写及同条 ALTER 两种子句顺序。重开 SQLite 后对照 SHOW INDEX，并执行 DROP KEY 验证被改名的键仍可删除。
+- S322、S323。[IndexResolverTest](https://github.com/easy-swoole/mysql-cdc/blob/acc59ad97cba81546e8d50d838eef233ceed854d/tests/Unit/Schema/IndexResolverTest.php) 和 [BootstrapTest](tests/Integration/BootstrapTest.php) 对比改名、同名、只改大小写及同条 ALTER 两种子句顺序。重开 SQLite 后对照 SHOW INDEX，并执行 DROP KEY 验证被改名的键仍可删除。
 - S324 至 S327。两版都验证了同名重建前后 SHOW CREATE 相同，重新探测后索引来源改变。原表更名和无关表候选均按全库规则处理。[XaTest](tests/Integration/XaTest.php) 验证拒绝刷新后断点与待决 XA 保持不变，恢复后可以复用已淘汰的索引名并交付原 XA。
 - S328、S329。独立消费账号仅授两项复制权限。文件和 GTID 模式下分别中断此账号的复制连接，重连后交付列名 parent_id 和 b，值为 1 和 9。已有压缩表及新建压缩表均只保留 ab。外键列重命名与新增覆盖键分别执行，两版源库在本用例中均拒绝合并为单条 ALTER。
 - 另运行 [RecoveryTest::testLiveReconnect](tests/Docker/RecoveryTest.php)，两版共 2 项、154 个断言通过，覆盖中断、批量位点重放、断线期间改列名和带待决 XA 的实例重启。
@@ -2417,7 +2472,7 @@ $initialConfig->setDetectImplicitIndexes(true);
 
 - [BootstrapTest](tests/Integration/BootstrapTest.php) 对比严格模式开启和关闭的采集结果，检查会话和全局原值、源表定义、数据及日志状态。重开 SQLite 后订阅五条新增覆盖索引的 ALTER，只有显式同名组保留原索引。
 - 使用独立测试账号验证权限边界。只读表、复制和临时表权限可探测普通表。严格模式下压缩表触发 1227，reset 保留原断点，首次初始化无断点。关闭探测可完成字典采集。加授 SESSION_VARIABLES_ADMIN 后重新开启探测，syncSchema 正确识别外键隐式索引。
-- [ImplicitIndexDetectorTest](tests/Unit/ImplicitIndexDetectorTest.php) 核对重试成功的 9 条 SQL，注入读取、设置、重建、恢复、ALTER 和清理故障。只有首次建副本的 3500 进入兼容流程，后续失败不重复建表，保留首个未解决的异常。
+- [ImplicitIndexDetectorTest](https://github.com/easy-swoole/mysql-cdc/blob/acc59ad97cba81546e8d50d838eef233ceed854d/tests/Unit/ImplicitIndexDetectorTest.php) 核对重试成功的 9 条 SQL，注入读取、设置、重建、恢复、ALTER 和清理故障。只有首次建副本的 3500 进入兼容流程，后续失败不重复建表，保留首个未解决的异常。
 
 <a id="index-probe-results"></a>
 
@@ -2432,7 +2487,7 @@ $initialConfig->setDetectImplicitIndexes(true);
 
 - [采集与回放](tests/Integration/BootstrapTest.php) 验证了 S309 的四种建表路径。开启探测并重开 SQLite 后，新增覆盖索引只在显式组保留原索引。32 张表串行和并发快照完全一致，探测前后源表定义、行、GTID 集合及文件位点均相同。继续订阅，覆盖 fx 和 fzy 后复用 fx，最终索引与 SHOW INDEX 一致。
 - [失败与恢复](tests/Integration/XaTest.php) 验证受限账号可直接续读。缺少临时表权限时 syncSchema 和 reset 均失败，断点和待决 XA 不变，随后收到 XA COMMIT 可正常交付。当时尚未实现压缩表重试，压缩表首次探测失败未写入断点。现行规则见 [S317 至 S321](#probe-privileges)。
-- [单元测试](tests/Unit/ImplicitIndexDetectorTest.php) 覆盖候选筛选、转义、去重、分批、索引清单不一致及清理失败。另在两版 MySQL 为仅有复制和读表权限的账号加授库级 CREATE TEMPORARY TABLES，实测 32 个显式索引和 1 个隐式外键索引分两批探测，快照保留全部 33 个索引，仅标记 generated_fk。
+- [单元测试](https://github.com/easy-swoole/mysql-cdc/blob/acc59ad97cba81546e8d50d838eef233ceed854d/tests/Unit/ImplicitIndexDetectorTest.php) 覆盖候选筛选、转义、去重、分批、索引清单不一致及清理失败。另在两版 MySQL 为仅有复制和读表权限的账号加授库级 CREATE TEMPORARY TABLES，实测 32 个显式索引和 1 个隐式外键索引分两批探测，快照保留全部 33 个索引，仅标记 generated_fk。
 
 <a id="member-results"></a>
 
@@ -2787,7 +2842,7 @@ PHP 8.5.11、PHPUnit 10.5.67 下运行 `php vendor/bin/phpunit --testsuite unit`
 | V02 普通大事务 | 固定 10 万行、每行 128 字节载荷，分别拆成 1、100、1,000 笔等量事务 | 三组主键集合和值相同，回调数分别为 1、100、1,000。中断后只能从完整边界重读 | 单笔组装内存峰值、临时文件峰值字节数、回调时长、SQLite 确认延迟 |
 | V03 XA 积压 | 分别准备 1、32、256 个分支，每支 100 行。穿插 1 笔普通事务后重启。偶数分支回滚，奇数分支逆序提交，编号从 1 开始 | 普通事务先交付，恢复后分别收到 1、16、128 笔 XA 提交及 0、16、128 笔 XA 回滚，每笔均有 100 行。应用过滤回滚后只写入提交行，最后待决数为 0 | 准备段总字节、SQLite 和 WAL 峰值、序列化及恢复内存 |
 | V04 本地写入失败 | 分别在大事务写入 `tempDir`、SQLite 写入 PREPARE、确认 DDL 和确认 XA COMMIT 或 XA ROLLBACK 时耗尽空间，释放空间后续读 | 临时文件写入失败抛 `TransactionBufferException`，SQLite 写入失败报 `STORAGE_ERROR`。均不推进失败事务的位点，不留下部分更新。重开数据库后检查位点、列序、待决数，允许重试尚未确认的回调 | 错误原因、故障前后位点、重试次数 |
-| V05 并发采集 | 分别采集 100、1,000、5,000 张表，记录有索引表数、SHOW CREATE TABLE 查询数。采集期间持续写入带递增 id 的行。另分两轮在确认的 P0 与 P1 之间分别注入 1 条 ALTER、1 次轮转 | 仅普通 DML 时不漏掉 P0 之后的行。含 DDL 或轮转时不发布新快照。若无法证明注入在窗口内则本次无效 | P0、P1、注入位置、首笔回调和采集耗时 |
+| V05 批量采集 | 分别采集 100、1,000、5,000 张表，核对 S107 查询和连接数。采集期间持续写入带递增 id 的行。另分两轮在确认的 P0 与 P1 之间分别注入 1 条 ALTER、1 次轮转 | 字典查询数与表数无关，无逐表查询和辅助连接。仅普通 DML 时不漏掉 P0 之后的行。含 DDL 或轮转时不发布新快照。若无法证明注入在窗口内则本次无效 | P0、P1、注入位置、首笔回调、各类查询数、连接数和采集耗时 |
 | [V06 特殊 Binlog 事件兼容性](#special-event-workload) | 隔离的三节点单主 MGR 集群，100 张表，分别测试普通写入、成员重新加入和并发 DDL | 按 S186 至 S191 对照实际事件、回调与确认位置，失败保留原状态 | 版本、源 UUID、P0、P1、事务边界、特殊事件类型及首个拒绝位置 |
 | V07 行解码 | 同一笔 10 万行，按 100、1,000、10,000 个 WRITE_ROWS 事件拆分，主键为 1 至 100000 | 各交付一次，校验所有行的顺序与值。严格模式按事件检查列集合，UPDATE 分别检查两侧，NULL 位图仍逐行处理 | 事件数、耗时、峰值内存，分开记录校验次数的推导与实测 |
 | V08 高频确认 | 10 万笔单行事务，复用一个本地写连接。另测 DDL 交替、确认失败及重开 | 默认每次成功仅推进一笔，另按 S120 比较批量模式，旧位点冲突仍报错。无结构更新的 UPDATE 按写连接复用，重开后重新准备 | 成功确认次数、预处理次数、耗时和吞吐，区分本地确认和端到端 |
@@ -2912,7 +2967,7 @@ XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadma
 ### 已确定的支持边界
 
 - [GTID Set 与主备切换](#failover)已实现，默认关闭。多库由应用创建独立实例，组件不协调多库共享复制流。
-- InnoDB、MyISAM 上不被引擎接受的 USING HASH 以实际字典和规范化建表结果为准。已有[启动用例](tests/Integration/BootstrapTest.php)预期 BTREE 且 `explicitAlgorithm=false`。不忽略真实的索引算法冲突。
+- [历史结构与主键](#schema-contract)和[显式定位列](#locator)已实现。各引擎的二级索引算法转换、外键索引来源和唯一键自动选择均退出支持范围。
 - DDL 验收以[解析器的职责边界](#ddl-scope)为准。非法混合 EXCHANGE PARTITION 不列为兼容性缺陷。
 - 版本注释沿用[词法用例](tests/Unit/Schema/LexerTest.php)。`/*!080034 INVISIBLE */` 在 8.0.46 留下 `4 INVISIBLE`，在 8.4.13 留下 `INVISIBLE`。不将 MODIFY 一概列为非法名称，也不为未经源端执行的重复改列语句扩展通用校验器。
 - 非正读取超时由 mysqli 的 Deadline 拒绝，不能将无效超时解释为关闭心跳。

@@ -16,6 +16,9 @@ use RuntimeException;
 
 final class DdlDeliveryTest extends SubscriptionTestCase
 {
+    #[TestWith(['ALTER TABLE test.orders ADD INDEX ix (id)', ['orders', 'staging']])]
+    #[TestWith(['ALTER TABLE test.orders RENAME INDEX k TO k2', ['orders', 'staging']])]
+    #[TestWith(['ALTER TABLE test.orders DROP INDEX k', ['orders', 'staging']])]
     #[TestWith(['TRUNCATE TABLE test.orders', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders TRUNCATE PARTITION p0', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders DROP PARTITION p0', ['orders', 'staging']])]
@@ -25,7 +28,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     public function testDdlFailureAndRetry(string $sql, array $remaining): void
     {
         $this->session->subscribe($this->initial, [
-            $this->query('CREATE TABLE orders (id INT PRIMARY KEY) PARTITION BY RANGE(id)
+            $this->query('CREATE TABLE orders (id INT PRIMARY KEY, KEY k(id)) PARTITION BY RANGE(id)
                 (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN MAXVALUE)'),
             $this->query('CREATE TABLE staging (id INT PRIMARY KEY)'),
         ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
@@ -74,6 +77,10 @@ final class DdlDeliveryTest extends SubscriptionTestCase
             });
         $saved = $this->store->load();
         self::assertSame($this->position, $saved->position);
+        if (str_contains($sql, 'INDEX')) {
+            self::assertSame($before->tables, $saved->tables);
+            self::assertSame($before->schemaMetadata, $saved->schemaMetadata);
+        }
         self::assertSame($remaining, array_keys($saved->tables));
         self::assertSame(!$remaining, $saved->schemaMetadata['dropped'] ?? false);
     }
@@ -294,12 +301,8 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         });
         self::assertSame(array_column(array_slice($events, -4), 'nextPosition'), $ends);
         $schema = SchemaRepository::fromCheckpoint($this->store->load());
-        $indexes = $schema->getTable('test', 'geo')->getIndexes();
-        self::assertSame('SPATIAL', $indexes['sx']['type']);
-        self::assertSame(['pt'], $indexes['sx']['columns']);
-        self::assertTrue($indexes['uq']['unique']);
-        self::assertSame(['a'], $indexes['uq']['columns']);
-        self::assertSame('FULLTEXT', $indexes['ft']['type']);
-        self::assertSame(['body'], $indexes['ft']['columns']);
+        $table = $schema->getTable('test', 'geo');
+        self::assertSame(['a', 'pt', 'body'], $table->getColumnNames());
+        self::assertSame([], $table->getPrimaryKey());
     }
 }

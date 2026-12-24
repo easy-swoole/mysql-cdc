@@ -7,7 +7,6 @@ namespace EasySwoole\MysqlCdc\Sql;
 use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\Exception\SqlGenerationException;
 use EasySwoole\MysqlCdc\Schema\Column;
-use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\Table;
 use WeakMap;
 
@@ -21,8 +20,8 @@ final class TablePlan
     public readonly array $writable;
     /** @var array<int,Column> 按列序号索引 */
     private array $automatic = [];
-    /** @var list<list<Column>> */
-    private array $keys = [];
+    /** @var list<Column> */
+    private array $primaryKey = [];
 
     public static function forTable(Table $table): self
     {
@@ -32,55 +31,50 @@ final class TablePlan
 
     private function __construct(Table $table)
     {
-        $columns = $writable = [];
+        $writable = [];
         foreach ($table->columns() as $column) {
             if ($column->isWritable()) {
                 $writable[$column->name] = $column;
-                $columns[IdentifierCase::lower($column->name)] = $column;
                 if ($column->attributes->onUpdate !== null) {
                     $this->automatic[$column->position] = $column;
                 }
             }
         }
         $this->writable = $writable;
-        $indexes = $table->indexes();
-        if (isset($indexes['PRIMARY'])) {
-            $indexes = ['PRIMARY' => $indexes['PRIMARY']] + $indexes;
-        }
-        foreach ($indexes as $name => $index) {
-            if ($name !== 'PRIMARY' && !$index->unique) {
-                continue;
+        foreach ($table->primaryKey as $part) {
+            $column = $writable[$part->column] ?? null;
+            if (!$part->isFullColumn() || $column === null || $column->nullable) {
+                $this->primaryKey = [];
+                break;
             }
-            $key = [];
-            foreach ($index->parts as $part) {
-                if (!$part->isFullColumn()) {
-                    continue 2;
-                }
-                $column = $columns[IdentifierCase::lower($part->column)] ?? null;
-                if ($column === null || $column->nullable) {
-                    continue 2;
-                }
-                $key[] = $column;
-            }
-            if ($key) {
-                $this->keys[] = $key;
-            }
+            $this->primaryKey[] = $column;
         }
     }
 
-    /** @return list<Column> */
-    public function locator(Event $event): array
+    /**
+     * 显式列名只对这一次调用有效，正向与逆向都只读当前 before。
+     * @param list<string>|null $locator
+     * @return list<Column>
+     */
+    public function locator(Event $event, ?array $locator): array
     {
-        $before = $event->getBefore();
-        foreach ($this->keys as $key) {
-            foreach ($key as $column) {
-                if (!isset($before[$column->name])) {
-                    continue 2;
-                }
+        $key = $this->primaryKey;
+        if ($locator !== null) {
+            $key = [];
+            foreach ($locator as $name) {
+                $key[] = $this->writable[$name] ?? throw new SqlGenerationException('NO_LOCATOR', $event, $name);
             }
-            return $key;
         }
-        throw new SqlGenerationException('NO_LOCATOR', $event);
+        if (!$key) {
+            throw new SqlGenerationException('NO_LOCATOR', $event);
+        }
+        $before = $event->getBefore();
+        foreach ($key as $column) {
+            if (!isset($before[$column->name])) {
+                throw new SqlGenerationException('NO_LOCATOR', $event, $column->name);
+            }
+        }
+        return $key;
     }
 
     /** 仅合并实际修改列和自动更新时间列，不能单独为自赋值生成 UPDATE。 */

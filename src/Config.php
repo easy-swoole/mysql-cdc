@@ -53,9 +53,6 @@ class Config extends MysqliConfig
     /** 采集和演进时拒绝新增级联更新或删除的外键。 */
     protected bool $checkCascadingForeignKeys = false;
 
-    /** 只在采集结构时用空临时表探测自动生成的索引。 */
-    protected bool $detectImplicitIndexes = false;
-
     public function setGtidMode(bool $enabled): void
     {
         $this->gtidMode = $enabled;
@@ -268,16 +265,6 @@ class Config extends MysqliConfig
         $this->checkCascadingForeignKeys = $check;
     }
 
-    public function isDetectImplicitIndexes(): bool
-    {
-        return $this->detectImplicitIndexes;
-    }
-
-    public function setDetectImplicitIndexes(bool $enabled): void
-    {
-        $this->detectImplicitIndexes = $enabled;
-    }
-
     public function restore(array $data = []): static
     {
         if (isset($data['serverId']) && !is_int($data['serverId'])) {
@@ -309,7 +296,7 @@ class Config extends MysqliConfig
                 self::limit($key, $data[$key]);
             }
         }
-        foreach (['allowPartialRowImages', 'checkCascadingForeignKeys', 'detectImplicitIndexes'] as $key) {
+        foreach (['allowPartialRowImages', 'checkCascadingForeignKeys'] as $key) {
             if (array_key_exists($key, $data) && !is_bool($data[$key])) {
                 throw new \TypeError("MySQL CDC 配置项类型错误：{$key}");
             }

@@ -22,7 +22,8 @@ final class SqlBuilder
     {
     }
 
-    public static function build(Event $event): Sql
+    /** @param list<string>|null $locator */
+    public static function build(Event $event, ?array $locator = null): Sql
     {
         $type = $event->getType();
         if ($type === EventType::DDL) {
@@ -38,7 +39,7 @@ final class SqlBuilder
             } else {
                 $builder->sql = "DELETE FROM {$target}";
             }
-            foreach ($builder->plan->locator($event) as $i => $column) {
+            foreach ($builder->plan->locator($event, $locator) as $i => $column) {
                 $builder->sql .= $i ? ' AND ' : ' WHERE ';
                 $builder->appendPredicate($column);
             }

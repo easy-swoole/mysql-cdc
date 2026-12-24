@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit\Schema;
 
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
-use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use EasySwoole\MysqlCdc\Tests\Support\ReplaysDdl;
@@ -17,7 +16,7 @@ final class SchemaModelTest extends TestCase
 {
     use ReplaysDdl;
 
-    public function testTypedColumnsAndIndexKindsSurviveExport(): void
+    public function testTypedColumnsAndPrimaryKeySurviveExport(): void
     {
         $schema = new SchemaRepository();
         $schema->apply('db', "CREATE TABLE t (id INT PRIMARY KEY, amount DECIMAL(12,4) UNSIGNED, ts TIMESTAMP(3),
@@ -41,8 +40,7 @@ final class SchemaModelTest extends TestCase
         self::assertTrue($binary->columnType->isBinary());
         self::assertFalse($generated->attributes->expressionNormalized);
         self::assertSame('CASE WHEN id>0 THEN 1 ELSE 0 END', $generated->attributes->expression);
-        self::assertSame(IndexType::SPATIAL, $table->indexes()['sx']->kind);
-        self::assertSame(IndexType::FULLTEXT, $table->indexes()['ft']->kind);
+        self::assertSame(['id'], $table->getPrimaryKey());
     }
 
     public function testColumnMetadataAndExpressionSourceSurviveReload(): void
@@ -74,17 +72,6 @@ final class SchemaModelTest extends TestCase
         foreach ($columns as $column) {
             self::assertEquals($column, SnapshotCodec::decodeColumn($column->toArray()));
         }
-    }
-
-    public function testIndexDictionaryPreservesPrefixPositionsAndAlgorithm(): void
-    {
-        $row = ['unique' => true, 'columns' => ['id', 'code'], 'prefixes' => [1 => 5], 'explicitAlgorithm' => true];
-        $index = SnapshotCodec::decodeIndex($row, 'ix');
-        self::assertSame('ix', $index->name);
-        self::assertSame(IndexType::BTREE, $index->kind);
-        self::assertTrue($index->canSupportForeignKey(['id']));
-        self::assertFalse($index->canSupportForeignKey(['id', 'code']));
-        self::assertSame($row, $index->toArray());
     }
 
     public function testColumnTypeFamiliesAreIndependent(): void

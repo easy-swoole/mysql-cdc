@@ -12,30 +12,9 @@ use EasySwoole\MysqlCdc\Schema\Statement\AlterOperation;
 use EasySwoole\MysqlCdc\Schema\Statement\ForeignKeyDefinition;
 use EasySwoole\MysqlCdc\Schema\Statement\IndexDefinition;
 
-/** @internal 索引快照与 information_schema.STATISTICS 一致，函数键的 COLUMN_NAME 为 NULL。 */
+/** @internal 识别索引和外键子句。只有主键成员进入历史结构。 */
 final class IndexParser
 {
-    /**
-     * 只读取 SHOW CREATE TABLE 的索引声明，跳过列定义、约束和表选项。
-     * @return \Generator<string, IndexDefinition>
-     */
-    public static function fromShowCreate(string $ddl, int $version): \Generator
-    {
-        $s = Lexer::scan($ddl, $version);
-        $s->expect('CREATE');
-        $s->expect('TABLE');
-        $s->qualifiedName();
-        $body = $s->group();
-        do {
-            $clause = $body->clause();
-            if ($clause->isWord('PRIMARY', 'KEY', 'UNIQUE', 'FULLTEXT', 'SPATIAL')) {
-                $index = self::definition($clause)->subject;
-                yield $index->name => $index;
-            }
-        } while ($body->take(','));
-        $body->finish();
-    }
-
     public static function definition(TokenStream $s): ?AlterOperation
     {
         $constraint = null;

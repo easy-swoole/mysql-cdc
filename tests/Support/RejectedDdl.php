@@ -46,7 +46,6 @@ final class RejectedDdl
             'ALTER TABLE orders CHANGE id number INT, ADD extra INT AFTER missing' => '字段不存在：missing',
             'ALTER TABLE orders ADD b INT, ADD b INT' => '字段名冲突：b',
             'ALTER TABLE orders ADD value INT GENERATED ALWAYS AS (id + 1) VIRTUAL, DROP missing' => '字段不存在：missing',
-            'ALTER TABLE orders ADD value INT, ADD INDEX ix_missing (nonexistent)' => '字段不存在：nonexistent',
             'ALTER TABLE orders CHANGE id tenant BIGINT' => '字段名冲突：tenant',
             'ALTER TABLE orders ADD x INT, CONVERT TO CHARACTER SET unknown_charset' => '未知的默认排序规则：unknown_charset',
         ]);

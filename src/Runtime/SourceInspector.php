@@ -33,27 +33,16 @@ final class SourceInspector
             // 订阅库可能已删除，需要先重放 DROP DATABASE。
             $client->setDatabase('');
         }
-        try {
-            return self::withConnection($client, $operation, $transport);
-        } catch (MySqlException $error) {
-            throw new BootstrapException('启动时访问 MySQL 失败：' . $error->getMessage(), 0, $error);
-        }
-    }
-
-    /** 字典工作连接必须与主查询指向同一实例。只有主查询对外显示建连阶段。 */
-    public static function withConnection(
-        Config $client, callable $operation, ?TransportFailure $transport, ?array $expectedSource = null,
-    ): mixed {
         $connection = new Connection($client);
         try {
-            TransportFailure::connect($transport, $connection->connect(...), worker: $expectedSource !== null);
+            TransportFailure::connect($transport, $connection->connect(...));
             $source = self::source($connection, $client);
-            if ($expectedSource !== null) {
-                self::checkWorkerSource($expectedSource, $source);
-            } elseif ($client->getServerId() === (int) $source['source_id']) {
+            if ($client->getServerId() === (int) $source['source_id']) {
                 throw new \InvalidArgumentException('复制客户端 serverId 不能与源库相同');
             }
             return $operation($connection, $source, $client);
+        } catch (MySqlException $error) {
+            throw new BootstrapException('启动时访问 MySQL 失败：' . $error->getMessage(), 0, $error);
         } finally {
             $connection->close();
         }
@@ -101,16 +90,6 @@ final class SourceInspector
         $missing = $covered->subtract($executed);
         if (!$missing->isEmpty()) {
             throw new CheckpointException(CheckpointError::GTID_MISSING, "{$address} 缺少已确认 GTID：{$missing}");
-        }
-    }
-
-    /** @internal 所有采集连接必须指向同一源及字典。 */
-    public static function checkWorkerSource(array $source, array $worker): void
-    {
-        foreach (['uuid', 'source_id', 'db_name', 'version', 'lower_case_table_names'] as $field) {
-            if ($source[$field] !== $worker[$field]) {
-                throw new BootstrapException("表结构采集连接的 {$field} 与主连接不一致");
-            }
         }
     }
 

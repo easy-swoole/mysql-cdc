@@ -130,9 +130,10 @@ final class Event
         return $this->timestamp;
     }
 
-    public function toSql(): Sql
+    /** @param list<string>|null $locator UPDATE、DELETE 用于定位的历史列名，默认使用完整主键。 */
+    public function toSql(?array $locator = null): Sql
     {
-        return Sql\SqlBuilder::build($this);
+        return Sql\SqlBuilder::build($this, $locator);
     }
 
     public function getSql(): ?string

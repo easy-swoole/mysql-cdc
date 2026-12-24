@@ -20,6 +20,10 @@ final class ValueEncoder
     {
         $type = $column->columnType;
         $base = $type->base;
+        // 空间和 JSON 值的等值比较不能作为普通列的精确定位条件。
+        if ($locator && ($base === Type::JSON || $base->isSpatial())) {
+            throw new SqlGenerationException('UNSUPPORTED_VALUE', $event, $column->name);
+        }
         if ($value === null || is_int($value) || (is_float($value) && is_finite($value))) {
             return ['?', $value];
         }

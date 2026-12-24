@@ -88,7 +88,7 @@ final class GroupReplicationTest extends MySqlTestCase
                             }
                             return $result;
                         });
-                        $reader->read($version);
+                        $reader->read();
                         $end = $sql->query($status)[0];
                         self::assertSame($start->file, $end['File']);
                         $stream = (new BinlogScanner($this->config, $start->serverUuid))

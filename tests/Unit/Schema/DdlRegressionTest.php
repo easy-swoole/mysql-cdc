@@ -46,12 +46,8 @@ final class DdlRegressionTest extends TestCase
         foreach ($statements as $i => $ddl) {
             $schema = $this->applyAndReload($schema, $ddl);
             $actual = self::definition($schema->snapshot('test'));
-            // 数据字典按名称返回表和索引。保留列、索引成员及前缀的原始顺序。
             ksort($actual['tables']);
-            foreach (array_keys($actual['tables']) as $name) {
-                ksort($actual['tables'][$name]['indexes']);
-            }
-            self::assertSame($steps[$i], $actual, '第 ' . ($i + 1) . ' 条 SQL ' . $ddl);
+            self::assertSame(self::reference($steps[$i]), $actual, '第 ' . ($i + 1) . ' 条 SQL ' . $ddl);
         }
     }
 
@@ -112,14 +108,41 @@ final class DdlRegressionTest extends TestCase
                     continue;
                 }
                 $snapshot = $schema->snapshot($name);
-                self::assertSame($state, self::definition($snapshot), $label);
+                self::assertSame(self::reference($state), self::definition($snapshot), $label);
                 $schema->load($name, $snapshot['tables'], $snapshot['metadata']);
                 self::assertSame($snapshot, $schema->snapshot($name), $label);
             }
         }
     }
 
-    /** 只压缩固定的字段名，保留列序、类型、字符集、索引及其他解码元数据。 */
+    /** 保持原始对照样本不变，仅比较 CDC 维护的历史结构。 */
+    private static function reference(array $state): array
+    {
+        foreach ($state['tables'] as $name => $table) {
+            $key = $table['indexes']['PRIMARY'] ?? [];
+            $expected = ['collation' => $table['collation'], 'primaryKey' => []];
+            foreach ($key['columns'] ?? [] as $i => $column) {
+                $part = ['column' => $column];
+                if (isset($key['prefixes'][$i])) {
+                    $part['prefixLength'] = $key['prefixes'][$i];
+                }
+                if (!empty($key['descending'][$i])) {
+                    $part['descending'] = true;
+                }
+                $expected['primaryKey'][] = $part;
+            }
+            unset($table['indexes'], $table['implicitIndexes']);
+            foreach ($table['columns'] as $i => $values) {
+                // 第五项是 MySQL 的 COLUMN_KEY 展示值。
+                array_splice($values, 4, 1);
+                $table['columns'][$i] = $values;
+            }
+            $state['tables'][$name] = $expected + $table;
+        }
+        return $state;
+    }
+
+    /** 压缩字段名，保留列序、类型、字符集、主键及其他解码元数据。 */
     private static function definition(array $snapshot): array
     {
         $definition = $snapshot['metadata'];
@@ -127,7 +150,7 @@ final class DdlRegressionTest extends TestCase
             foreach ($columns as $column) {
                 $definition['tables'][$name]['columns'][] = [
                     $column['COLUMN_NAME'], $column['ORDINAL_POSITION'], $column['COLUMN_TYPE'],
-                    $column['IS_NULLABLE'], $column['COLUMN_KEY'], $column['CHARACTER_SET_NAME'],
+                    $column['IS_NULLABLE'], $column['CHARACTER_SET_NAME'],
                     $column['COLLATION_NAME'], $column['EXTRA'], $column['GENERATION_EXPRESSION'],
                 ];
             }

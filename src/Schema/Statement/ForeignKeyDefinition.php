@@ -15,9 +15,4 @@ final class ForeignKeyDefinition
         public readonly bool $cascading,
     ) {
     }
-
-    public function implicitIndexName(): ?string
-    {
-        return $this->constraintName ?? $this->indexName;
-    }
 }

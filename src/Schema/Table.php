@@ -4,19 +4,17 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema;
 
-/** 表只接收已解析的列和索引。 */
+/** 表只接收已解析的列和有序主键成员。 */
 final class Table
 {
-    public readonly array $implicitIndexes;
-
     /**
      * @param list<Column> $columns
-     * @param array<string,Index> $indexes
+     * @param list<IndexPart> $primaryKey
      */
     public function __construct(
         private readonly array $columns,
         public readonly string $collation,
-        private readonly array $indexes,
+        public readonly array $primaryKey = [],
         public readonly string $engine = 'INNODB',
     ) {
         if (!$columns) {
@@ -30,21 +28,17 @@ final class Table
             }
             $seen[$name] = true;
         }
-        $this->implicitIndexes = array_map('strval', array_keys(
-            array_filter($indexes, static fn(Index $index) => $index->implicit),
-        ));
+        foreach ($primaryKey as $part) {
+            if ($part->column === null || !isset($seen[IdentifierCase::lower($part->column)])) {
+                throw new SchemaException("主键列不存在：{$part->column}");
+            }
+        }
     }
 
     /** @return list<Column> */
     public function columns(): array
     {
         return $this->columns;
-    }
-
-    /** @return array<string,Index> */
-    public function indexes(): array
-    {
-        return $this->indexes;
     }
 
     public function getColumns(): array
@@ -68,13 +62,9 @@ final class Table
         throw new SchemaException("字段不存在：{$name}");
     }
 
-    public function getIndexes(): array
-    {
-        return array_map(static fn(Index $index) => $index->toArray(), $this->indexes());
-    }
-
+    /** @return list<string> */
     public function getPrimaryKey(): array
     {
-        return isset($this->indexes['PRIMARY']) ? $this->indexes['PRIMARY']->columns() : [];
+        return array_column($this->primaryKey, 'column');
     }
 }

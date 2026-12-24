@@ -28,7 +28,6 @@ final class ConfigTest extends TestCase
     #[TestWith([['sqlitePath' => null]])]
     #[TestWith([['allowPartialRowImages' => 'true']])]
     #[TestWith([['checkCascadingForeignKeys' => 0]])]
-    #[TestWith([['detectImplicitIndexes' => 'false']])]
     #[TestWith([['compress' => 'true']])]
     public function testRejectsInvalidOptionTypes(array $options): void
     {
@@ -107,15 +106,6 @@ final class ConfigTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
         new Config([$key => $value]);
-    }
-
-    public function testImplicitIndexDetectionIsOptIn(): void
-    {
-        $config = new Config();
-        self::assertFalse($config->isDetectImplicitIndexes());
-        $config->setDetectImplicitIndexes(true);
-        self::assertTrue($config->isDetectImplicitIndexes());
-        self::assertTrue((new Config(['detectImplicitIndexes' => true]))->isDetectImplicitIndexes());
     }
 
     public function testProtocolCompressionIsOptIn(): void

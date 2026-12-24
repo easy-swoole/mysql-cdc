@@ -76,7 +76,6 @@ final class ReplicationTest extends MySqlTestCase
         $schema = SchemaRepository::fromCheckpoint($checkpoint);
         $old = $schema->getTable('cdc_test', $table);
         self::assertSame(['id'], $old->getPrimaryKey());
-        self::assertSame([8], $old->getIndexes()['ix']['prefixes']);
         $schema->apply('cdc_test', $add);
         $middle = $schema->getTable('cdc_test', $table);
         self::assertSame(['id', 'new_name', 'old_name'], $middle->getColumnNames());
@@ -84,7 +83,7 @@ final class ReplicationTest extends MySqlTestCase
         $schema->apply('cdc_test', $drop);
         $current = $schema->getTable('cdc_test', $table);
         self::assertSame(['id', 'new_name'], $current->getColumnNames());
-        self::assertSame(['id'], $current->getIndexes()['ix']['columns']);
+        self::assertSame(['id'], $current->getPrimaryKey());
         self::assertSame(['id', 'old_name'], $old->getColumnNames());
 
         $this->verifyStream($sql, $cdc, $table);

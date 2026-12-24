@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit\Schema;
 
-use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
 use PHPUnit\Framework\Attributes\Group;
@@ -17,29 +16,26 @@ final class SnapshotCodecTest extends TestCase
         'COLUMN_NAME' => 'id', 'COLUMN_TYPE' => 'int', 'IS_NULLABLE' => 'NO',
         'CHARACTER_SET_NAME' => null, 'COLLATION_NAME' => null,
         'EXTRA' => 'auto_increment', 'GENERATION_EXPRESSION' => '',
-        'ORDINAL_POSITION' => 1, 'COLUMN_KEY' => 'PRI',
+        'ORDINAL_POSITION' => 1,
     ];
 
-    public function testDictionaryPreservesIndexOrderAndRawExpression(): void
+    public function testDictionaryPreservesPrimaryKeyAndRawExpression(): void
     {
         $rows = [self::ID, [
             'COLUMN_NAME' => 'label', 'COLUMN_TYPE' => 'varchar(12)', 'IS_NULLABLE' => 'YES',
             'CHARACTER_SET_NAME' => 'latin1', 'COLLATION_NAME' => 'latin1_bin',
             'EXTRA' => 'VIRTUAL GENERATED INVISIBLE', 'GENERATION_EXPRESSION' => "CASE WHEN id>0 THEN 'x' END",
-            'ORDINAL_POSITION' => 2, 'COLUMN_KEY' => 'MUL',
+            'ORDINAL_POSITION' => 2,
         ]];
         $definition = [
             'collation' => 'latin1_bin',
-            'indexes' => [
-                'PRIMARY' => ['unique' => true, 'columns' => ['id']],
-                'ix' => ['unique' => false, 'columns' => ['label', null], 'prefixes' => [4], 'explicitAlgorithm' => true],
-            ],
+            'primaryKey' => [['column' => 'id']],
             'rawExpressions' => ['label'],
         ];
         $table = SnapshotCodec::decodeTable($rows, $definition);
         self::assertTrue($table->columns()[0]->attributes->autoIncrement);
         self::assertFalse($table->columns()[1]->attributes->expressionNormalized);
-        self::assertSame(IndexType::BTREE, $table->indexes()['ix']->kind);
+        self::assertSame(['id'], $table->getPrimaryKey());
         self::assertSame([
             'tables' => ['t' => $rows],
             'metadata' => ['collation' => 'latin1_bin', 'tables' => ['t' => $definition]],
@@ -48,10 +44,10 @@ final class SnapshotCodecTest extends TestCase
 
     public function testTableWithoutIndexesRoundTrips(): void
     {
-        $rows = [['EXTRA' => '', 'COLUMN_KEY' => ''] + self::ID];
-        $metadata = ['collation' => 'latin1_bin', 'indexes' => []];
+        $rows = [['EXTRA' => ''] + self::ID];
+        $metadata = ['collation' => 'latin1_bin', 'primaryKey' => []];
         $table = SnapshotCodec::decodeTable($rows, $metadata);
-        self::assertSame([], $table->indexes());
+        self::assertSame([], $table->getPrimaryKey());
         $snapshot = SnapshotCodec::encode(['t' => $table], 'latin1_bin');
         self::assertSame($metadata, $snapshot['metadata']['tables']['t']);
     }
@@ -60,6 +56,6 @@ final class SnapshotCodecTest extends TestCase
     {
         $this->expectException(SchemaException::class);
         $this->expectExceptionMessage('字段名称重复、缺失或顺序异常');
-        SnapshotCodec::decodeTable([['ORDINAL_POSITION' => 2] + self::ID], ['collation' => 'latin1_bin', 'indexes' => []]);
+        SnapshotCodec::decodeTable([['ORDINAL_POSITION' => 2] + self::ID], ['collation' => 'latin1_bin', 'primaryKey' => []]);
     }
 }

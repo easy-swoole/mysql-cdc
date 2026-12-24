@@ -170,26 +170,26 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }
     }
 
-    private function connectFailure(Throwable $cause, bool $worker = false): BootstrapException
+    private function connectFailure(Throwable $cause): BootstrapException
     {
         try {
-            TransportFailure::connect($this->transport, static fn() => throw $cause, $worker);
+            TransportFailure::connect($this->transport, static fn() => throw $cause);
             self::fail();
         } catch (MySqlException $error) {
             return new BootstrapException('启动失败', 0, $error);
         }
     }
 
-    /** S217。相同错误码和文案按异常对象归因，子连接不改变主连接阶段。 */
-    public function testWorkerConnectAndPrimaryQueryAreClassifiedIndependently(): void
+    /** S217。相同错误码和文案按异常对象归因。 */
+    public function testConnectAndQueryAreClassifiedIndependently(): void
     {
         $this->monitor->subscribing();
         $cause = new MySqlException('full', 1040);
         try {
             TransportFailure::connect($this->transport, function () use ($cause): void {
-                self::assertSame(SubscriptionStatus::SUBSCRIBING, $this->monitor->snapshot()->getStatus());
+                self::assertSame(SubscriptionStatus::CONNECTING, $this->monitor->snapshot()->getStatus());
                 throw $cause;
-            }, worker: true);
+            });
             self::fail();
         } catch (MySqlException $error) {
             $wrapped = new BootstrapException('采集失败', 0, $error);
@@ -251,7 +251,6 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     public function testDisconnectClassificationUsesOperationNotMessage(): void
     {
         $main = $this->connectFailure(new MySqlException('shutdown', 1053));
-        $worker = $this->connectFailure(new MySqlException('shutdown', 1053), true);
         $seen = [];
         $again = function (DisconnectEvent $event) use (&$seen): bool {
             $state = $this->monitor->snapshot();
@@ -261,12 +260,12 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             $seen[] = $event->getPhase();
             return true;
         };
-        foreach ([$worker, $main, $this->connectFailure(new MySqlException('full', 1040)),
+        foreach ([$main, $this->connectFailure(new MySqlException('full', 1040)),
             $this->connectFailure(new TimeoutException('deadline')), new MySqlException('shutdown', 1053),
             new MySqlException('killed', 3169)] as $fault) {
             $this->retry($this->interrupt($fault), $again);
         }
-        self::assertSame([...array_fill(0, 4, DisconnectPhase::CONNECT), DisconnectPhase::INITIALIZE,
+        self::assertSame([...array_fill(0, 3, DisconnectPhase::CONNECT), DisconnectPhase::INITIALIZE,
             DisconnectPhase::INITIALIZE], $seen);
         foreach ([1040, 1317] as $code) {
             $this->assertUnrecognized($this->interrupt(new MySqlException('MySQL query failed: interrupted', $code)));
