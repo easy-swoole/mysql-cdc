@@ -19,6 +19,51 @@ use PHPUnit\Framework\TestCase;
 #[Group('ddl')]
 final class SchemaRepositoryTest extends TestCase
 {
+    public function testExplicitNameSessionNameAndNumberProduceIdenticalSnapshots(): void
+    {
+        $snapshots = [];
+        foreach ([
+            [' COLLATE UTF8MB4_GENERAL_CI', new DdlDefaults(65534, serverCollation: 65535)],
+            [' CHARSET utf8mb4', new DdlDefaults('UTF8MB4_GENERAL_CI')],
+            [' CHARSET utf8mb4', new DdlDefaults(45)],
+            ['', new DdlDefaults(serverCollation: 'UTF8MB4_GENERAL_CI')],
+            ['', new DdlDefaults(serverCollation: 45)],
+        ] as [$options, $defaults]) {
+            $repo = new SchemaRepository();
+            $repo->apply('', 'CREATE DATABASE a' . $options, defaults: $defaults);
+            $repo->apply('a', 'CREATE TABLE t (s VARCHAR(9))');
+            $table = $repo->getTable('a', 't');
+            self::assertSame('utf8mb4_general_ci', $repo->databaseCollation('a'));
+            self::assertSame('utf8mb4_general_ci', $table->collation);
+            self::assertSame('utf8mb4_general_ci', $table->columns()[0]->collation);
+            $snapshots[] = $repo->snapshot('a');
+            self::assertSame($snapshots[0], end($snapshots));
+        }
+    }
+
+    public function testUtf8AliasSurvivesSnapshotAndCharsetConversion(): void
+    {
+        $expected = null;
+        foreach (['utf8mb3_general_ci', 'UTF8_GENERAL_CI', 'utf8_general_ci', 33] as $name) {
+            $repo = new SchemaRepository();
+            $repo->apply('', 'CREATE DATABASE a', defaults: new DdlDefaults(serverCollation: $name));
+            $repo->apply('a', 'CREATE TABLE t (s TEXT, k VARCHAR(8) COLLATE UTF8_GENERAL_CI)');
+            $snapshot = $repo->snapshot('a');
+            $loaded = new SchemaRepository();
+            $loaded->load('a', $snapshot['tables'], $snapshot['metadata']);
+            self::assertSame('utf8mb3_general_ci', $loaded->databaseCollation('a'));
+            foreach ($loaded->getTable('a', 't')->columns() as $column) {
+                self::assertSame('utf8mb3_general_ci', $column->collation);
+                self::assertSame('utf8mb3', $column->charset);
+            }
+            $loaded->apply('a', 'ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4');
+            $converted = $loaded->snapshot('a');
+            $expected ??= $converted;
+            self::assertSame($expected, $converted);
+            self::assertSame('utf8mb4', $loaded->getTable('a', 't')->columns()[0]->charset);
+        }
+    }
+
     public function testDatabaseCollationOnlyResolvesTheSelectedDefault(): void
     {
         $repo = new SchemaRepository();

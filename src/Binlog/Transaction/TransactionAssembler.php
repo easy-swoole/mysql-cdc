@@ -80,7 +80,7 @@ final class TransactionAssembler
     public function accept(
         Event $event, string $file, ChangeEvent|QueryKind|XaCommand|null $query = null,
     ): ?Transaction {
-        $end = $this->boundary->accept($event, $query instanceof ChangeEvent ? null : $query);
+        $end = $this->boundary->accept($event, $file, $query instanceof ChangeEvent ? null : $query);
         if ($event->type->isGroupHeader()) {
             $this->start = self::position($event);
             $this->group = $event->data;

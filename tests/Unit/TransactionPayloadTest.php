@@ -11,8 +11,10 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\Payload\ZstdFrame;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
@@ -80,13 +82,27 @@ final class TransactionPayloadTest extends SubscriptionTestCase
             default => $body,
         };
         $this->position = $this->initial->position;
-        try {
-            $this->consume($this->group($body, $fault === 'algorithm' ? 1 : 255, $fault === 'length' ? 1 : null));
-            self::fail('不应确认异常载荷');
-        } catch (BinlogException) {
-            self::assertSame([], $this->writes());
-            self::assertEquals($this->initial, $this->store->load());
+        $group = $this->group($body, $fault === 'algorithm' ? 1 : 255, $fault === 'length' ? 1 : null);
+        foreach ($this->readers($group) as $run) {
+            try {
+                $run();
+                self::fail('不应确认异常载荷');
+            } catch (BinlogException $error) {
+                self::assertStringContainsString(self::FILE, $error->getMessage());
+                self::assertSame([], $this->writes());
+                self::assertEquals($this->initial, $this->store->load());
+            }
         }
+    }
+
+    private function readers(array $group): array
+    {
+        return [
+            'subscribe' => fn() => $this->consume($group),
+            'seek' => fn() => $this->session->seek($this->initial, $group, $this->store),
+            'rows' => fn() => iterator_to_array((new SchemaDecoder($this->initial))->stream($group)),
+            'schema' => fn() => $this->verify($group, $this->position),
+        ];
     }
 
     /** 真实走 SCHEMA 事件解码，不能把已经 FULL 解码的组头传给采集扫描。 */
@@ -118,13 +134,19 @@ final class TransactionPayloadTest extends SubscriptionTestCase
             $this->position = $this->initial->position;
             $group = [$this->nextEvent($type, $head($actual + $delta)),
                 $this->nextEvent(EventType::TRANSACTION_PAYLOAD, $payload)];
-            foreach ([fn() => $this->verify($group, $this->initial->position),
+            $runs = [fn() => $this->verify($group, $this->initial->position),
                 fn() => $this->verify($group, $this->position),
-                fn() => iterator_to_array((new SchemaDecoder($this->initial))->transactions($group))] as $run) {
+                fn() => iterator_to_array((new SchemaDecoder($this->initial))->transactions($group))];
+            if ($delta !== 0) {
+                $runs = array_merge($runs, $this->readers($group));
+            }
+            foreach ($runs as $run) {
                 try {
                     $run();
                     self::assertSame(0, $delta);
-                } catch (BinlogException $error) {
+                } catch (CheckpointException $error) {
+                    self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+                    self::assertSame([], $this->writes());
                     self::assertNotSame(0, $delta);
                     self::assertStringContainsString('物理长度', $error->getMessage());
                 }
@@ -285,6 +307,25 @@ final class TransactionPayloadTest extends SubscriptionTestCase
         $this->session = SubscriptionSession::fromConfig($config);
         $this->consume($events);
         self::assertSame([$this->position], $this->writes());
+    }
+
+    public function testPhysicalLengthMismatchPrecedesZstdDecoding(): void
+    {
+        $payload = substr($this->group('invalid frame', 0)[1]->raw, 19);
+        $this->position = $this->initial->position;
+        $header = "\0" . str_repeat("\xaa", 16) . pack('PCPP', 1, 2, 0, 1) . str_repeat("\0", 7);
+        $length = 19 + strlen($header) + 1 + 19 + strlen($payload);
+        $events = [$this->nextEvent(EventType::GTID, $header . chr($length + 1)),
+            $this->nextEvent(EventType::TRANSACTION_PAYLOAD, $payload)];
+        foreach ($this->readers($events) as $run) {
+            try {
+                $run();
+                self::fail();
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+                self::assertSame([], $this->writes());
+            }
+        }
     }
 
     public function testDeclaredSizeIsCheckedBeforeZstdStarts(): void

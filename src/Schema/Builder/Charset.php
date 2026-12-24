@@ -125,7 +125,7 @@ final class Charset
     ): string {
         $charset = $charset === null ? null : self::normalize(strtolower($charset));
         if ($collation !== null) {
-            $collation = preg_replace('/^utf8_/', 'utf8mb3_', strtolower($collation));
+            $collation = Collation::name($collation);
             if (($collation !== 'binary' && !str_contains($collation, '_')) || ($charset !== null && self::fromCollation($collation) !== $charset)) {
                 throw new SchemaException("字符集与排序规则不匹配：{$collation}");
             }

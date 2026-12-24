@@ -133,6 +133,8 @@ final class GtidFailoverTest extends MySqlTestCase
                     $covered = $old->gtidSet;
                     self::assertSame(0, (int) $replica->query(
                         "SELECT WAIT_FOR_EXECUTED_GTID_SET('{$covered}', 10) AS done")[0]['done']);
+                    self::assertSame($covered, self::executed($replica),
+                        '空闲换源要求主备 GTID 集合相等，请检查副本是否有独立初始化或本地写入');
                     $config->setTimeout(2);
                     $idle = new MysqlCdc($config);
                     self::idle($idle);

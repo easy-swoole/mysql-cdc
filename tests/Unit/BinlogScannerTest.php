@@ -369,7 +369,7 @@ final class BinlogScannerTest extends SubscriptionTestCase
             $end = $this->position;
         }
         $events[] = $this->nextEvent(EventType::XID, pack('P', 1));
-        $this->expectException(BootstrapException::class);
+        $this->expectException($declared ? CheckpointException::class : BootstrapException::class);
         $this->expectExceptionMessage('BEGIN');
         SchemaVerifier::verifySchema($this->initial, [], self::FILE, $declared ? $this->position : $end, $events);
     }

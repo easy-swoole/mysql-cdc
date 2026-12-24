@@ -210,7 +210,10 @@ final class EventBufferTest extends SubscriptionTestCase
         try {
             $stage->stage($this->store->path);
             $events = $this->input();
-            $seek = new SubscriptionSession(buffer: new BufferOptions(1, $this->directory . '/missing'));
+            $seek = SubscriptionSession::fromConfig(new Config([
+                'transactionBufferBytes' => 1,
+                'tempDir' => $this->directory . '/missing',
+            ]));
             $tracker = $seek->seek($start, $events, $stage);
             $next = $stage->stagedCheckpoint($start, $tracker->freeze(self::FILE, $this->position));
             self::assertSame($start->tables, $next->tables);

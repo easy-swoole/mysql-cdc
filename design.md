@@ -973,7 +973,7 @@ flowchart TD
     L --> M["发布 E、当前结构及空待决集"]
 ```
 
-GtidLocator 在查找阶段允许用文件头缩小范围。命中后必须在本文件内完成，排除 STOP、轮转、另一 GTID 和错误终点。支持的物理组尾类型为 QUERY、XID、XA_PREPARE。XID、XA_PREPARE 提前出现也必须停止。QUERY 可能是组内 DDL，仍以声明长度为准，不要求解析目标 DDL。未提供长度、目标超出 H 或确实未找到报 INVALID_POSITION。损坏的长度编码报 BinlogException，保留驱动异常作为前因。遇到无法判断的历史 QUERY，由 SchemaVerifier 将 SchemaException 转为附文件和下一位置的 BootstrapException。
+GtidLocator 在查找阶段允许用文件头缩小范围。命中后必须在本文件内完成，排除 STOP、轮转、另一 GTID 和错误终点。支持的物理组尾类型为 QUERY、XID、XA_PREPARE、TRANSACTION_PAYLOAD。后三者提前出现也必须停止。QUERY 可能是组内 DDL，仍以声明长度为准，不要求解析目标 DDL。未提供长度、目标超出 H 或确实未找到报 INVALID_POSITION。损坏的长度编码报 BinlogException，保留驱动异常作为前因。遇到无法判断的历史 QUERY，由 SchemaVerifier 将 SchemaException 转为附文件和下一位置的 BootstrapException。
 
 重置时 E 至 P0 的结构检查与 P0 至 P1 的采集窗口使用不同规则。从 E 直接开始一次有界扫描，必须准确经过 P0 才能切换窗口规则。P1 只作验证，发布时仍用 E。禁止将 H 随新清单向后移动。跳转时，目标之前的确认只写工作库。发布后即使清理失败也不能把已提交的状态报告为失败。锁保留未清理文件的登记，下一次获取锁重试，旧登记未清除时拒绝登记新文件，始终释放锁。
 
@@ -1445,7 +1445,7 @@ EventDecoder 在模式分流前校验 XID 固定长度，扣除实际校验尾�
 
 ## 17. 数据库默认值、统一事务边界和展开预算
 
-[验收 S280 至 S291](RFC.md#boundary-cases) 补充第 16 节。非零 SRID SQL、时间戳定位、协程调度性能验证和批量交付按 [RFC 待决事项](RFC.md#open) 保留。
+[验收 S280 至 S291](RFC.md#boundary-cases) 补充第 16 节。非零 SRID SQL 和时间戳定位按 [RFC 待决事项](RFC.md#open) 保留。
 
 ### 17.1 数据库默认值
 
@@ -1471,3 +1471,49 @@ flowchart TD
 ### 17.3 资源和配置
 
 TransactionLimits 在载荷头读完后检查声明展开量，在每个非空解压块进入前瞻缓存前检查实际累计量。未压缩的原样载荷沿用相同规则。计数在每个载荷内独立，单事件大小在内部事件头读齐时校验。进入解压前仍优先检查物理事务限制。配置通过已有值对象冻结。Binlog 下的 Transaction 负责事务、语句及 XA 状态，Payload 负责帧和内部事件流，Gtid 负责标识、集合与物理定位。
+
+<a id="contract-design"></a>
+
+## 18. 名称、异常与消费确认
+
+[验收 S292 至 S301](RFC.md#contract-cases) 补充第 17 节。
+
+### 18.1 统一排序规则名称
+
+Charset 根据显式 COLLATE、字符集和继承关系选出实际使用的值。Collation::name 将选中的数字编号映射为名称，将字符串转小写并把 utf8_ 前缀转换为 utf8mb3_。字符集匹配仍由 Charset 判定。DdlDefaults 保留原始值，未选中的默认值无需查询或校验。结构快照只保存确定后的名称。
+
+### 18.2 根据失败原因保留异常类型
+
+普通组和载荷组通过 [GroupLength](src/Binlog/GroupLength.php) 共用声明结束位置的计算与校验。纯定位只核对物理形态及定位范围，保留 INVALID_POSITION 的原有语义。载荷展开前先核对外层结束位置，内部各事件共享该位置，按 payloadLast 检查终态。普通流由 TransactionBoundary 逐事件核对，缺少长度时只按事务语义判断。
+
+```mermaid
+flowchart TD
+    A[扫描或消费] --> B{物理位置和声明跨度一致}
+    B -->|否| C[CheckpointException · HISTORY_MISMATCH]
+    B -->|是| D{事件编码和事务顺序有效}
+    D -->|否| E[BinlogException]
+    D -->|是| F{结构采集窗口可用}
+    F -->|否| G[BootstrapException]
+    F -->|是或无需采集| H[继续处理]
+```
+
+SchemaVerifier 只将采集窗口限制及结构适用性失败归入 BootstrapException。完整事件本身违反顺序时保留 BinlogException。扫描恰在 P0、P1 切开活动组时，由窗口检查报告 BootstrapException。补充位置时保留原始异常链。限额和历史错误直接向上传递，均不触发断线重试。
+
+### 18.3 单库单连接与配置装配
+
+一个实例在调用方当前执行流程内顺序消费一条复制流，重连先释放旧连接。采集和检查所用查询连接不参与持续消费。多库并行、调度和下游批处理由调用方负责。组件不启动消费定时器、后台协程或额外保活连接。
+
+[SubscriptionSession::fromConfig](src/Runtime/SubscriptionSession.php) 使用具名参数装配已有值对象。[BufferOptions](src/Buffer/BufferOptions.php) 统一读取缓存阈值和目录，CheckpointTracker 独占批次计数和刷新期限。重连复用订阅配置并重新建立会话。消费循环通过事件和源端心跳检查时间，不在业务回调执行中刷新当前事务。
+
+```mermaid
+flowchart TD
+    A[一笔待交付事务] --> B[同步业务回调]
+    B -->|异常| C[停止并保留已落盘断点]
+    B -->|正常返回| D[登记已处理位置]
+    D --> E{达到数量或期限，或需立即确认}
+    E -->|是| F[SQLite 原子提交]
+    E -->|否| G[继续读取]
+    F --> G
+```
+
+调用方在回调返回前完成可靠交付。SQLite 只合并已处理的进度，DDL、XA、轮转及正常停止均可提前刷新。下游已成功但本地尚未持久化时可能重放，去重由调用方处理。没有下游批量回调、单独 ACK 或 onBeforeFlush。

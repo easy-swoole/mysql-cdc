@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -21,6 +22,9 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
 {
     private const HEAD = "\0" . '0123456789abcdef';
 
+    #[TestWith(['xid'])]
+    #[TestWith(['duplicate'])]
+    #[TestWith(['xa_end'])]
     #[TestWith(['map'])]
     #[TestWith(['row'])]
     #[TestWith(['rows_query'])]
@@ -36,6 +40,9 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
             $this->position = $base->position;
             $head = $this->nextEvent(EventType::GTID, self::HEAD . pack('P', 1));
             $events = match ($case) {
+                'xid' => [],
+                'duplicate' => [$this->query('BEGIN'), $this->query('BEGIN')],
+                'xa_end' => [$this->query("XA START X'61',X'',1"), $this->query("XA END X'62',X'',1")],
                 'map' => $this->insert('t', 1),
                 'row' => [$this->nextEvent(EventType::WRITE_ROWS, pack('VvvvCCCV', 1, 0, 1, 2, 1, 1, 0, 1))],
                 'rows_query' => [$this->nextEvent(EventType::ROWS_QUERY, "\0INSERT INTO t VALUES (1)")],
@@ -60,13 +67,19 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
                 fn() => $this->session->subscribe($base, $events, $this->store, static fn() => self::fail()),
                 fn() => $this->session->seek($base, $events, $this->store),
                 fn() => $case === 'truncated' ? iterator_to_array($rows) : $rows->current(),
-                fn() => SchemaVerifier::verifySchema($base, [], self::FILE, $this->position, $schema),
-            ] as $run) {
+                'schema' => fn() => SchemaVerifier::verifySchema($base, [], self::FILE, $this->position, $schema),
+            ] as $reader => $run) {
                 try {
                     $run();
                     self::fail('不完整或顺序错误的组必须停止');
                 } catch (BinlogException | BootstrapException $error) {
-                    self::assertMatchesRegularExpression('/活动事务|尚未结束|事务边界/', $error->getMessage());
+                    $cut = $reader === 'schema' && !$payload && $case === 'truncated';
+                    self::assertSame($cut ? BootstrapException::class : BinlogException::class, $error::class);
+                    if ($reader === 'schema') {
+                        self::assertStringContainsString(self::FILE . ':', $error->getMessage());
+                        self::assertInstanceOf(BinlogException::class, $error->getPrevious());
+                    }
+                    self::assertMatchesRegularExpression('/活动事务|尚未结束|事务边界|缺少普通事务|重复 BEGIN|XA END/', $error->getMessage());
                 }
             }
             self::assertSame($writes, $this->writes());
@@ -96,6 +109,7 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
                 });
                 self::assertSame(128, $length);
             } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
                 self::assertStringContainsString('物理长度', $error->getMessage());
                 self::assertSame(0, $calls);
                 self::assertEquals($this->initial, $this->store->load());
@@ -103,6 +117,28 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
         }
         self::assertSame(1, $calls);
         self::assertSame($this->position, $this->store->load()->position);
+    }
+
+    #[TestWith([-1])]
+    #[TestWith([1])]
+    public function testPhysicalMismatchOutsideSubscription(int $delta): void
+    {
+        $head = self::HEAD . pack('PCPP', 1, 2, 0, 1) . str_repeat("\0", 7) . chr(128 + $delta);
+        $events = [$this->nextEvent(EventType::GTID, $head), $this->query('CREATE TABLE t(id INT)')];
+        foreach ([
+            fn() => $this->session->seek($this->initial, $events, $this->store),
+            fn() => iterator_to_array((new SchemaDecoder($this->initial))->stream($events)),
+            fn() => SchemaVerifier::verifySchema($this->initial, [], self::FILE, $this->position, $events),
+        ] as $run) {
+            try {
+                $run();
+                self::fail('物理跨度不符时应停止');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+                self::assertStringContainsString(self::FILE . ':' . $this->position, $error->getMessage());
+                self::assertSame([], $this->writes());
+            }
+        }
     }
 
     #[TestWith([EventType::ROTATE])]

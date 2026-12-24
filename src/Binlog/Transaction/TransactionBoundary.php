@@ -6,11 +6,10 @@ namespace EasySwoole\MysqlCdc\Binlog\Transaction;
 
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\GroupLength;
 use EasySwoole\MysqlCdc\Binlog\QueryKind;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
-use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
-use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\TransactionStatus;
 
 /** @internal 每条流独占。仅返回物理组的终态，不持有事件、表结构或消费进度。 */
@@ -33,7 +32,7 @@ final class TransactionBoundary
         }
     }
 
-    public function accept(Event $event, QueryKind|XaCommand|null $control = null): TransactionStatus|XaPhase|null
+    public function accept(Event $event, string $file, QueryKind|XaCommand|null $control = null): TransactionStatus|XaPhase|null
     {
         $type = $event->type;
         if ($type->isHeartbeat()) {
@@ -42,8 +41,7 @@ final class TransactionBoundary
         if ($type->isGroupHeader()) {
             $this->finish();
             $this->phase = TransactionPhase::GROUP;
-            $length = $event->data->transactionLength();
-            $this->expectedEnd = $length === null ? null : $event->startPosition() + $length;
+            $this->expectedEnd = GroupLength::declaredEnd($event, $file);
         }
         $end = $this->advance($event, $control);
         $closed = $end !== null;
@@ -51,11 +49,9 @@ final class TransactionBoundary
         if ($event->payloadLast !== null && $event->payloadLast !== $closed) {
             throw new BinlogException("压缩载荷事务边界无效：{$type->name}");
         }
-        if ($event->payloadLast !== false && $this->expectedEnd !== null
-            && ($closed ? $event->nextPosition !== $this->expectedEnd : $event->nextPosition >= $this->expectedEnd)) {
-            $name = $control instanceof QueryKind ? $control->name : $type->name;
-            throw new CheckpointException(CheckpointError::HISTORY_MISMATCH,
-                "事务边界与组头声明的物理长度不匹配：{$name} 位置 {$event->nextPosition}，预期组尾 {$this->expectedEnd}");
+        // 载荷的外层物理跨度已在展开前检查，内部事件只判定事务语义。
+        if ($event->payloadLast === null && $this->expectedEnd !== null) {
+            GroupLength::check($event, $file, $this->expectedEnd, $closed, $control instanceof QueryKind ? $control : null);
         }
         if ($closed) {
             $this->phase = TransactionPhase::IDLE;

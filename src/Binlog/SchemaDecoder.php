@@ -61,7 +61,7 @@ final class SchemaDecoder
             $check = $complete || $event->payloadLast !== null ? $boundary : null;
             if ($event->type->isRows()) {
                 try {
-                    $check?->accept($event);
+                    $check?->accept($event, $decoder->file);
                     foreach ($decoder->statement->rows($event) as $row) {
                         yield $row;
                     }
@@ -113,7 +113,7 @@ final class SchemaDecoder
         $data = $event->data;
         try {
             if ($event->type !== EventType::QUERY) {
-                $check?->accept($event);
+                $check?->accept($event, $this->file);
             }
             if ($event->type->isGroupHeader()) {
                 $this->statement->reset();
@@ -133,7 +133,8 @@ final class SchemaDecoder
                 case EventType::QUERY:
                     $this->statement->reset();
                     $query = $this->schema->apply($data, $this->version, $event->timestamp);
-                    $check?->accept($event, $query instanceof QueryKind || $query instanceof XaCommand ? $query : null);
+                    $check?->accept($event, $this->file,
+                        $query instanceof QueryKind || $query instanceof XaCommand ? $query : null);
                     return $assembler?->accept($event, $this->file, $query);
                 case EventType::ROWS_QUERY:
                     $this->statement->reset($data);

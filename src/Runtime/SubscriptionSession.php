@@ -46,10 +46,16 @@ final class SubscriptionSession
     public static function fromConfig(
         Config $config, ?SubscriptionMonitor $monitor = null,
     ): self {
-        return new self($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
-            $config->getCheckpointBatchSize(), $config->getCheckpointInterval(), $monitor,
-            TransactionLimits::fromConfig($config), TableFilter::fromConfig($config),
-            new BufferOptions($config->getTransactionBufferBytes(), $config->getTempDir()));
+        return new self(
+            allowPartialRowImages: $config->isAllowPartialRowImages(),
+            checkCascades: $config->isCheckCascadingForeignKeys(),
+            batchSize: $config->getCheckpointBatchSize(),
+            intervalMs: $config->getCheckpointInterval(),
+            monitor: $monitor,
+            limits: TransactionLimits::fromConfig($config),
+            filter: TableFilter::fromConfig($config),
+            buffer: BufferOptions::fromConfig($config),
+        );
     }
 
     public function isStopping(): bool
@@ -164,6 +170,7 @@ final class SubscriptionSession
         if ($resolved === null) {
             $tracker->skipMissingXa($tx);
         } else {
+            // 回调正常返回后即可登记本笔，批量限制仅作用于 SQLite 提交。
             $this->dispatch($resolved, $callback);
             $tracker->record($resolved);
         }

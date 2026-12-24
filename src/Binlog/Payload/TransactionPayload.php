@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\GroupLength;
 use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\TransactionLimits;
@@ -57,9 +58,9 @@ final class TransactionPayload
         }
         $head = $this->head ?? throw new BinlogException('压缩事务缺少组头');
         $this->head = null;
-        $length = $head->data->transactionLength();
-        if ($length !== null && $event->nextPosition - $head->startPosition() !== $length) {
-            throw new BinlogException('压缩事务与组头声明的物理长度不匹配');
+        $end = GroupLength::declaredEnd($head, $this->file);
+        if ($end !== null) {
+            GroupLength::check($event, $this->file, $end, true);
         }
         return $this->checked($event, $mode, $head);
     }
@@ -69,7 +70,7 @@ final class TransactionPayload
         try {
             yield from $this->unpack($event, $mode, $head);
         } catch (ProtocolException | BinlogException $e) {
-            throw new BinlogException("事务载荷解码失败，下一位置 {$event->nextPosition}：" . $e->getMessage(), 0, $e);
+            throw new BinlogException("{$this->file}:{$event->nextPosition} 事务载荷解码失败：" . $e->getMessage(), 0, $e);
         }
     }
 

@@ -11,6 +11,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
@@ -99,14 +100,15 @@ final class ContinuityTest extends SubscriptionTestCase
     }
 
     #[TestWith(['BEGIN', 0])]
-    #[TestWith(['COMMIT', 0])]
-    #[TestWith(['ROLLBACK', 0])]
+    #[TestWith(['COMMIT', 0, BinlogException::class])]
+    #[TestWith(['ROLLBACK', 0, BinlogException::class])]
     #[TestWith(['BEGIN', 1])]
-    #[TestWith(['SAVEPOINT sp', 0])]
+    #[TestWith(['SAVEPOINT sp', 0, BinlogException::class])]
     #[TestWith(['FLUSH STATUS', 0])]
     #[TestWith(["XA START X'61',X'',1", 0])]
-    public function testSnapshotWindowRejectsStandaloneControlsAndNonRowStatements(string $sql, int $error): void
-    {
+    public function testSnapshotWindowRejectsStandaloneControlsAndNonRowStatements(
+        string $sql, int $error, string $expected = BootstrapException::class,
+    ): void {
         $format = $this->events[13];
         $start = $this->position = $format->nextPosition;
         $body = pack('VVCvv', 1, 0, 4, $error, 0) . "test\0" . $sql;
@@ -116,7 +118,7 @@ final class ContinuityTest extends SubscriptionTestCase
             yield $format;
             yield $query;
         })();
-        $this->expectException(BootstrapException::class);
+        $this->expectException($expected);
         $from = new Checkpoint('source', self::DATABASE, 'binlog.000003', $start, [], $this->initial->schemaMetadata, 0);
         SchemaVerifier::verifySchema($from, [], $from->file, $start,
             BinlogScanner::bounded($stream, $from->file, $from->file, $this->position, $start));

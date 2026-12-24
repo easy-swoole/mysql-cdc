@@ -67,7 +67,7 @@ final class SeekTarget
             }
             $named = $event->type->isNamedGtid();
             if ($this->expected !== null && (!$named || !$this->expected->matches($event->data)
-                || $event->data->transactionLength() !== $this->limit - $this->start
+                || GroupLength::declaredEnd($event, $file) !== $this->limit
                 || $event->startPosition() !== $this->start)) {
                 throw BinlogHistory::mismatch($file, $this->start);
             }

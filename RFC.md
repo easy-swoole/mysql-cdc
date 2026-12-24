@@ -22,11 +22,17 @@
 | 行数据 | 默认要求 `binlog_row_image=FULL`，订阅还检查实际镜像 | 显式允许部分镜像后缺列仍缺失，不能据此还原完整的旧行 |
 | 结构 | 支持库表创建、删除、改名、增删改列、重排及索引演进 | 相关 DDL 必须记入日志，非 ASCII DDL 须使用 UTF-8 写入会话。跨订阅库迁表或缺少历史源表的 LIKE 停止 |
 | 事务 | 匿名、普通和带标签 GTID，普通事务、单阶段和两阶段 XA | 以文件和下一读取位置恢复。GTID 可用于下游去重。跨节点续读见[主备切换](#failover) |
-| 消费 | 一个本地 SQLite 路径同时一个消费者，独立订阅可并行 | 只交付首次采集起点以后的增量。无存量数据搬迁、任意历史回退或跨机选主 |
+| 消费 | 单库、单复制连接、串行消费。同一 SQLite 路径同时只允许一个消费者 | 只交付首次采集起点以后的增量。无存量数据搬迁、任意历史回退或跨机选主 |
+
+### 单库单连接消费
+
+**一个 `MysqlCdc` 实例只订阅一个数据库，同一时刻最多使用一条复制连接消费 binlog。** `subscribe()` 在调用方当前执行流程中顺序读取、解码和交付事务。上一笔回调正常返回后才可交付下一笔。回调阻塞期间，组件不会另起协程继续消费。
+
+- 组件不创建消费定时器、后台调度器或并行消费任务。心跳由 MySQL 通过当前复制连接发送。消费循环在处理事件或心跳时检查[断点刷新条件](#checkpoint-policy)。
+- 重连和[主备切换](#failover)先释放原复制连接，再按顺序尝试新连接。健康期间不消费备用节点的日志。初始表结构采集和源端检查使用的临时查询连接不参与持续消费。
+- 多库订阅由调用方分别创建 `Config` 和 `MysqlCdc`，为每个实例分配独立的 `serverId` 和 `sqlitePath`，可共用 `tempDir`。并行运行、进程或协程管理、定时任务和下游调度均由调用方实现。跨库事务按各库投影分别交付，各实例独立确认、重试和停止，不提供跨实例原子确认、全局顺序或统一去重。
 
 ### 责任边界
-
-- **一个实例订阅一个库。** 多库由调用者分别创建 Config 和 MysqlCdc，分配独立的 serverId、sqlitePath 和协程或进程。各自建立复制连接、确认、重试、停止，可共用 tempDir。跨库事务按各库投影分别交付，不提供跨实例原子确认、全局顺序或统一去重。
 
 - 开发阶段只维护当前实现和当前存储格式。接口、内部逻辑及持久化格式允许直接调整，无需保留旧调用路径、兼容读取或数据迁移。恢复仍须按断点对应的历史表结构解码。
 - 调用方按公开 API 和参数类型使用组件，为每个订阅配置独立的持久化路径和复制客户端 ID。一次只运行一个消费入口。调用顺序错误、直接组合内部类、手工修改 SQLite 的结果不在兼容保证内。调用方负责配置的类型和结构，包括布尔值 `gtidMode` 和备用地址列表 `standby`。组件不承诺拦截所有错误输入。
@@ -352,18 +358,20 @@ INSERT INTO shop.staging VALUES (7), (8);
 
 `subscribe()` 的业务回调始终按完整事务逐笔串行调用。正常返回表示处理完成，只有 SQLite 提交成功才成为可恢复的确认。`getCheckpoint()` 始终读取已提交状态。以下配置在订阅开始时生效，也支持用同名属性构造 Config。
 
+**批量确认只合并 SQLite 写入。** 每次回调接收一笔完整的可交付事务。若要求可靠投递，调用方应在返回前完成下游写入或将事务交给可靠队列，失败时抛出异常。仅放入进程内数组就返回，可能在下游写入前确认位点。组件不提供批量交付、独立 ACK 或落盘前刷新钩子。
+
 ```php
 $config->setCheckpointBatchSize(1000); // 默认 1，普通非空事务数
 $config->setCheckpointInterval(1000);  // 默认 1000，毫秒
 ```
 
-两项均为正整数。批量为 1 时逐笔确认普通业务事务。大于 1 时，数量达到上限或首笔等待达到刷新时间就合并确认。时间由后续事件或心跳检查，网络空闲、调度和慢回调会影响实际时间。普通回滚按相同规则计数。普通空事务独立计数，沿用 1,000 笔或 1 秒的规则。任一条件触发时一起保存最新完整边界。未特别指定的场景使用默认配置。
+两项均为正整数。批量为 1 时逐笔确认普通业务事务。大于 1 时，数量达到上限或首笔等待达到刷新时间就合并确认。消费循环收到后续事件或心跳时才检查时间阈值。若回调耗时超过刷新间隔，组件不会在回调期间通过定时器提交本笔断点。普通回滚按相同规则计数。普通空事务独立计数，沿用 1,000 笔或 1 秒的规则。任一条件触发时一起保存最新完整边界。未特别指定的场景使用默认配置。
 
 - 含 DDL 的事务、所有 XA 阶段、明确跳过的缺失 XA 结束段及已验证的轮转立即合并此前进度。结构变化和待决分支变化仍与对应位置原子提交。
 - 正常停止刷新已处理进度。异常直接停止，不在清理时补写。重启可能重复交付上次落盘后已处理的事务，应用应按结束段 GTID 或同一历史内的事务位置去重。源端必须保留从持久化位置起所需的日志。
 - `events()` 和 `rows()` 不确认消费进度。`seekToGtid()` 的工作库仅为结构、XA 和轮转等必要变化写入，纯 DML 无需更新工作库位点。目标复核成功后才发布正式断点。
 
-见[设计](design.md#checkpoint-tracker)与[验收 S111 至 S120](#checkpoint-cases)。
+见[设计](design.md#checkpoint-tracker)、[验收 S111 至 S120](#checkpoint-cases) 和[逐笔交付及提前合并 S300、S301](#contract-cases)。
 
 <a id="disconnect"></a>
 
@@ -750,6 +758,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S292 至 S301](#contract-cases) | [名称、异常与确认验证](#contract-results) | [消费契约](design.md#contract-design) |
 | [S280 至 S291](#boundary-cases) | [排序规则、事务边界和展开限制验证](#boundary-results) | [统一事务边界](design.md#boundary-design) |
 | [S270 至 S279](#ddl-default-cases) | [语句默认值与消费入口验证](#ddl-default-results) | [结构构建与校验分层](design.md#ddl-defaults) |
 | [S260 至 S269](#handoff-payload) | [换源与压缩事务验证](#handoff-results) | [换源和载荷边界设计](design.md#handoff-payload) |
@@ -2203,9 +2212,43 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | S290 过滤与恢复 | 被过滤表和外库产生的物理展开字节也计入。超限组不交付、不重连、不落盘，放宽后从原断点重读。已返回的只读行不具备事务确认语义 |
 | S291 资源配置 | 单事件限制、累计展开限制、物理事务字节和业务事件数分别生效。保持扁平 Config，普通订阅仍按批次与时间确认，跳转沿用工作库语义 |
 
+<a id="contract-cases"></a>
+
+### 排序规则名称、异常分类和消费确认 · S292 至 S301
+
+| 场景 | 输入和验收 |
+|---|---|
+| S292 名称来源 | 分别以显式 COLLATE、DdlDefaults 的 UTF8MB4_GENERAL_CI 和编号 45 建库建表，库、表和文本列均为 utf8mb4_general_ci，结构快照一致 |
+| S293 别名与继承 | serverCollation 为 UTF8_GENERAL_CI 时省略建库选项，库表和字段继承 utf8mb3_general_ci。重载快照后转换到 utf8mb4，字符宽度和列定义与规范名称输入一致。未选中的未知编号仍按 S281 处理 |
+| S294 物理跨度 | 对普通组和载荷组分别声明实际长度 N、N−1、N+1。N 成功，其余抛 CheckpointException，reason 为 HISTORY_MISMATCH。载荷组在解压前核对外层跨度。无声明的普通组仍可按语义闭合 |
+| S295 事务顺序 | 缺少 BEGIN 的 XID、重复 BEGIN、XA END 标识不匹配均抛 BinlogException。普通和载荷内的同类错误保持相同类型。结构扫描在 P0 前验证 XA 顺序，保留文件、位置和原始原因。采集窗口内的 XA 按 S296 处理 |
+| S296 快照窗口 | 合法 BEGIN → 行 → XID 被 P0 或扫描终点切开，或采集期间发生 DDL、XA 时抛 BootstrapException。若组头声明 BEGIN 即为组尾，则是 HISTORY_MISMATCH。纯定位仍按 S279 检查物理边界 |
+| S297 载荷损坏 | 外层跨度正确但内部事件截断或载荷体长度错误时抛 BinlogException。超过内部事件或累计展开限额仍抛 TransactionLimitException |
+| S298 入口一致性 | 对订阅、跳转的演进区间、完整 rows() 和结构扫描复用 S294、S295、S297。出错组不交付、不确认，不触发网络重连。只读行可能在发现组尾错误前已经返回。独立字段片段沿用 S286 |
+| S299 配置装配 | 批量 3、间隔 200 毫秒时订阅请求的心跳上限为 0.2 秒，仍受读超时一半约束。重连保持配置，断点计数从已持久化位置重新开始。消费和 XA 恢复使用相同的缓存阈值及目录。跳转不缓存普通行，需要保存 XA 准备段时沿用相同配置 |
+| S300 同步确认 | 批量 3，依次交付 T1、T2、T3，间隔未到期且无其他强制确认。每次回调只收到一笔，回调内均读到 P0。第三次正常返回后只写一次 P3。若 T3 抛异常则保留 P0，重启重放三笔 |
+| S301 提前合并 | 批量 100，T1 返回后遇到订阅库 DDL，DDL 回调正常返回即合并落盘至 P2。只有 T1 后进入空闲时，由到期后的心跳确认 P1。两种路径均无额外业务回调，调用方不能依赖攒满 100 笔再写下游 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="contract-results"></a>
+
+### 名称、异常与确认验证
+
+以 d32ebcf 为基线。PHP 8.5.11、PHPUnit 10.5.67，未加载 ext-zstd 时通过 3,103 项单元测试和 18,590 个断言。加载 ext-zstd 0.19.1，使用 gh-ost 1.1.11、pt-online-schema-change 3.7.2 和两套隔离的 Docker 主从实例执行默认套件，均无跳过。
+
+| MySQL | 单元、集成和兼容性测试总数 | 断言 | 结果 |
+|---|---:|---:|---|
+| 8.0.46 | 4,800 | 68,564 | 全部通过 |
+| 8.4.13 | 4,800 | 68,567 | 全部通过 |
+
+- S292、S293。[独立结构用例](tests/Unit/Schema/SchemaRepositoryTest.php)比较显式名称、会话默认名称和数字编号。两版 MySQL 另以 UTF8_GENERAL_CI 建库，核对真实字典和重载快照演进结果。初始库、表、列均为 utf8mb3_general_ci。表转换为 utf8mb4 后，TEXT 扩为 MEDIUMTEXT，VARCHAR(8) 长度不变，库默认值不变。
+- S294 至 S298。[普通事务和 XA](tests/Unit/TransactionBoundaryTest.php)、[载荷](tests/Unit/TransactionPayloadTest.php)及[快照窗口](tests/Unit/BinlogScannerTest.php)使用构造报文验证异常类型、位置、断点及错误顺序。真实压缩组的超限、恢复和 XA 由[历史回放](tests/Integration/HistoryTest.php)验证。
+- S299 至 S301。[批量确认](tests/Unit/CheckpointBatchTest.php)用 SQLite 触发器记录实际写入。第三笔失败后重放，交付次序为 1、2、3、1、2、3，成功批次仅提交一次 P3。另测 DDL 和心跳提前提交。[断线恢复](tests/Docker/RecoveryTest.php) 4 项、206 个断言和[十万行负载](tests/Workload/RowStreamTest.php) 4 项、26 个断言均通过。
+- 另在两版 MySQL 各运行[列重排与轮转恢复](tests/Workload/ReplayTest.php)及[四种扫描模式对照](tests/Workload/ScanTest.php)，各通过 2 项、26,504 个断言。回放 10,000 行，5,000 行处重启、改列序并跨文件续读。四种模式分别扫描同一段 4,352 个物理事件，共 33,743,104 字节。
+- [空闲换源](tests/Integration/GtidFailoverTest.php)首轮发现两个副本各有 6 个独立初始化 GTID，其中包含测试库建库语句。重建隔离拓扑并核对主备集合相等后，保留原有零交付断言，新增集合前置检查并复跑完整套件。
 
 <a id="boundary-results"></a>
 
@@ -2610,6 +2653,7 @@ vendor/bin/phpunit tests/Workload/ReplayTest.php
 vendor/bin/phpunit tests/Workload/FieldVolumeTest.php
 
 # S168、S173 至 S175、S179、S181。另设 CDC_REPLICA_PORT 指向同源隔离副本，
+# 空闲换源用例要求副本追平后两端 GTID 集合相等。独立建库产生的副本本地 GTID 也会影响该条件。
 # CDC_SUBSCRIBER_USER 和 CDC_SUBSCRIBER_PASSWORD 指定受限读账号
 vendor/bin/phpunit tests/Integration/GtidFailoverTest.php
 
@@ -2631,12 +2675,10 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 6. 待决问题
 
-以下四项保留待决，当前不增加配置或回调。
+以下两项保留待决，当前不增加配置或回调。
 
 1. 非零 SRID 的 SQL 生成。需核对坐标轴顺序及正反向 WKB。
 2. 按时间戳定位。需确定时间来源、非单调时间和历史结构边界。
-3. 协程调度性能验证。先测共享 Worker 中定时器抖动、停止响应与吞吐量。
-4. 批量事务交付。需独立定义业务确认、失败重放和 DDL、XA 边界。
 
 XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。恢复策略已确定为[直接续读](#direct-resume)。[事务分块](#buffers)和[手动回收 SQLite 空间](#vacuum)均已定案。轮转按[单事件确认规则](#lifecycle-cases)处理。组复制期间的特殊事件按 [S186 至 S191](#special-event-cases) 和 [V06](#special-event-workload) 验证，验证进度见[状态表](#verification)。
 

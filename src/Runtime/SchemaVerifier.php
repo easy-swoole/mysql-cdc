@@ -17,7 +17,6 @@ use EasySwoole\MysqlCdc\Binlog\Transaction\ViewChangeGroup;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
-use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
@@ -73,7 +72,7 @@ final class SchemaVerifier
                 $ordinary = in_array($control, [QueryKind::BEGIN, QueryKind::COMMIT, QueryKind::ROLLBACK], true)
                     ? $control : null;
                 $viewChange = $view->accept($event, $ordinary);
-                $boundary->accept($event, $control);
+                $boundary->accept($event, $history->file, $control);
                 if ($type === EventType::ROTATE) {
                     continue;
                 }
@@ -96,10 +95,9 @@ final class SchemaVerifier
                 ], true)) {
                     throw new BootstrapException('无法确认目标 GTID 后的事件是否影响结构');
                 }
-            } catch (SchemaException | BootstrapException | BinlogException | CheckpointException $error) {
-                if ($event->payloadLast !== null && $error instanceof BinlogException) {
-                    throw $error;
-                }
+            } catch (BinlogException $error) {
+                throw new BinlogException("{$location} " . $error->getMessage(), 0, $error);
+            } catch (SchemaException | BootstrapException $error) {
                 throw new BootstrapException("{$location} " . $error->getMessage(), 0, $error);
             }
             $reached = $event->payloadLast !== false && $history->file === $file && $event->nextPosition === $position;

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use InvalidArgumentException;
@@ -67,6 +68,11 @@ final class ConfigTest extends TestCase
         $config->setTransactionBufferBytes(1234);
         self::assertSame('/data/cdc', $config->getTempDir());
         self::assertSame(1234, $config->getTransactionBufferBytes());
+        $buffer = BufferOptions::fromConfig($config);
+        $config->setTempDir('/other');
+        $config->setTransactionBufferBytes(5678);
+        self::assertSame('/data/cdc', $buffer->directory);
+        self::assertSame(1234, $buffer->bytes);
         $this->expectException(InvalidArgumentException::class);
         new Config(['transactionBufferBytes' => 0]);
     }

@@ -298,7 +298,10 @@ final class Collation
 
     public static function name(int|string $value): string
     {
-        return is_string($value) ? $value : (self::NAMES[$value]
-            ?? throw new SchemaException("未知的 MySQL 排序规则编号：{$value}"));
+        if (is_int($value)) {
+            return self::NAMES[$value] ?? throw new SchemaException("未知的 MySQL 排序规则编号：{$value}");
+        }
+        $name = strtolower($value);
+        return str_starts_with($name, 'utf8_') ? 'utf8mb3_' . substr($name, 5) : $name;
     }
 }
