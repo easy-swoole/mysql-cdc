@@ -140,10 +140,10 @@ final class XaTest extends TestCase
                 $seen[] = [$tx->getEvents()[0]->getAfter()['id'], $tx->getStatus()];
             }
         };
-        (new SubscriptionSession())->run($store->load(), array_slice($events, 0, 29), $store, $deliver);
+        (new SubscriptionSession())->subscribe($store->load(), array_slice($events, 0, 29), $store, $deliver);
         self::assertCount(2, $store->pendingXa());
         $store->close();
-        (new SubscriptionSession())->run($store->load(), array_slice($events, 29), $store, $deliver);
+        (new SubscriptionSession())->subscribe($store->load(), array_slice($events, 29), $store, $deliver);
         self::assertSame([
             [1, TransactionStatus::COMMITTED], [9, TransactionStatus::COMMITTED],
             [2, TransactionStatus::ROLLED_BACK], [0, TransactionStatus::COMMITTED],

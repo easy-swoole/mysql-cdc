@@ -14,7 +14,6 @@ use EasySwoole\MysqlCdc\EventCollection;
 use EasySwoole\MysqlCdc\EventType as ChangeType;
 use EasySwoole\MysqlCdc\Exception\EventReversalException;
 use EasySwoole\MysqlCdc\Exception\TransactionBufferException;
-use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -128,18 +127,18 @@ final class EventBufferTest extends SubscriptionTestCase
 
     public function testRepeatedAndReverseReadsSurviveCallback(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $input = $this->input();
         $start = $this->store->load();
         try {
-            $this->session(1, '/missing')->run($start, $input, $this->store, static fn() => self::fail());
+            $this->session(1, '/missing')->subscribe($start, $input, $this->store, static fn() => self::fail());
             self::fail('溢出时必须使用配置的目录');
         } catch (TransactionBufferException $error) {
             self::assertStringContainsString('/missing', $error->getMessage());
             self::assertEquals($start, $this->store->load());
         }
         $calls = [];
-        $this->session()->run($start, $input, $this->store, function (Transaction $tx) use (&$calls): void {
+        $this->session()->subscribe($start, $input, $this->store, function (Transaction $tx) use (&$calls): void {
             $calls[] = $tx;
             self::assertSame(['.', '..', 'other'], scandir($this->directory));
         });
@@ -169,7 +168,7 @@ final class EventBufferTest extends SubscriptionTestCase
     {
         $input = [$this->query('BEGIN'), $this->query('CREATE TABLE t (id INT)'),
             ...$this->insert('t', 9), $this->query('COMMIT')];
-        $this->session()->run($this->initial, $input, $this->store, static function (Transaction $tx): void {
+        $this->session()->subscribe($this->initial, $input, $this->store, static function (Transaction $tx): void {
             self::assertSame($tx->getDdlEvents()[0], $tx->getEvents()[0]);
             try {
                 $tx->toBackEvents();
@@ -180,49 +179,48 @@ final class EventBufferTest extends SubscriptionTestCase
             }
             self::assertSame(9, $tx->getEvents()[1]->getAfter()['id']);
         });
-        $this->session(8192, '/missing')->run($this->store->load(), $this->input(), $this->store, null);
+        $this->session(8192, '/missing')->subscribe($this->store->load(), $this->input(), $this->store, null);
         self::assertSame($this->position, $this->store->load()->position);
     }
 
     public function testFailedCallbackDoesNotConfirmSpill(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $start = $this->store->load();
         $events = $this->input();
         $failure = new \RuntimeException('下游中断');
         try {
-            $this->session()->run($start, $events, $this->store, static fn() => throw $failure);
+            $this->session()->subscribe($start, $events, $this->store, static fn() => throw $failure);
             self::fail();
         } catch (\RuntimeException $error) {
             self::assertSame($failure, $error);
         }
         self::assertEquals($start, $this->store->load());
-        $this->session()->run($start, $events, $this->store,
+        $this->session()->subscribe($start, $events, $this->store,
             static fn(Transaction $tx) => self::assertSame(3, $tx->getEventCount()));
         self::assertSame(['.', '..', 'other'], scandir($this->directory));
     }
 
     public function testSeekSkipsOrdinaryRowStorageOnly(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $start = $this->store->load();
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
         try {
             $stage->stage($this->store->path);
             $events = $this->input();
-            $seek = new SubscriptionSession(buffer: new BufferOptions(1, $this->directory . '/missing'),
-                mode: ConsumptionMode::SEEK);
-            $tracker = $seek->run($start, $events, $stage, null);
+            $seek = new SubscriptionSession(buffer: new BufferOptions(1, $this->directory . '/missing'));
+            $tracker = $seek->seek($start, $events, $stage);
             $next = $stage->stagedCheckpoint($start, $tracker->freeze(self::FILE, $this->position));
             self::assertSame($start->tables, $next->tables);
             self::assertSame($this->position, $next->position);
             $this->position = $start->position;
             $xa = "X'61',X'',1";
             $this->expectException(TransactionBufferException::class);
-            $seek->run($start, [$this->query("XA START {$xa}"),
+            $seek->seek($start, [$this->query("XA START {$xa}"),
                 ...$this->insert('t', 1), $this->query("XA END {$xa}"),
-                $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')], $stage, null);
+                $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')], $stage);
         } finally {
             $stage->close();
             $lock->release();
@@ -234,10 +232,10 @@ final class EventBufferTest extends SubscriptionTestCase
     #[TestWith([true])]
     public function testShortReadDuringDeliveryLeavesPreviousPosition(bool $byIndex): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $before = $this->store->load();
         try {
-            $this->session()->run($before, $this->input(), $this->store, static function (Transaction $tx) use ($byIndex): void {
+            $this->session()->subscribe($before, $this->input(), $this->store, static function (Transaction $tx) use ($byIndex): void {
                 $events = $tx->getEvents();
                 if ($byIndex) {
                     self::assertSame(1, $events[0]->getAfter()['id']);
@@ -291,7 +289,7 @@ final class EventBufferTest extends SubscriptionTestCase
             self::assertNull($reference->get());
             yield self::event(EventType::HEARTBEAT, self::FILE, $this->position);
         })();
-        $this->session()->run($this->initial, $stream, $this->store, static function (Transaction $tx) use (&$reference) {
+        $this->session()->subscribe($this->initial, $stream, $this->store, static function (Transaction $tx) use (&$reference) {
             if (!$tx->isDdl()) {
                 self::assertTrue($tx->getEvents()->isFileBacked());
                 $reference = \WeakReference::create($tx->getEvents());
@@ -301,7 +299,7 @@ final class EventBufferTest extends SubscriptionTestCase
 
     public function testStopDuringAssemblyFlushesOnlyPreviousCompleteGroup(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $base = $this->store->load();
         $session = new SubscriptionSession(batchSize: 10, buffer: new BufferOptions(1, $this->directory));
         $first = $this->input();
@@ -315,7 +313,7 @@ final class EventBufferTest extends SubscriptionTestCase
             self::fail('停止后不得继续读取');
         })();
         $seen = [];
-        $session->run($base, $stream, $this->store, static function (Transaction $tx) use (&$seen) {
+        $session->subscribe($base, $stream, $this->store, static function (Transaction $tx) use (&$seen) {
             $seen[] = $tx->getEndPosition();
         });
         self::assertSame([$confirmed], $seen);

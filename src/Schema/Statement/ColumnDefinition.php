@@ -21,6 +21,7 @@ final class ColumnDefinition
         public readonly ColumnAttributes $attributes,
         public readonly bool $first = false,
         public readonly ?string $after = null,
+        public readonly bool $hasExplicitDefault = false,
     ) {
     }
 }

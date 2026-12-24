@@ -10,6 +10,8 @@ use EasySwoole\MysqlCdc\Schema\Column;
 final class ColumnSlot
 {
     public bool $dropped = false;
+    // 仅本次新增或重定义的列可参与隐式初始化，快照中的旧列已有确定属性。
+    public bool $implicitTimestampCandidate = false;
 
     public function __construct(
         public readonly ?Column $original,

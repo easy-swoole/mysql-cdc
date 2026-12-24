@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit\Schema;
 
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
@@ -18,6 +19,42 @@ use PHPUnit\Framework\TestCase;
 #[Group('ddl')]
 final class SchemaRepositoryTest extends TestCase
 {
+    public function testDefaultsBelongToOneStatement(): void
+    {
+        $repo = new SchemaRepository();
+        $defaults = new DdlDefaults('utf8mb4_general_ci', false);
+        $repo->apply('', 'CREATE DATABASE test COLLATE utf8mb4_bin');
+        $repo->apply('test', 'CREATE TABLE t (s VARCHAR(5), ts TIMESTAMP(3), later TIMESTAMP)', defaults: $defaults);
+        $t = $repo->getTable('test', 't');
+        self::assertSame('utf8mb4_bin', $t->collation);
+        self::assertSame('DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)', $t->columns()[1]->attributes->extra());
+        self::assertFalse($t->columns()[2]->nullable);
+        self::assertNull($t->columns()[2]->attributes->onUpdate);
+        $repo->apply('test', 'ALTER TABLE t ADD v VARCHAR(5) CHARACTER SET utf8mb4,
+            ADD w VARCHAR(5) COLLATE utf8mb4_unicode_ci, ADD x VARCHAR(5) CHARSET latin1', defaults: $defaults);
+        self::assertSame(['utf8mb4_bin', null, null, 'utf8mb4_general_ci', 'utf8mb4_unicode_ci', 'latin1_swedish_ci'],
+            array_column($repo->getTable('test', 't')->columns(), 'collation'));
+        $repo->apply('test', 'CREATE TABLE b (ts TIMESTAMP) CHARSET utf8mb4');
+        self::assertSame('utf8mb4_0900_ai_ci', $repo->getTable('test', 'b')->collation);
+        self::assertTrue($repo->getTable('test', 'b')->columns()[0]->nullable);
+    }
+
+    #[TestWith(['NULL', true, ''])]
+    #[TestWith(["DEFAULT '2021-02-03 00:00:00'", false, ''])]
+    #[TestWith(['DEFAULT CURRENT_TIMESTAMP', false, 'DEFAULT_GENERATED'])]
+    #[TestWith(['ON UPDATE CURRENT_TIMESTAMP', false, 'on update CURRENT_TIMESTAMP'])]
+    public function testOnlyFirstTimestampCanBePromoted(string $definition, bool $nullable, string $extra): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('test', "CREATE TABLE t (a TIMESTAMP {$definition}, b TIMESTAMP)", defaults: new DdlDefaults(
+            explicitDefaultsForTimestamp: false,
+        ));
+        [$a, $b] = $repo->getTable('test', 't')->columns();
+        self::assertSame($nullable, $a->nullable);
+        self::assertSame($extra, $a->attributes->extra());
+        self::assertSame('', $b->attributes->extra());
+    }
+
     public function testBitMembersPreserveLeadingBytesAndUseTheColumnCharset(): void
     {
         $long = str_repeat('10100101', 9);

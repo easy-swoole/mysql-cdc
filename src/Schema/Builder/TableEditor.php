@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Schema\Builder;
 
 use EasySwoole\MysqlCdc\Schema\Column;
+use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
+use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum;
 use EasySwoole\MysqlCdc\Schema\Index;
 use EasySwoole\MysqlCdc\Schema\IdentifierCase;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
@@ -28,6 +30,7 @@ final class TableEditor
 
     public function __construct(
         private readonly string $databaseDefault,
+        private readonly DdlDefaults $defaults,
         private readonly ?Table $source = null,
         ?string $engine = null,
     ) {
@@ -68,7 +71,7 @@ final class TableEditor
     private function options(CharsetOption $option, bool $convert): void
     {
         $default = $convert ? $this->databaseDefault : $this->collation;
-        $this->collation = Charset::collation($option->charset, $option->collation, $default);
+        $this->collation = Charset::collation($option->charset, $option->collation, $default, $this->defaults);
         if ($convert) {
             foreach ($this->slots as $slot) {
                 $slot->column = ColumnResolver::convert($slot->column, $this->collation);
@@ -133,13 +136,16 @@ final class TableEditor
 
     private function put(ColumnDefinition $definition, ?ColumnSlot $slot = null): void
     {
-        $column = ColumnResolver::resolve($definition, $this->collation);
+        $column = ColumnResolver::resolve($definition, $this->collation, $this->defaults);
         if ($slot === null) {
             $slot = new ColumnSlot(null, $column);
             $this->slots[] = $slot;
         } else {
             $slot->column = $column;
         }
+        $slot->implicitTimestampCandidate = $column->columnType->base === ColumnTypeEnum::TIMESTAMP
+            && !$this->defaults->explicitDefaultsForTimestamp && !$definition->hasExplicitDefault && !$column->nullable
+            && $column->isWritable() && $column->attributes->onUpdate === null;
         if ($definition->first || $definition->after !== null) {
             $this->moves[] = [$slot, $definition->after];
         }
@@ -189,8 +195,17 @@ final class TableEditor
     {
         $targets = array_fill_keys(array_keys($this->original), null);
         $final = $replaced = [];
+        $firstTimestamp = true;
         foreach ($this->orderedSlots() as $slot) {
             $column = $slot->column;
+            if ($firstTimestamp && $column->columnType->base === ColumnTypeEnum::TIMESTAMP) {
+                $firstTimestamp = false;
+                if ($slot->implicitTimestampCandidate) {
+                    $fsp = $column->columnType->fsp;
+                    $column = $column->withFlags(generatedDefault: true,
+                        onUpdate: $fsp ? "CURRENT_TIMESTAMP({$fsp})" : 'CURRENT_TIMESTAMP');
+                }
+            }
             $name = IdentifierCase::lower($column->name);
             $final[$name] = $column;
             // 新增同名列排在改名的原列之前时，MySQL 会先把旧索引绑定到新列。

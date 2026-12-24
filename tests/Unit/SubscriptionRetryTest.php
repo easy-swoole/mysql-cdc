@@ -208,7 +208,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     public function testMonitorDropsPendingPositionsBeforeRetryDecision(): void
     {
         $create = $this->query(str_pad('CREATE TABLE t (id INT)', 500 - $this->position - 37));
-        $this->session->run($this->initial, [$create], $this->store, null);
+        $this->session->subscribe($this->initial, [$create], $this->store, null);
         $base = $this->store->load();
         self::assertSame(500, $base->position);
         $this->monitor->restored($base);
@@ -223,7 +223,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         })();
         $seen = [];
         try {
-            $session->run($base, $this->retry->watch($stream), $this->store, function () use (&$seen): void {
+            $session->subscribe($base, $this->retry->watch($stream), $this->store, function () use (&$seen): void {
                 $seen[] = $this->monitor->snapshot();
             });
             self::fail('必须遇到传输中断');
@@ -333,7 +333,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $throw = static fn() => throw $fault;
         $input = [$this->query($missing ? "XA ROLLBACK X'61',X'',1" : 'CREATE TABLE t (id INT)')];
         try {
-            $this->session->run($this->initial, $this->retry->watch($input), $this->store, $throw, $throw);
+            $this->session->subscribe($this->initial, $this->retry->watch($input), $this->store, $throw, $throw);
             self::fail();
         } catch (MySqlException $error) {
             self::assertSame($fault, $error);
@@ -344,7 +344,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
 
     public function testBrokenTransactionIsRebuiltFromCheckpoint(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $start = $this->store->load();
         $events = [$this->query('BEGIN'), ...$this->insert('t', 1), $this->query('COMMIT')];
         $stream = (static function () use ($events) {
@@ -352,7 +352,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             throw new TimeoutException('read');
         })();
         try {
-            (new SubscriptionSession())->run($start, $this->retry->watch($stream), $this->store,
+            (new SubscriptionSession())->subscribe($start, $this->retry->watch($stream), $this->store,
                 static fn() => self::fail('半笔事务不能交付'));
             self::fail();
         } catch (TimeoutException $error) {
@@ -360,7 +360,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }
         self::assertSame([$start->position], $this->writes());
         $rows = [];
-        (new SubscriptionSession())->run($this->store->load(), $this->retry->watch($events), $this->store,
+        (new SubscriptionSession())->subscribe($this->store->load(), $this->retry->watch($events), $this->store,
             static function ($tx) use (&$rows): void {
                 $rows[] = $tx->getEvents()[0]->getAfter();
             });

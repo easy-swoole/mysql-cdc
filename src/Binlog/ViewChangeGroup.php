@@ -14,11 +14,9 @@ final class ViewChangeGroup
     private bool $waitingCommit = false;
 
     /** 调用方已排除心跳。返回 true 仅表示本条是允许出现的 VIEW_CHANGE。 */
-    public function accept(Event $event): bool
+    public function accept(Event $event, ?QueryKind $control): bool
     {
         $type = $event->type;
-        $control = $type === EventType::QUERY && $event->data->errorCode === 0
-            ? QueryClassifier::transactionControl($event->data->sql) : null;
         if ($this->waitingCommit && $control !== QueryKind::COMMIT) {
             throw new BootstrapException('VIEW_CHANGE 后缺少独立的 COMMIT');
         }

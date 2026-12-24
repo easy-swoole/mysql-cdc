@@ -25,7 +25,7 @@ final class StatementContextTest extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')], $this->store, null);
         $this->base = $this->store->load();
     }
 
@@ -48,7 +48,7 @@ final class StatementContextTest extends SubscriptionTestCase
     {
         $session = new SubscriptionSession(filter: new TableFilter(['t']), buffer: new BufferOptions($budget));
         $result = null;
-        $session->run($this->base, $input, $this->store, static function (Transaction $tx) use (&$result) {
+        $session->subscribe($this->base, $input, $this->store, static function (Transaction $tx) use (&$result) {
             self::assertNull($result);
             $result = $tx->getEvents();
         });
@@ -143,7 +143,7 @@ final class StatementContextTest extends SubscriptionTestCase
         $xid = "X'61',X'',1";
         $events = [$this->query("XA START {$xid}"), ...$this->statement($sql, 100),
             $this->query("XA END {$xid}"), $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
-        (new SubscriptionSession(buffer: new BufferOptions(1)))->run($this->base, $events, $this->store, null);
+        (new SubscriptionSession(buffer: new BufferOptions(1)))->subscribe($this->base, $events, $this->store, null);
         $this->store->close();
         $info = $this->store->pendingXa()[0];
         self::assertSame(100, (new \PDO('sqlite:' . $this->store->path))

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Builder;
 
+use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 
 /** @internal MySQL 8 默认排序规则、字符宽度及枚举成员的编码转换。 */
@@ -118,8 +119,9 @@ final class Charset
         return self::DEFAULTS[$charset][1] ?? throw new SchemaException("未知的字符集宽度：{$charset}");
     }
 
-    public static function collation(?string $charset, ?string $collation, string $default): string
-    {
+    public static function collation(
+        ?string $charset, ?string $collation, string $default, DdlDefaults $defaults,
+    ): string {
         $charset = $charset === null ? null : self::normalize(strtolower($charset));
         if ($collation !== null) {
             $collation = preg_replace('/^utf8_/', 'utf8mb3_', strtolower($collation));
@@ -130,6 +132,9 @@ final class Charset
         }
         if ($charset === null) {
             return $default;
+        }
+        if ($charset === 'utf8mb4') {
+            return $defaults->utf8mb4Collation;
         }
         return self::DEFAULTS[$charset][0] ?? throw new SchemaException("未知的默认排序规则：{$charset}");
     }

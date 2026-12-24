@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Schema\Builder;
 
 use EasySwoole\MysqlCdc\Schema\Column;
 use EasySwoole\MysqlCdc\Schema\ColumnType;
+use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\ColumnDefinition;
@@ -14,12 +15,12 @@ use EasySwoole\MysqlCdc\Schema\Statement\TypeDefinition;
 /** @internal 此处才知道列继承的表排序规则。 */
 final class ColumnResolver
 {
-    public static function resolve(ColumnDefinition $definition, string $tableCollation): Column
+    public static function resolve(ColumnDefinition $definition, string $tableCollation, DdlDefaults $defaults): Column
     {
         $type = $definition->type;
         $collation = null;
         if ($type->base->isCharacter()) {
-            $collation = Charset::collation($definition->charset, $definition->collation, $tableCollation);
+            $collation = Charset::collation($definition->charset, $definition->collation, $tableCollation, $defaults);
             if ($definition->binary && $collation !== 'binary') {
                 $collation = Charset::fromCollation($collation) . '_bin';
             }
@@ -29,7 +30,8 @@ final class ColumnResolver
             $resolved = self::binary($resolved);
             $collation = null;
         }
-        return new Column($definition->name, $resolved, $definition->nullable ?? true, $collation, $definition->attributes);
+        $nullable = $definition->nullable ?? ($type->base !== Base::TIMESTAMP || $defaults->explicitDefaultsForTimestamp);
+        return new Column($definition->name, $resolved, $nullable, $collation, $definition->attributes);
     }
 
     public static function convert(Column $column, string $collation): Column

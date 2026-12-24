@@ -216,9 +216,9 @@ flowchart TD
 
 | 调用位置 | 使用的回调 | 生命周期 |
 |---|---|---|
-| `SubscriptionSession::run()` | 本次固定的事务回调、缺失 XA 决策 | 所有重连尝试复用，交付及确认遵循[事务契约](#transaction-status) |
+| `SubscriptionSession::subscribe()` | 本次固定的事务回调、缺失 XA 决策 | 所有重连尝试复用，交付及确认遵循[事务契约](#transaction-status) |
 | `SubscriptionRetry::decide()` | 本次固定的断线决策 | 仅源端传输故障可调用。选择其他候选时也沿用同一决策 |
-| `Seek::run()` | 只使用本次跳转显式传入的缺失 XA 决策 | 仅该次跳转有效。内部演进仍可传空业务回调，不读取或覆盖实例注册 |
+| `Seek::run()` | 只使用本次跳转显式传入的缺失 XA 决策 | 仅该次跳转有效。跳转入口不接收业务回调，不读取或覆盖实例注册 |
 | 管理操作及只读入口 | 不使用订阅回调 | 复用启动和扫描逻辑，错误直接交给调用方 |
 
 **下一次订阅。** 运行中调用 setter 只改实例上的注册。正常停止或异常退出时释放本次会话、监控和订阅锁，保留最新注册。下一次显式调用重新读取注册并创建独立的重试状态，启动模式取本次参数。开发期不保留旧签名的参数分派。协议解码、SQLite 断点格式和确认时机均不变。
@@ -1243,7 +1243,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    S[SubscriptionSession] --> M{ConsumptionMode}
+    S[SubscriptionSession.subscribe] --> M{ConsumptionMode}
+    T[SubscriptionSession.seek] --> M
     M -->|SUBSCRIBE| A[收集普通行并按批次确认]
     M -->|SEEK| B[校验普通行并保留目标前进度]
     A --> X[XA 结束段]
@@ -1254,7 +1255,7 @@ flowchart TD
     V -->|无 EventBuffer| E[保留结束段]
 ```
 
-运行层创建会话时选择消费目的，向事务组装器只传递是否收集普通行。两种模式都校验完整日志、应用 DDL、保存 XA PREPARE。CheckpointTracker 根据消费目的决定是否累计普通批次。XA 终态由会话决定是否提供缓冲区，XaStore 始终检查限额、分块顺序、摘要和镜像。只有完整通过后才可交付或清理分支。
+运行层调用 subscribe 或 seek 入口时选择消费目的，向事务组装器只传递是否收集普通行。两种模式都校验完整日志、应用 DDL、保存 XA PREPARE。CheckpointTracker 根据消费目的决定是否累计普通批次。XA 终态由会话决定是否提供缓冲区，XaStore 始终检查限额、分块顺序、摘要和镜像。只有完整通过后才可交付或清理分支。
 
 CheckpointStore 持有可选的 SeekWorkspace。它与工作库写连接同寿命，管理继承视图、删除标记、重复准备检查及首次结构复制。先检查本地记录，命中后即使块损坏也不能回退查询旧分支。结束继承分支后其标记保留到发布，允许 XID 在本地重用。写入仍由 CheckpointStore 统一控制事务。
 
@@ -1396,3 +1397,46 @@ flowchart LR
 TransactionMetadata 只记录日志组来源、跨度、时间及依赖。Transaction 保留状态、XA 标识、事件集合和原有访问方法。恢复准备段复用终态元数据。会话依次处理 XA、按需回调、确认。仅明确授权的缺失分支走单独确认入口，保留处理计数且不删除分支。正常零行终态仍删除分支。回调异常直接退出，正常停止只刷新完整组。DDL、XA 和位点的写入仍由 CheckpointStore 原子完成。
 
 局部 JSON 的旧镜像先保留指向原始报文的读取游标，读取差异位图后按列选择普通文本解码或构建可修改容器。逐行释放旧树，保留 SQL NULL、JSON null 和定点文本的区别。
+
+<a id="ddl-defaults"></a>
+
+## 16. 语句默认值与消费边界
+
+[对应验收场景 S270 至 S279](RFC.md#ddl-default-cases)
+
+### 16.1 逐条构建结构（S270 至 S275）
+
+```mermaid
+flowchart TD
+    Q[QUERY] --> P[按版本和 SQL Mode 解析语句]
+    Q --> D[提取本条 DdlDefaults]
+    P --> A[SchemaApplier]
+    D --> A
+    A --> T[TableEditor 排列最终列序]
+    T --> R[确定首个时间戳的隐式属性]
+    R --> C[发布 Table 和位点]
+```
+
+SchemaContext 负责名称和库上下文。Binlog 层解析状态码 18 和 16，分别提供 utf8mb4 默认排序规则和 explicit_defaults_for_timestamp。不能用连接或服务器排序规则代替。只向结构构建传入本条 DdlDefaults，不跨事件缓存。显式 COLLATE、显式字符集对应的默认值、继承父级按此顺序选择。
+
+ColumnDefinition 区分未声明 DEFAULT 与显式常量。关闭显式时间戳规则时，未指定 NULL 的 TIMESTAMP 默认不可空。TableEditor 在确定 FIRST、AFTER 后只检查第一个 TIMESTAMP，即使它不符合自动更新条件也结束查找。新定义的非空、非生成、无显式默认值和自动更新属性的首列才补齐自动初始化与更新，保留精度。旧列沿用快照已确定的属性。SQLite 继续保存解析结果。Event 对外列名列表统一为字符串。
+
+### 16.2 两个消费入口（S276、S277）
+
+```mermaid
+flowchart TD
+    A[SubscriptionRunner] --> B[SubscriptionSession.subscribe]
+    C[Seek] --> D[SubscriptionSession.seek]
+    B --> E[共享消费循环]
+    D --> E
+    E --> F[结构演进与 XA 处理]
+    F --> G{消费目的}
+    G -->|订阅| H[回调后登记进度]
+    G -->|跳转| I[仅登记工作库进度]
+```
+
+Runner 持有连接、换源和重试决策，传入 StreamStart 的原断点与实际读取快照。订阅使用 SubscriptionOptions 的回调，首组成功处理后才通知重试器。Seek 限定扫描范围并最终发布工作库。两条路径共享物理连续性、资源限制、完整事务组装和异常退出语义，跳转无法传入业务回调。
+
+### 16.3 校验分层（S278、S279）
+
+EventDecoder 在模式分流前校验 XID 固定长度，扣除实际校验尾。未展开的载荷保持物理扫描。HEADER、GTID 不解析 QUERY 文本，GtidBoundary 保留物理边界职责。SCHEMA 已经读取 QUERY，复用事务控制识别排除明确无法结束的组尾，保留独立 QUERY、视图变更及采集窗口的专有判定。FULL 沿用 TransactionAssembler，轻量扫描不维护第二套事务状态机。

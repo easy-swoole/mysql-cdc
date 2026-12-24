@@ -45,7 +45,7 @@ final class TableFilterTest extends SubscriptionTestCase
 
     private function tables(): Checkpoint
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)'),
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)'),
             $this->query('CREATE TABLE u (id INT)'), $this->query('CREATE TABLE tt (id INT)')], $this->store, null);
         return $this->store->load();
     }
@@ -62,7 +62,7 @@ final class TableFilterTest extends SubscriptionTestCase
         self::assertCount(3, iterator_to_array((new SchemaDecoder($base))->decode($input)));
         $policy->setMaxTransactionBytes($this->position - $base->position - 1);
         try {
-            SubscriptionSession::fromConfig($policy)->run($base, $input, $this->store, null);
+            SubscriptionSession::fromConfig($policy)->subscribe($base, $input, $this->store, null);
             self::fail();
         } catch (TransactionLimitException $error) {
             self::assertSame('maxTransactionBytes', $error->limitName);
@@ -71,7 +71,7 @@ final class TableFilterTest extends SubscriptionTestCase
         $policy->setMaxTransactionBytes(0);
         $input = [...$input, $this->query('BEGIN'), ...$this->insert('u', 4), $this->query('COMMIT')];
         $seen = [];
-        SubscriptionSession::fromConfig($policy)->run($base, $input, $this->store,
+        SubscriptionSession::fromConfig($policy)->subscribe($base, $input, $this->store,
             static function (Transaction $tx) use (&$seen): void {
                 self::assertTrue($tx->isRolledBack());
                 self::assertCount(1, $tx->getEvents());
@@ -99,7 +99,7 @@ final class TableFilterTest extends SubscriptionTestCase
             $this->query('COMMIT'), $this->query('RENAME TABLE t TO u'),
             $this->query('BEGIN'), ...$this->insert('u', 8), $this->query('COMMIT')];
         $seen = [];
-        (SubscriptionSession::fromConfig(new Config(['tablePatterns' => ['/^t$/']])))->run($this->initial, $input, $this->store,
+        (SubscriptionSession::fromConfig(new Config(['tablePatterns' => ['/^t$/']])))->subscribe($this->initial, $input, $this->store,
             static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->isDdl() ? 'ddl' : $tx->getEvents()[0]->getAfter();
             });
@@ -128,11 +128,11 @@ final class TableFilterTest extends SubscriptionTestCase
             $input[] = $this->query('XA END ' . $xid);
             $input[] = $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . $id);
         }
-        (new SubscriptionSession(filter: new TableFilter(patterns: ['/^t$/'])))->run($base, $input, $this->store, static fn() => self::fail());
+        (new SubscriptionSession(filter: new TableFilter(patterns: ['/^t$/'])))->subscribe($base, $input, $this->store, static fn() => self::fail());
         self::assertSame([1, 0], array_column($this->store->pendingXa(), 'event_count'));
         $this->store->close();
         $seen = [];
-        (new SubscriptionSession(filter: new TableFilter(tables: ['u'])))->run($this->store->load(),
+        (new SubscriptionSession(filter: new TableFilter(tables: ['u'])))->subscribe($this->store->load(),
             [$this->query("XA COMMIT X'61',X'',1"), $this->query("XA ROLLBACK X'62',X'',1")], $this->store,
             static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->getEvents()[0]->getTable();

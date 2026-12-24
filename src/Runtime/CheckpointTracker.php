@@ -37,7 +37,7 @@ final class CheckpointTracker
         private readonly CheckpointStore $store,
         private readonly int $batchSize,
         private readonly int $intervalMs,
-        private readonly ConsumptionMode $mode,
+        public readonly ConsumptionMode $mode,
         ?Checkpoint $durable = null, ?array $address = null,
     ) {
         $start = $snapshot->checkpoint;

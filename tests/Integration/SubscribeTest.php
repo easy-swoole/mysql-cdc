@@ -71,6 +71,72 @@ final class SubscribeTest extends MySqlTestCase
         return $transaction;
     }
 
+    public function testAlternatingWritersMatchFreshSchemaAfterEveryDdl(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $b): void {
+            $other = new Connection($this->config);
+            $other->connect();
+            try {
+                $cdc->initialize();
+                $sql->query("SET SESSION default_collation_for_utf8mb4='utf8mb4_general_ci',
+                    SESSION explicit_defaults_for_timestamp=OFF, SESSION sql_mode=''");
+                $other->query("SET SESSION default_collation_for_utf8mb4='utf8mb4_0900_ai_ci',
+                    SESSION explicit_defaults_for_timestamp=ON, SESSION sql_mode=''");
+                foreach ([
+                    [$sql, "CREATE TABLE {$b} (k VARCHAR(12) PRIMARY KEY, ts TIMESTAMP, ts2 TIMESTAMP) CHARSET=utf8mb4"],
+                    [$other, "ALTER TABLE {$b} ADD v VARCHAR(8) CHARACTER SET utf8mb4, ADD w TIMESTAMP"],
+                    [$sql, "ALTER TABLE {$b} DROP ts"],
+                    [$sql, "ALTER TABLE {$b} ADD t TIMESTAMP(3) FIRST"],
+                    [$sql, "ALTER TABLE {$b} CHANGE t changed TIMESTAMP AFTER ts2"],
+                    [$sql, "ALTER TABLE {$b} MODIFY changed TIMESTAMP FIRST"],
+                    [$other, "ALTER TABLE {$b} CONVERT TO CHARACTER SET utf8mb4"],
+                    [$sql, "ALTER TABLE {$b} CONVERT TO CHARACTER SET utf8mb4"],
+                ] as [$writer, $ddl]) {
+                    $writer->query($ddl);
+                    self::nextTransaction($cdc);
+                    $saved = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable('cdc_test', $b);
+                    $actual = SchemaRepository::fromCheckpoint($cdc->syncSchema())->getTable('cdc_test', $b);
+                    self::assertSame($actual->collation, $saved->collation, $ddl);
+                    self::assertSame($actual->getColumns(), $saved->getColumns(), $ddl);
+                }
+            } finally {
+                $other->close();
+            }
+        });
+    }
+
+    public function testDdlDefaultsSurviveRestartAndReplay(): void
+    {
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $a, string $b): void {
+            $cdc->initialize();
+            $sql->query("SET SESSION default_collation_for_utf8mb4='utf8mb4_general_ci',
+                SESSION explicit_defaults_for_timestamp=OFF, SESSION sql_mode=''");
+            $sql->query("CREATE TABLE {$b} (k VARCHAR(12) PRIMARY KEY, n INT, ts TIMESTAMP(3),
+                later TIMESTAMP NULL) CHARSET=utf8mb4");
+            self::nextTransaction($cdc);
+            $saved = (new MysqlCdc($this->config))->getCheckpoint();
+            $table = SchemaRepository::fromCheckpoint($saved)->getTable('cdc_test', $b);
+            self::assertSame('utf8mb4_general_ci', $table->collation);
+            self::assertSame('CURRENT_TIMESTAMP(3)', $table->columns()[2]->attributes->onUpdate);
+            $sql->query("INSERT INTO {$b} VALUES ('abc', 1, '2020-01-02 03:04:05.123', NULL)");
+            $sql->query("UPDATE {$b} SET n=2, ts=ts WHERE k='abc'");
+            $resume = new MysqlCdc($this->config);
+            self::nextTransaction($resume);
+            $update = self::nextTransaction($resume);
+            foreach ([1 => $update->toBackEvents(), 2 => $update->getEvents()] as $n => $events) {
+                $statement = $events[0]->toSql();
+                self::assertStringContainsString('`ts` = `ts`', $statement->sql);
+                self::assertStringContainsString('COLLATE utf8mb4_general_ci', $statement->sql);
+                $sql->query($statement->toPlainText());
+                self::assertSame(1, (int) $sql->query('SELECT ROW_COUNT() AS cnt')[0]['cnt']);
+                self::assertSame([['n' => $n, 'ts' => '2020-01-02 03:04:05.123']],
+                    $sql->query("SELECT n, ts FROM {$b}"));
+            }
+            $actual = SchemaRepository::fromCheckpoint($resume->reset())->getTable('cdc_test', $b);
+            self::assertSame($actual->getColumns(), $table->getColumns());
+        });
+    }
+
     public function testMissingGtidKeepsOriginalCheckpoint(): void
     {
         $this->runWithTables(function (Connection $sql, MysqlCdc $cdc): void {

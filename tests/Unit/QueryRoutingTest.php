@@ -19,7 +19,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')],
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $this->initial = $this->store->load();
     }
@@ -30,7 +30,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
             $this->query('ROLLBACK'), $this->query('TRUNCATE TABLE t')];
         for ($pass = 0; $pass < 2; ++$pass) {
             try {
-                (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
+                (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store,
                     static fn() => self::fail('不能交付回滚的 DDL 或后续标记事务'));
                 self::fail('含 DDL 的回滚必须停止');
             } catch (BinlogException $error) {
@@ -71,7 +71,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
         self::assertSame($this->initial->tables, $checkpoint->tables);
         self::assertSame($this->initial->schemaMetadata, $checkpoint->schemaMetadata);
         $seen = [];
-        (new SubscriptionSession())->run($checkpoint, [$this->query('BEGIN'), ...$this->insert('t', 9),
+        (new SubscriptionSession())->subscribe($checkpoint, [$this->query('BEGIN'), ...$this->insert('t', 9),
             $this->query('COMMIT')], $this->store, static function (Transaction $tx) use (&$seen): void {
                 self::assertCount(1, $tx->getEvents());
                 $seen[] = $tx->getEvents()[0]->getAfter();
@@ -140,7 +140,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
     {
         $events = [$this->query('BEGIN'), $this->query('SAVEPOINT s'), $this->query($rollback),
             ...$this->insert('t', 7), $this->nextEvent(EventType::XID, pack('P', 42))];
-        $this->session->run($this->initial, $events, $this->store, function (Transaction $tx): void {
+        $this->session->subscribe($this->initial, $events, $this->store, function (Transaction $tx): void {
             self::assertSame([$this->initial->position], $this->writes());
             self::assertTrue($tx->isCommitted());
             self::assertSame(42, $tx->getXid());
@@ -158,7 +158,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
         $prepared = $this->position;
         self::assertSame([$this->initial->position, $prepared], $this->writes());
         self::assertCount(1, $this->store->pendingXa());
-        (new SubscriptionSession())->run($this->store->load(), [$this->query('XA COMMIT ' . self::XA)],
+        (new SubscriptionSession())->subscribe($this->store->load(), [$this->query('XA COMMIT ' . self::XA)],
             $this->store, static function (Transaction $tx): void {
                 self::assertTrue($tx->isCommitted());
                 self::assertSame(['id' => 8], $tx->getEvents()[0]->getAfter());
@@ -171,7 +171,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
     {
         $events = [$this->query('BEGIN'), ...$this->insert('t', 7),
             $this->query('FLUSH STATUS'), $this->query('COMMIT')];
-        $this->session->run($this->initial, $events, $this->store, function (Transaction $tx): void {
+        $this->session->subscribe($this->initial, $events, $this->store, function (Transaction $tx): void {
             self::assertSame([$this->initial->position], $this->writes());
             self::assertSame($this->position, $tx->getEndPosition());
             self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
@@ -187,7 +187,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
             $this->query('CREATE OR REPLACE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW v AS SELECT * FROM t'),
             $this->query('BEGIN'), ...$this->insert('t', 9), $this->query('COMMIT')];
         $seen = [];
-        $this->session->run($this->initial, $events, $this->store, static function (Transaction $tx) use (&$seen): void {
+        $this->session->subscribe($this->initial, $events, $this->store, static function (Transaction $tx) use (&$seen): void {
             $seen[] = $tx->getEvents()[0]->getAfter();
         });
         self::assertSame([['id' => 9]], $seen);

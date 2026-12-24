@@ -22,6 +22,23 @@ use RuntimeException;
 
 final class SubscriptionSessionTest extends SubscriptionTestCase
 {
+    public function testFailureDoesNotConfirmFirstGroupOrNotifyRetry(): void
+    {
+        $progress = 0;
+        try {
+            $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store,
+                static fn() => throw new RuntimeException('交付失败'),
+                onFirstGroup: static function () use (&$progress): void {
+                    ++$progress;
+                });
+            self::fail('必须传递回调异常');
+        } catch (RuntimeException $e) {
+            self::assertSame('交付失败', $e->getMessage());
+        }
+        self::assertSame(0, $progress);
+        self::assertEquals($this->initial, $this->store->load());
+    }
+
     private function trackSchemaWrites(): PDO
     {
         $db = new PDO('sqlite:' . $this->store->path);
@@ -35,7 +52,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
 
     public function testLargeRowTransactionOnlyWritesPosition(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')],
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $db = $this->trackSchemaWrites();
         $start = $this->store->load();
@@ -44,7 +61,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
             $rows .= pack('CV', 0, $id);
         }
         $calls = 0;
-        (new SubscriptionSession())->run($start, [
+        (new SubscriptionSession())->subscribe($start, [
             $this->query('BEGIN'),
             $this->nextEvent(EventType::TABLE_MAP, pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x01\x03\x00\x00"),
             $this->nextEvent(EventType::WRITE_ROWS, $rows),
@@ -87,7 +104,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
             }
         };
         try {
-            $this->session->run($this->initial, $events, $this->store, $accept);
+            $this->session->subscribe($this->initial, $events, $this->store, $accept);
             self::fail('混合事务必须整体重试');
         } catch (RuntimeException $error) {
             self::assertSame('下游失败', $error->getMessage());
@@ -95,7 +112,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         $this->store->close();
         self::assertEquals($this->initial, $this->store->load());
         self::assertSame([], $this->writes());
-        (new SubscriptionSession())->run($this->store->load(), $events, $this->store, $accept);
+        (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store, $accept);
         self::assertSame(2, $calls);
         self::assertSame([$this->position], $this->writes());
         self::assertSame(['INSERT'], $db->query('SELECT op FROM schema_writes')->fetchAll(PDO::FETCH_COLUMN));
@@ -104,7 +121,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
 
     public function testStrictModeChecksLiveAndRestoredXaImages(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT, v INT)')],
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT, v INT)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $before = $this->store->load();
         $xa = "X'00ff',X'01',1";
@@ -120,7 +137,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         foreach ([$prepare, $commit] as $i => $segment) {
             $start = $this->store->load();
             try {
-                (new SubscriptionSession())->run($start, $segment, $this->store, $noDelivery);
+                (new SubscriptionSession())->subscribe($start, $segment, $this->store, $noDelivery);
                 self::fail('严格模式必须拒绝不完整镜像');
             } catch (BinlogException $error) {
                 self::assertStringContainsString('test.t 行镜像不完整', $error->getMessage());
@@ -128,11 +145,11 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
             self::assertEquals($start, $this->store->load());
             self::assertCount($i, $this->store->pendingXa());
             if ($i === 0) {
-                (new SubscriptionSession(true))->run($before, $prepare, $this->store, $noDelivery);
+                (new SubscriptionSession(true))->subscribe($before, $prepare, $this->store, $noDelivery);
                 $this->store->close();
             }
         }
-        (new SubscriptionSession(true))->run($this->store->load(), $commit, $this->store,
+        (new SubscriptionSession(true))->subscribe($this->store->load(), $commit, $this->store,
             static function (Transaction $tx) use ($xa): void {
                 self::assertSame($xa, $tx->getXaId());
                 self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
@@ -144,7 +161,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
     /** S160。停机期间正常记录的同类型列重排必须在两条行事件之间生效。 */
     public function testResumeUsesTheColumnOrderAtEachLoggedChange(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT, a INT, b INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT, a INT, b INT)')], $this->store, null);
         $this->store->close();
         $insert = function (int $id, int $first, int $second): array {
             $map = pack('Vvv', 1, 0, 1) . "\x04test\0\x01t\0\x03\x03\x03\x03\x00\x07";
@@ -154,7 +171,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         };
         $events = [...$insert(1, 10, 20), $this->query('ALTER TABLE t MODIFY b INT AFTER id'), ...$insert(2, 30, 40)];
         $rows = [];
-        (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
+        (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store,
             static function (Transaction $tx) use (&$rows): void {
                 $rows[] = $tx->isDdl() ? 'ALTER' : $tx->getEvents()[0]->getAfter();
             });
@@ -164,7 +181,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
 
     public function testWrongByteOrderCannotAcknowledgeAndCorrectMapCanRetry(): void
     {
-        $this->session->run($this->initial, [$this->query(
+        $this->session->subscribe($this->initial, [$this->query(
             'CREATE TABLE t (e ENUM(X\'00E9\') CHARACTER SET utf16)')], $this->store,
             static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $before = $this->store->load();
@@ -177,7 +194,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
                 $this->nextEvent(EventType::WRITE_ROWS, $row), $this->query('COMMIT')];
         };
         try {
-            (new SubscriptionSession())->run($before, $events("\xe9\x00"), $this->store,
+            (new SubscriptionSession())->subscribe($before, $events("\xe9\x00"), $this->store,
                 static fn() => self::fail('成员字节序错误时不能交付'));
             self::fail('应在 TABLE_MAP 处拒绝错误的成员定义');
         } catch (BinlogException $error) {
@@ -185,7 +202,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         }
         self::assertEquals($before, $this->store->load());
         $seen = [];
-        (new SubscriptionSession())->run($this->store->load(), $events("\x00\xe9"), $this->store,
+        (new SubscriptionSession())->subscribe($this->store->load(), $events("\x00\xe9"), $this->store,
             static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->getEvents()[0]->getAfter();
             });
@@ -195,7 +212,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
 
     public function testReplayReusesTablesButIsolatesUnconfirmedDdl(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')],
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $snapshot = $this->store->loadSnapshot();
         $original = $snapshot->repository()->getTable('test', 't');
@@ -205,7 +222,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         foreach ([true, false] as $fail) {
             $session = new SubscriptionSession();
             try {
-                $session->run($snapshot, $events, $this->store,
+                $session->subscribe($snapshot, $events, $this->store,
                     static function (Transaction $tx) use ($original, $fail, $failure, $session, &$seen): bool {
                         $change = $tx->getEvents()[0]->getSchemaChanges()[0];
                         self::assertSame($original, $change->beforeSchema);
@@ -230,7 +247,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
     public function testPositionUpdateSurvivesDdlFailureAndReopen(): void
     {
         $run = function (array $events): void {
-            (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
+            (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store,
                 static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         };
         $run([$this->query()]);
@@ -366,7 +383,7 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
     public function testCallbackAndDdlAbsorbPriorEmptyTransactionsAtomically(): void
     {
         $events = [$this->query(), $this->query(), $this->query('CREATE TABLE t (id INT)')];
-        $this->session->run($this->initial, $events, $this->store, function (Transaction $tx): void {
+        $this->session->subscribe($this->initial, $events, $this->store, function (Transaction $tx): void {
             self::assertSame([], $this->writes());
             self::assertTrue($tx->isDdl());
             $this->session->stop();

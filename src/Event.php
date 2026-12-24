@@ -100,18 +100,21 @@ final class Event
             || ($this->after !== null && !$this->isAfterImageComplete());
     }
 
-    /** UPDATE 后镜像独有的字段也列入变更，缺失旧值时无法判断是否等值写入。 */
+    /**
+     * UPDATE 后镜像独有的字段也列入变更，缺失旧值时无法判断是否等值写入。
+     * @return list<string> 数字列名作为数组键时会转成整数，返回列名时还原。
+     */
     public function getChangedColumns(): array
     {
         if ($this->type !== EventType::UPDATE) {
-            return array_keys($this->after ?? $this->before ?? []);
+            return array_map('strval', array_keys($this->after ?? $this->before ?? []));
         }
         $changed = [];
         foreach ($this->after as $name => $value) {
             if (!array_key_exists($name, $this->before) || $value !== $this->before[$name]
                 // PHP 严格比较认为两个浮点零相等，日志镜像仍保留符号位。
                 || ($value === 0.0 && fdiv(1.0, $value) !== fdiv(1.0, $this->before[$name]))) {
-                $changed[] = $name;
+                $changed[] = (string) $name;
             }
         }
         return $changed;

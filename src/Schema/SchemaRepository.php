@@ -86,15 +86,18 @@ final class SchemaRepository
      * @param int|null $serverVersion 事件源版本号，如 80413。遇到版本条件时必须提供。
      * @param string $sqlMode 事件发生时的会话 SQL_MODE，逗号分隔。
      */
-    public function apply(string $database, string $sql, ?int $serverVersion = null, string $sqlMode = ''): void
-    {
-        $this->applyStatement($database, DdlParser::parse($sql, $serverVersion, $sqlMode));
+    public function apply(
+        string $database, string $sql, ?int $serverVersion = null, string $sqlMode = '',
+        DdlDefaults $defaults = new DdlDefaults(),
+    ): void {
+        $this->applyStatement($database, DdlParser::parse($sql, $serverVersion, $sqlMode), $defaults);
     }
 
     /** @return list<SchemaChange> 整条语句成功后按执行顺序发布。 */
-    public function applyStatement(string $database, DdlStatementInterface $statement): array
-    {
-        $applier = new SchemaApplier(new SchemaContext($database, $this->lowerCaseTableNames));
+    public function applyStatement(
+        string $database, DdlStatementInterface $statement, DdlDefaults $defaults = new DdlDefaults(),
+    ): array {
+        $applier = new SchemaApplier(new SchemaContext($database, $this->lowerCaseTableNames), $defaults);
         [$this->tables, $this->collations, $changes] = $applier->apply($statement, $this->tables, $this->collations);
         return $changes;
     }

@@ -21,11 +21,11 @@ final class ColumnAttributes
     ) {
     }
 
-    public function withFlags(?bool $invisible, ?bool $generatedDefault): self
+    public function withFlags(?bool $invisible, ?bool $generatedDefault, ?string $onUpdate = null): self
     {
         return new self(
             $this->generated, $this->expression, $this->expressionNormalized,
-            $generatedDefault ?? $this->defaultGenerated, $this->onUpdate,
+            $generatedDefault ?? $this->defaultGenerated, $onUpdate ?? $this->onUpdate,
             $this->autoIncrement, $this->notSecondary, $invisible ?? $this->invisible,
         );
     }

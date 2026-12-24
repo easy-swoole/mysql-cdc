@@ -28,7 +28,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')], $this->store, null);
         $this->start = $this->store->load();
     }
 
@@ -46,7 +46,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         array_push($rows, ...$this->row(2));
         $second = $this->position;
         $states = [];
-        $session->run($this->start, [...$rows, ...$this->row(3)], $this->store,
+        $session->subscribe($this->start, [...$rows, ...$this->row(3)], $this->store,
             static function () use (&$states, $monitor): void {
                 $states[] = $monitor->snapshot();
             });
@@ -72,7 +72,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             ...$this->row(4, 'ROLLBACK'),
         ];
         $seen = [];
-        $session->run($this->start, $input, $this->store, static function () use ($monitor, &$seen): void {
+        $session->subscribe($this->start, $input, $this->store, static function () use ($monitor, &$seen): void {
             $seen[] = $monitor->snapshot();
         });
         $seen[] = $monitor->snapshot();
@@ -91,7 +91,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $monitor = new SubscriptionMonitor();
         $session = new SubscriptionSession(batchSize: 3, intervalMs: 60000, monitor: $monitor);
         $snapshots = [];
-        $session->run($this->start, [...$this->row(1), ...$this->row(2)], $this->store,
+        $session->subscribe($this->start, [...$this->row(1), ...$this->row(2)], $this->store,
             static function () use ($monitor, &$snapshots): void {
                 $snapshots[] = $monitor->snapshot();
             });
@@ -119,7 +119,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             $db->exec("CREATE TRIGGER reject BEFORE UPDATE ON cdc_checkpoint BEGIN SELECT RAISE(ABORT,'stop'); END");
         }
         try {
-            $session->run($this->start, $this->row(1), $this->store, static function () use ($error, $failCommit): void {
+            $session->subscribe($this->start, $this->row(1), $this->store, static function () use ($error, $failCommit): void {
                 if (!$failCommit) {
                     throw $error;
                 }
@@ -146,7 +146,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
     {
         $positions = [$this->start->position];
         $session = new SubscriptionSession();
-        $session->run($this->start, [...$this->row(1), ...$this->row(2), ...$this->row(3)], $this->store,
+        $session->subscribe($this->start, [...$this->row(1), ...$this->row(2), ...$this->row(3)], $this->store,
             function (Transaction $tx) use (&$positions): bool {
                 self::assertSame(end($positions), $this->store->load()->position);
                 $positions[] = $tx->getEndPosition();
@@ -169,7 +169,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         }
         $seen = [];
         $previous = null;
-        (new SubscriptionSession(batchSize: 3, intervalMs: 60000))->run($this->start, $events, $this->store,
+        (new SubscriptionSession(batchSize: 3, intervalMs: 60000))->subscribe($this->start, $events, $this->store,
             function (Transaction $tx) use (&$seen, &$previous): bool {
                 self::assertNull($previous?->get());
                 $previous = WeakReference::create($tx->getEvents()[0]);
@@ -198,7 +198,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             $session->stop();
             yield $this->query('ROLLBACK');
         })();
-        $session->run($this->start, $stream, $this->store, static fn() => true);
+        $session->subscribe($this->start, $stream, $this->store, static fn() => true);
         self::assertSame([$this->start->position, $end], $this->writes());
     }
 
@@ -213,7 +213,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             self::fail('stop 后不能预读下一笔');
         })();
         try {
-            $session->run($this->start, $stream, $this->store, function (Transaction $tx) use ($session, $fail): void {
+            $session->subscribe($this->start, $stream, $this->store, function (Transaction $tx) use ($session, $fail): void {
                 if ($tx->getEvents()[0]->getAfter()['id'] === 2) {
                     $session->stop();
                     if ($fail) {
@@ -240,7 +240,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             $session->stop();
             yield self::event(EventType::HEARTBEAT, self::FILE, 800);
         })();
-        $session->run($this->start, $stream, $this->store, static fn() => true);
+        $session->subscribe($this->start, $stream, $this->store, static fn() => true);
         self::assertSame([$this->start->position, $end], $this->writes());
     }
 
@@ -257,7 +257,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             }
         };
         try {
-            (new SubscriptionSession(batchSize: 3))->run($this->start, [...$events, ...$tail], $this->store, $record);
+            (new SubscriptionSession(batchSize: 3))->subscribe($this->start, [...$events, ...$tail], $this->store, $record);
             self::fail();
         } catch (RuntimeException $error) {
             self::assertSame('中断', $error->getMessage());
@@ -265,7 +265,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $this->store->close();
         $saved = $this->store->load();
         self::assertSame($third, $saved->position);
-        (new SubscriptionSession(batchSize: 3))->run($saved, $tail, $this->store, $record);
+        (new SubscriptionSession(batchSize: 3))->subscribe($saved, $tail, $this->store, $record);
         self::assertSame([1, 2, 3, 4, 5, 4, 5], $seen);
         self::assertSame($this->position, $this->store->load()->position);
         self::assertSame([$this->start->position, $third, $this->position], $this->writes());
@@ -283,7 +283,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             $seen[] = $tx->getEvents()[0]->getAfter()['id'];
         };
         try {
-            (new SubscriptionSession(batchSize: 3))->run($this->start, $events, $this->store, $accept);
+            (new SubscriptionSession(batchSize: 3))->subscribe($this->start, $events, $this->store, $accept);
             self::fail();
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
@@ -291,7 +291,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         self::assertSame([1, 2, 3], $seen);
         self::assertEquals($this->start, $this->store->load());
         $db->exec('DROP TRIGGER reject');
-        (new SubscriptionSession(batchSize: 3))->run($this->store->load(), $events, $this->store, $accept);
+        (new SubscriptionSession(batchSize: 3))->subscribe($this->store->load(), $events, $this->store, $accept);
         self::assertSame([1, 2, 3, 1, 2, 3, 4], $seen);
         self::assertSame([$this->start->position, $third, $this->position], $this->writes());
     }
@@ -329,7 +329,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
                 throw new RuntimeException('中断');
             })();
             try {
-                (new SubscriptionSession(batchSize: 100))->run($this->start, $stream, $this->store, $accept);
+                (new SubscriptionSession(batchSize: 100))->subscribe($this->start, $stream, $this->store, $accept);
                 self::fail();
             } catch (RuntimeException $e) {
                 self::assertSame('中断', $e->getMessage());
@@ -340,7 +340,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             self::assertSame(['amount' => 106], array_pop($rows));
             $events = [];
         }
-        (new SubscriptionSession(batchSize: 100))->run($this->store->load(), [...$events, ...$tail], $this->store, $accept);
+        (new SubscriptionSession(batchSize: 100))->subscribe($this->store->load(), [...$events, ...$tail], $this->store, $accept);
         self::assertSame([['id' => 101], ['id' => 102], ['id' => 104], ['amount' => 106],
             ['id' => 103], ['amount' => 108]], $rows);
         self::assertSame([$this->start->position, $p103, $p105, $p107, $this->position], $this->writes());
@@ -362,7 +362,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $events[] = $this->query('XA ROLLBACK ' . self::XA);
         $callbacks = [];
         try {
-            (new SubscriptionSession(batchSize: 10))->run($this->start, $events, $this->store,
+            (new SubscriptionSession(batchSize: 10))->subscribe($this->start, $events, $this->store,
                 static function (Transaction $tx) use (&$callbacks): void {
                     $callbacks[] = $tx->getStatus()->name;
                 }, static fn() => $decision === 'throw' ? throw new RuntimeException('拒绝') : $decision === 'skip');
@@ -401,7 +401,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             yield $set;
             self::assertSame([$this->start->position, $end, 157], $this->writes());
         })();
-        (new SubscriptionSession(batchSize: 10, intervalMs: 20))->run($this->start, $stream, $this->store, null);
+        (new SubscriptionSession(batchSize: 10, intervalMs: 20))->subscribe($this->start, $stream, $this->store, null);
         self::assertSame('log.2', $this->store->load()->file);
     }
 
@@ -424,7 +424,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             yield $this->nextEvent(EventType::ANONYMOUS_GTID, str_repeat("\0", 25));
             yield from $this->row(3);
         })();
-        (new SubscriptionSession(batchSize: 2))->run($this->start, $stream, $this->store, null);
+        (new SubscriptionSession(batchSize: 2))->subscribe($this->start, $stream, $this->store, null);
         self::assertNull($this->store->load()->lastGtid);
     }
 
@@ -441,7 +441,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         ];
         foreach ($groups as $number => $make) {
             $gtid = $this->gtid($number);
-            $this->session->run($this->store->load(), [$gtid, ...$make()], $this->store, null,
+            $this->session->subscribe($this->store->load(), [$gtid, ...$make()], $this->store, null,
                 static fn() => $number === 103);
             $saved = $this->store->load();
             self::assertSame($gtid->data->identifier(), $saved->lastGtid);
@@ -455,12 +455,12 @@ final class CheckpointBatchTest extends SubscriptionTestCase
 
     public function testFailedSqliteWritePreservesGtidAndPosition(): void
     {
-        $this->session->run($this->start, [$this->gtid(1), ...$this->row(1)], $this->store, null);
+        $this->session->subscribe($this->start, [$this->gtid(1), ...$this->row(1)], $this->store, null);
         $before = $this->store->load();
         $db = new PDO('sqlite:' . $this->store->path);
         $db->exec("CREATE TRIGGER reject AFTER UPDATE ON cdc_checkpoint BEGIN SELECT RAISE(ABORT,'fail'); END");
         try {
-            $this->session->run($before, [$this->gtid(2), ...$this->row(2)], $this->store, null);
+            $this->session->subscribe($before, [$this->gtid(2), ...$this->row(2)], $this->store, null);
             self::fail();
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
@@ -488,7 +488,7 @@ final class CheckpointBatchTest extends SubscriptionTestCase
             yield from $this->row(2);
             self::assertSame([$this->start->position, 157], $this->writes());
         })();
-        (new SubscriptionSession(batchSize: 2))->run($this->start, $stream, $this->store, static fn() => true);
+        (new SubscriptionSession(batchSize: 2))->subscribe($this->start, $stream, $this->store, static fn() => true);
         self::assertSame([$this->start->position, 157, $this->position], $this->writes());
     }
 }

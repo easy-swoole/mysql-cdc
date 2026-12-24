@@ -23,7 +23,7 @@ final class ColumnParser
         $normalized = true;
         $nullable = $serial ? false : null;
         $unique = $auto = $serial;
-        $notSecondary = $primary = $binary = $invisible = $generatedDefault = false;
+        $notSecondary = $primary = $binary = $invisible = $generatedDefault = $hasDefault = false;
         $charset = $national ? 'utf8mb3' : null;
         $collation = $update = null;
         while ($s->peek() !== null && $s->peek() !== ',' && !$s->isWord('FIRST', 'AFTER')) {
@@ -89,6 +89,7 @@ final class ColumnParser
             } elseif ($s->take('CHECK')) {
                 IndexParser::check($s);
             } elseif ($s->take('DEFAULT')) {
+                $hasDefault = true;
                 $generatedDefault = self::defaultValue($s);
             } elseif ($s->take('ON')) {
                 $s->expect('UPDATE');
@@ -110,7 +111,7 @@ final class ColumnParser
             $generated, $expression, $normalized, $generatedDefault, $update, $auto, $notSecondary, $invisible,
         );
         return new ColumnDefinition(
-            $name, $type, $nullable, $charset, $collation, $binary, $primary, $unique, $attributes, $first, $after,
+            $name, $type, $nullable, $charset, $collation, $binary, $primary, $unique, $attributes, $first, $after, $hasDefault,
         );
     }
 

@@ -154,8 +154,8 @@ final class SubscriptionRunner
             } else {
                 $events = $this->retry->watch($connection->events($durable, $id, $heartbeat));
             }
-            $this->session->run($snapshot, $events, $this->store, $this->options->onTransaction,
-                $this->options->onMissingXa, $durable, $start->address, onFirstGroup: $onFirstGroup);
+            $this->session->subscribe($snapshot, $events, $this->store, $this->options->onTransaction,
+                $this->options->onMissingXa, $start, $onFirstGroup);
         } finally {
             $connection->close();
         }

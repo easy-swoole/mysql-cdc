@@ -749,6 +749,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S270 至 S279](#ddl-default-cases) | [语句默认值与消费入口验证](#ddl-default-results) | [结构构建与校验分层](design.md#ddl-defaults) |
 | [S260 至 S269](#handoff-payload) | [换源与压缩事务验证](#handoff-results) | [换源和载荷边界设计](design.md#handoff-payload) |
 | [S248 至 S259](#lifecycle-cases) | [单元与本地样本](#lifecycle-results)覆盖物理边界、资源释放、语句共享与交付 | [生命周期设计](design.md#lifecycle) |
 | [S236 至 S247](#extended-cases) | [单元与双版本实测](#extended-results) | [过滤、定位、事务压缩、JSON 与兼容性](design.md#extended-design) |
@@ -2162,9 +2163,45 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | S268 数组差异 | 对 [1,2] 分别 INSERT 7 到 `$[last-5]` 和 `$[5]` 得 [7,1,2] 和 [1,2,7]。两处 REPLACE、REMOVE 及非法 `$[-1]` 均拒绝 |
 | S269 复制变量 | 8.0.25 使用 log_slave_updates 和 master 前缀，8.0.26、8.4 使用 log_replica_updates 和 source 前缀。实际连接的 UUID、校验算法和心跳周期保持原有约束 |
 
+<a id="ddl-default-cases"></a>
+
+### DDL 默认值、消费入口和物理格式 · S270 至 S279
+
+同一位置首次采集和逐条回放应得到一致的列序、可空性、排序规则及 EXTRA。独立调用 `SchemaRepository::apply()` 可按语句传入 `defaults: new DdlDefaults('utf8mb4_general_ci', false)`。省略时使用 utf8mb4_0900_ai_ci 和显式时间戳规则。订阅从各自的 QUERY 取值，结果随结构和位点一起确认。
+
+| 场景 | 输入和验收 |
+|---|---|
+| S270 会话隔离 | 库为 utf8mb4_bin。两个连接交替以默认值 utf8mb4_general_ci、utf8mb4_0900_ai_ci 执行建表和字符集转换，显式 CHARSET=utf8mb4 时分别采用当前会话规则。省略字符集继承库，显式 COLLATE 优先，latin1 不受影响 |
+| S271 列和转换 | 表为 utf8mb4_bin。直接添加 VARCHAR 继承 bin，显式 CHARACTER SET utf8mb4 采用会话规则。CONVERT TO CHARACTER SET utf8mb4 同步转换表和字符列。文本主键的正反向 WHERE 使用当时的 COLLATE |
+| S272 时间戳 | 关闭 explicit_defaults_for_timestamp 后建表，首列 TIMESTAMP(3) 省略属性时不可空，EXTRA 含 DEFAULT_GENERATED 和 on update CURRENT_TIMESTAMP(3)。第二个 TIMESTAMP 不自动更新。首列显式 NULL、常量 DEFAULT 或仅指定 DEFAULT CURRENT_TIMESTAMP 时，第二列仍不提升。开启时普通 TIMESTAMP 默认可空 |
+| S273 改表 | 分别用 ADD FIRST、CHANGE AFTER、MODIFY 重排或重定义 TIMESTAMP。按最终顺序判断首个时间戳。只移动其他列、删除前列或改变其他列时保留原列已解析属性，不因会话切换重算旧列 |
+| S274 断点与 SQL | DDL 落盘后重开 SQLite，和独立采集对比。源端更新 n 并保持 ts 原值，正向和逆向 UPDATE 均应包含 ts = ts，实际执行后核对 n、ts 和命中行数 |
+| S275 数字列名 | 列名为字符串 0、1。INSERT 和 DELETE 依序返回 ['0','1']，仅改变第二列的 UPDATE 及逆向事件返回 ['1']。严格比较类型，行数组保持 PHP 原生键 |
+| S276 订阅入口 | 换源首组回调异常保留原断点，成功后才报告首组完成。停止、批量确认和缺失 XA 沿用 S260 至 S262 的判定 |
+| S277 跳转入口 | 从 C 扫描 DDL、普通写入、XA PREPARE 至目标前 B，只更新工作库，不执行业务回调。成功发布 B，失败保留 C。缺失分支仍由 onMissingXa 决策 |
+| S278 XID 事件体 | 去除事件头和校验尾后长度 8 通过，7、9、0 均拒绝。覆盖四种模式、CRC32 和原样载荷内部事件，不要求纯物理扫描解压载荷 |
+| S279 QUERY 组尾 | SCHEMA 已解码的 BEGIN 不能在声明组尾或采集终点结束。BEGIN 后接合法 XID 通过，独立 DDL 仍按范围判断。GTID 定位只看物理组和长度，FULL 由组装器确认 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="ddl-default-results"></a>
+
+### 语句默认值与消费入口验证
+
+以 e24066c 为修改基线。PHP 8.5.11、PHPUnit 10.5.67，未加载 ext-zstd 时单元测试 3,070 项、17,943 个断言通过。临时加载 ext-zstd 0.19.1，使用 gh-ost 1.1.11 和 pt-online-schema-change 3.7.2，在两套隔离 Docker 主从环境执行默认套件，均无跳过。
+
+| MySQL | 单元、集成和兼容性测试总数 | 断言 | 结果 |
+|---|---:|---:|---|
+| 8.0.46 | 4,765 | 67,576 | 全部通过 |
+| 8.4.13 | 4,765 | 67,579 | 全部通过 |
+
+另跑[双版本断线与重启恢复](tests/Docker/RecoveryTest.php)共 4 项、206 个断言，以及[本地十万行回放](tests/Workload/RowStreamTest.php)共 4 项、26 个断言，均通过。十万笔独立事务逐笔确认与每千笔确认，SQLite 位点分别更新 100,000 和 100 次，最终位点一致。
+
+- S270 至 S274。[独立结构回放](tests/Unit/Schema/SchemaRepositoryTest.php)区分未写 DEFAULT、常量和表达式。[双连接实测](tests/Integration/SubscribeTest.php)用两个会话轮流执行 8 条建表和改表语句，每次确认后重读 SQLite，与同一位点的 syncSchema() 采集结果比较列和排序规则。另从 DDL 断点重新订阅，逆向、正向各更新一行，时间戳保持 2020-01-02 03:04:05.123。
+- S275 至 S277。[数字列名](tests/Unit/SqlTest.php)核对正反向 DML 的严格类型。[换源](tests/Integration/GtidFailoverTest.php)覆盖待决 XA 和首次回调异常，[位置跳转](tests/Integration/HistoryTest.php)验证工作库演进与恢复。
+- S278、S279。[事件格式](tests/Unit/EventTest.php)覆盖四种解码模式和两种校验设置。[内部事件](tests/Unit/TransactionPayloadTest.php)拒绝空 XID。[物理定位与结构扫描](tests/Unit/BinlogScannerTest.php)使用同一组事件验证两种模式的职责边界。
 
 <a id="handoff-results"></a>
 

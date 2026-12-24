@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Schema\Builder;
 
 use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
+use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterDatabase;
@@ -24,8 +25,10 @@ use EasySwoole\MysqlCdc\SchemaChange;
 /** 一次只演进一条语句，库表映射按值传入，只有成功返回才会发布。 */
 final class SchemaApplier
 {
-    public function __construct(private readonly SchemaContext $context)
-    {
+    public function __construct(
+        private readonly SchemaContext $context,
+        private readonly DdlDefaults $defaults = new DdlDefaults(),
+    ) {
     }
 
     /**
@@ -70,7 +73,7 @@ final class SchemaApplier
                 $tables[$db][$name] = $this->lookup($tables, $this->name($statement->like));
             } else {
                 $default = $this->collation($statement->options, $collations[$db] ?? $context->defaultCollation);
-                $editor = new TableEditor($default, engine: $statement->options->engine);
+                $editor = new TableEditor($default, $this->defaults, engine: $statement->options->engine);
                 $tables[$db][$name] = $editor->build($statement->operations);
             }
             $changes[] = new SchemaChange($before ? $db : null, $before ? $name : null, $before,
@@ -82,7 +85,7 @@ final class SchemaApplier
             }
             $source = $this->lookup($tables, [$db, $name]);
             if ($statement->operations) {
-                $editor = new TableEditor($collations[$db] ?? $context->defaultCollation, $source);
+                $editor = new TableEditor($collations[$db] ?? $context->defaultCollation, $this->defaults, $source);
                 $tables[$db][$name] = $editor->build($statement->operations);
             }
             $target = $statement->renameTarget();
@@ -125,7 +128,7 @@ final class SchemaApplier
 
     private function collation(CharsetOption $options, string $default): string
     {
-        return Charset::collation($options->charset, $options->collation, $default);
+        return Charset::collation($options->charset, $options->collation, $default, $this->defaults);
     }
 
     private function name(TableName $table): array

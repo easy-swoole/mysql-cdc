@@ -353,6 +353,27 @@ final class BinlogScannerTest extends SubscriptionTestCase
         (new DdlScope(new SchemaContext('test')))->affectsStructure($this->query($sql)->data, 80413);
     }
 
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testSchemaRejectsBeginAtDeclaredEndOrSnapshot(bool $declared): void
+    {
+        $body = pack('VVCvv', 1, 0, 4, 0, 0) . "test\0BEGIN";
+        $events = $this->group(EventType::QUERY, $body);
+        $end = $this->position;
+        if ($declared) {
+            // GTID 定位只看物理边界，同一输入在结构验证时才判断 QUERY。
+            self::assertSame($end, $this->locate($events, $end)->end);
+        } else {
+            $this->position = $this->initial->position;
+            $events = [$this->query('BEGIN')];
+            $end = $this->position;
+        }
+        $events[] = $this->nextEvent(EventType::XID, pack('P', 1));
+        $this->expectException(BootstrapException::class);
+        $this->expectExceptionMessage('BEGIN');
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $declared ? $this->position : $end, $events);
+    }
+
     public function testForeignDdlAllowedOnlyBeforeSnapshotWindow(): void
     {
         $ddl = $this->query('ALTER TABLE other.t ADD n INT');
@@ -365,9 +386,10 @@ final class BinlogScannerTest extends SubscriptionTestCase
     {
         $xa = $this->query("XA COMMIT X'61',X'',1");
         $begin = $this->query('BEGIN');
-        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $xa->nextPosition, [$xa, $begin]);
+        $xid = $this->nextEvent(EventType::XID, pack('P', 1));
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $xa->nextPosition, [$xa, $begin, $xid]);
         $this->expectException(BootstrapException::class);
-        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $this->initial->position, [$xa, $begin]);
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $this->initial->position, [$xa, $begin, $xid]);
     }
 
     public function testUnknownQueryHasSourcePositionAndCause(): void

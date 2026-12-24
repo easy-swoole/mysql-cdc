@@ -17,6 +17,20 @@ use PHPUnit\Framework\Attributes\TestWith;
 
 final class SqlTest extends SubscriptionTestCase
 {
+    public function testNumericColumnNamesStayStringsInBothDirections(): void
+    {
+        $columns = '`0` INT PRIMARY KEY, `1` INT';
+        $insert = $this->row($columns, null, [3, 4]);
+        $update = $this->row($columns, [3, 4], [3, 5]);
+        [$back, $delete] = $this->tx($insert, $update)->toBackEvents();
+        self::assertSame(['0', '1'], $insert->getSchema()->getColumnNames());
+        self::assertSame(['0', '1'], $insert->getChangedColumns());
+        self::assertSame(['0', '1'], $delete->getChangedColumns());
+        self::assertSame(['1'], $update->getChangedColumns());
+        self::assertSame(['1'], $back->getChangedColumns());
+        self::assertSame([4, 3], $back->toSql()->parameters);
+    }
+
     private function row(string $columns, ?array $before, ?array $after): Event
     {
         $schema = new SchemaRepository();
@@ -92,7 +106,7 @@ final class SqlTest extends SubscriptionTestCase
     public function testMultiTableDdlOrder(): void
     {
         $operations = [];
-        $this->session->run($this->initial, [
+        $this->session->subscribe($this->initial, [
             $this->query('CREATE TABLE a (id INT)'), $this->query('CREATE TABLE c (id INT)'),
             $this->query('RENAME TABLE a TO b, c TO d'), $this->query('DROP TABLE b,d'),
         ], $this->store, static function (Transaction $tx) use (&$operations): void {
@@ -172,7 +186,7 @@ final class SqlTest extends SubscriptionTestCase
     public function testDdlOperations(string $clause, string $type): void
     {
         $events = [$this->query('CREATE TABLE t(a INT)'), $this->query('ALTER TABLE t ' . $clause)];
-        $this->session->run($this->initial, $events, $this->store, static function ($tx) use (&$last): void {
+        $this->session->subscribe($this->initial, $events, $this->store, static function ($tx) use (&$last): void {
             $last = $tx;
         });
         $event = $last->getEvents()[0];

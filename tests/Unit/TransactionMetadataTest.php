@@ -116,14 +116,14 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         $events = [$this->query('CREATE TABLE t (id INT)'), $this->header(200, 100),
             $this->query("XA START {$xid}"), ...$this->insert('t', 7), $this->query("XA END {$xid}"),
             $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
-        $this->session->run($this->initial, $events, $this->store, null);
+        $this->session->subscribe($this->initial, $events, $this->store, null);
         $start = $this->store->load();
         $body = "\0" . str_repeat("\xbb", 16) . pack('PCPP', 9, 2, 8, 10)
             . substr(pack('P', (1 << 55) | 400), 0, 7) . substr(pack('P', 300), 0, 7) . "\xfc\x00\x02";
         $header = $this->nextEvent(EventType::GTID, $body);
         $end = $this->query("XA COMMIT {$xid}");
         $seen = [];
-        $this->session->run($start, [$header, $end], $this->store,
+        $this->session->subscribe($start, [$header, $end], $this->store,
             static function (Transaction $tx) use (&$seen) { $seen[] = $tx; });
         self::assertCount(1, $seen);
         $tx = $seen[0];

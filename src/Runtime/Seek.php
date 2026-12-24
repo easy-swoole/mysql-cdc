@@ -20,7 +20,7 @@ final class Seek
     public static function run(
         Config $config, CheckpointStore $store, SubscriptionLock $lock, GtidIdentifier|BinlogPosition $at, ?callable $onMissingXa,
     ): Checkpoint {
-        $session = SubscriptionSession::fromConfig($config, mode: ConsumptionMode::SEEK);
+        $session = SubscriptionSession::fromConfig($config);
         $start = Bootstrap::initialize($config, $store, StartupMode::RESUME);
         $session->history->rememberFiles($start->files);
         $snapshot = $start->snapshot;
@@ -41,7 +41,7 @@ final class Seek
         try {
             $stage->stage($store->path);
             $events = $scanner->range($old, $target->file, $target->limit, DecodeMode::FULL, $target->start);
-            $tracker = $session->run($snapshot, $events, $stage, null, $onMissingXa, target: $target);
+            $tracker = $session->seek($snapshot, $events, $stage, $onMissingXa, $target);
             // FORMAT_DESCRIPTION 和 PREVIOUS_GTIDS 也占用物理位置，最后一笔事务不一定紧邻目标。
             $progress = $tracker->freeze($target->file, $target->start);
             $next = $stage->stagedCheckpoint($old, $progress);

@@ -88,7 +88,7 @@ abstract class SubscriptionTestCase extends TestCase
 
     protected function consume(iterable $events): void
     {
-        $this->session->run($this->initial, $events, $this->store, static function (): void {
+        $this->session->subscribe($this->initial, $events, $this->store, static function (): void {
             self::fail('空事务、心跳和轮转不能交付');
         });
     }

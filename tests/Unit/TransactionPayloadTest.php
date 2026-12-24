@@ -14,7 +14,6 @@ use EasySwoole\MysqlCdc\Binlog\ZstdFrame;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
-use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -37,6 +36,16 @@ final class TransactionPayloadTest extends SubscriptionTestCase
     private function plain(): string
     {
         return $this->query('BEGIN')->raw . self::event(EventType::XID, pack('P', 1), 0)->raw;
+    }
+
+    public function testSchemaWindowRejectsEmptyInnerXid(): void
+    {
+        $body = $this->query('BEGIN')->raw . pack('VCVVVv', 1, EventType::XID->value, 1, 19, 0, 0);
+        $this->position = $this->initial->position;
+        $group = $this->group($body);
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('XID 事件长度无效');
+        SchemaVerifier::verifySchema($this->initial, [], self::FILE, $this->initial->position, $group);
     }
 
     public function testOuterPositionIsTheOnlyCommitBoundary(): void
@@ -215,10 +224,13 @@ final class TransactionPayloadTest extends SubscriptionTestCase
         $events = $this->group($body, $algorithm, anonymous: $seek);
         $bytes = $this->position - $this->initial->position;
         $config = new Config(['maxTransactionBytes' => $bytes - 1]);
-        $this->session = SubscriptionSession::fromConfig($config,
-            mode: $seek ? ConsumptionMode::SEEK : ConsumptionMode::SUBSCRIBE);
+        $this->session = SubscriptionSession::fromConfig($config);
         try {
-            $this->consume($events);
+            if ($seek) {
+                $this->session->seek($this->initial, $events, $this->store);
+            } else {
+                $this->consume($events);
+            }
             self::fail('限额应在选择解压算法前生效');
         } catch (TransactionLimitException $error) {
             self::assertSame($bytes, $error->actual);
@@ -249,10 +261,9 @@ final class TransactionPayloadTest extends SubscriptionTestCase
             fn() => SchemaVerifier::verifySchema($this->initial, [], self::FILE,
                 $this->initial->position, $events, $limits),
         ];
-        foreach ([ConsumptionMode::SUBSCRIBE, ConsumptionMode::SEEK] as $mode) {
-            $session = SubscriptionSession::fromConfig($config, mode: $mode);
-            $runs[] = fn() => $session->run($this->initial, $events, $this->store, static fn() => self::fail());
-        }
+        $runs[] = fn() => SubscriptionSession::fromConfig($config)->subscribe(
+            $this->initial, $events, $this->store, static fn() => self::fail());
+        $runs[] = fn() => SubscriptionSession::fromConfig($config)->seek($this->initial, $events, $this->store);
         foreach ($runs as $run) {
             try {
                 $run();

@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
+use EasySwoole\MysqlCdc\Binlog\QueryKind;
 use EasySwoole\MysqlCdc\Binlog\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\ViewChangeGroup;
 use EasySwoole\MysqlCdc\Checkpoint;
@@ -51,6 +52,7 @@ final class SchemaVerifier
         $version = null;
         $view = new ViewChangeGroup();
         $reached = $from->file === $file && $from->position === $position;
+        $groupEnd = $beginAt = null;
         $stream = $history->track($from, $events);
         foreach (TransactionPayload::expand($stream, DecodeMode::SCHEMA, $from->file, $limits) as $event) {
             $type = $event->type;
@@ -63,14 +65,27 @@ final class SchemaVerifier
             }
             $location = "{$history->file}:{$event->nextPosition}";
             try {
-                $viewChange = $view->accept($event);
+                $control = $type === EventType::QUERY && $event->data->errorCode === 0
+                    ? QueryClassifier::transactionControl($event->data->sql) : null;
+                $viewChange = $view->accept($event, $control);
                 if ($type === EventType::ROTATE) {
+                    $groupEnd = null;
                     continue;
+                }
+                if ($type->isGroupHeader()) {
+                    $length = $event->data->transactionLength();
+                    $groupEnd = $length === null ? null : $event->startPosition() + $length;
+                }
+                // 载荷内事件共享外层终点，内部顺序由 TransactionPayload 核对。
+                $beginAt = $control === QueryKind::BEGIN && $event->payloadLast === null ? $location : null;
+                if ($beginAt !== null && ($event->nextPosition === $groupEnd
+                    || ($history->file === $file && $event->nextPosition === $position))) {
+                    throw new BootstrapException('BEGIN 不能作为事务组或采集区间的终点');
                 }
                 if ($reached) {
                     // 从 P0 直接读取时，源端仍会先发送起始格式描述。
                     if (!$viewChange && $type !== EventType::FORMAT_DESCRIPTION) {
-                        self::checkConcurrentWrite($event);
+                        self::checkConcurrentWrite($event, $control);
                     }
                     continue;
                 }
@@ -96,20 +111,22 @@ final class SchemaVerifier
             }
         }
         $view->finish();
+        if ($beginAt !== null) {
+            throw new BootstrapException("{$beginAt} 采集区间不能在 BEGIN 后结束");
+        }
         if (!$reached || $history->file !== $file) {
             throw BinlogHistory::mismatch($file, $position);
         }
     }
 
     /** 视图变更组另行检查，其他事件仅放行普通 ROW 事务。 */
-    private static function checkConcurrentWrite(Event $event): void
+    private static function checkConcurrentWrite(Event $event, ?QueryKind $control): void
     {
         $safe = match ($event->type) {
             EventType::GTID, EventType::GTID_TAGGED, EventType::ANONYMOUS_GTID,
             EventType::TABLE_MAP, EventType::ROWS_QUERY, EventType::WRITE_ROWS,
             EventType::UPDATE_ROWS, EventType::PARTIAL_UPDATE_ROWS, EventType::DELETE_ROWS, EventType::XID => true,
-            EventType::QUERY => $event->data->errorCode === 0
-                && QueryClassifier::transactionControl($event->data->sql) !== null,
+            EventType::QUERY => $control !== null,
             default => false,
         };
         if (!$safe) {

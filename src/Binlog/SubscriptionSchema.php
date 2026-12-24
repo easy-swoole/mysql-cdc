@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
+use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
@@ -80,7 +81,15 @@ final class SubscriptionSchema
             // 交换不改列定义，但订阅必须能提供双方在当前位点的历史结构。
             $this->repository->getTable($db, $statement->exchange->table->name);
         }
-        $changes = $this->repository->applyStatement($query->database, $statement);
+        $defaults = new DdlDefaults(
+            match ($query->utf8mb4Collation) {
+                45 => 'utf8mb4_general_ci',
+                255, null => 'utf8mb4_0900_ai_ci',
+                default => throw new SchemaException("不支持的 utf8mb4 默认排序规则编号：{$query->utf8mb4Collation}"),
+            },
+            $query->explicitDefaultsForTimestamp ?? true,
+        );
+        $changes = $this->repository->applyStatement($query->database, $statement, $defaults);
         return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes,
             $this->repository->databaseCollation($db), $singleTable, DdlOperations::from($statement, $this->context));
     }

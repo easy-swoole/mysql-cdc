@@ -42,7 +42,7 @@ final class RowStreamTest extends SubscriptionTestCase
     #[TestWith([100000, 1])]
     public function testRowStream(int $transactions, int $parts): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')],
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $start = $this->store->load();
         $strict = $this->measure($start, $transactions, $parts, 1);
@@ -66,7 +66,7 @@ final class RowStreamTest extends SubscriptionTestCase
         }
         $begin = hrtime(true);
         $session = new SubscriptionSession(batchSize: $batch, intervalMs: 60000);
-        $session->run($start, $this->input($transactions, $parts), $this->store,
+        $session->subscribe($start, $this->input($transactions, $parts), $this->store,
             static function (Transaction $tx) use (&$calls, &$id): void {
                 ++$calls;
                 foreach ($tx->getEvents() as $event) {

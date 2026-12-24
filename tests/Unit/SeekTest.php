@@ -12,7 +12,6 @@ use EasySwoole\MysqlCdc\Binlog\PreviousGtids;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\Runtime\ConsumptionMode;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
@@ -85,7 +84,7 @@ final class SeekTest extends SubscriptionTestCase
     /** S213。没有 DDL 时既不创建工作结构表，又能独立发布最后完整进度。 */
     public function testPublishDmlWithoutCopyingSchema(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $table = $this->store->load();
         $uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
         $base = new Checkpoint('source', 'test', self::FILE, $table->position, $table->tables, $table->schemaMetadata,
@@ -107,7 +106,7 @@ final class SeekTest extends SubscriptionTestCase
                 yield $this->nextEvent(EventType::GTID, $sid . pack('P', 1003));
                 yield $this->query('ALTER TABLE other.t ADD n INT');
             })();
-            $tracker = (new SubscriptionSession(mode: ConsumptionMode::SEEK))->run($base, $events, $stage, null);
+            $tracker = (new SubscriptionSession())->seek($base, $events, $stage);
             $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
             $stage->close();
             $db = new PDO('sqlite:' . $stage->path);
@@ -133,15 +132,15 @@ final class SeekTest extends SubscriptionTestCase
     #[TestWith([true])]
     public function testMaterializeOnlyOnFirstDdl(bool $drop): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $base = $this->store->load();
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
         try {
             $stage->stage($this->store->path);
-            $seek = new SubscriptionSession(mode: ConsumptionMode::SEEK);
+            $seek = new SubscriptionSession();
             $db = new PDO('sqlite:' . $stage->path);
-            $prepared = $seek->run($base, $this->prepare('a', 1), $stage, null);
+            $prepared = $seek->seek($base, $this->prepare('a', 1), $stage);
             $start = $stage->stagedCheckpoint($base, $prepared->freeze(self::FILE, $this->position));
             self::assertSame($base->tables, $start->tables);
             $db->exec("CREATE TRIGGER abort_first BEFORE UPDATE ON cdc_checkpoint
@@ -151,7 +150,7 @@ final class SeekTest extends SubscriptionTestCase
                 $events[] = $this->query('DROP TABLE t');
             }
             try {
-                $seek->run($start, $events, $stage, null);
+                $seek->seek($start, $events, $stage);
                 self::fail('必须回滚首次结构写入');
             } catch (CheckpointException $e) {
                 self::assertSame(CheckpointError::STORAGE_ERROR, $e->reason);
@@ -160,7 +159,7 @@ final class SeekTest extends SubscriptionTestCase
             self::assertEquals($base, $this->store->load());
             self::assertSame([], $this->store->pendingXa());
             $db->exec('DROP TRIGGER abort_first');
-            $tracker = $seek->run($start, $events, $stage, null);
+            $tracker = $seek->seek($start, $events, $stage);
             $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
             $stage->close();
             $this->store->publish($base, $next, $stage->path);
@@ -176,7 +175,7 @@ final class SeekTest extends SubscriptionTestCase
 
     public function testWorkFileSkipsOrdinaryProgressButKeepsLastTimestamp(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $base = $this->store->load();
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
@@ -194,8 +193,8 @@ final class SeekTest extends SubscriptionTestCase
                     yield $this->query();
                 }
             })();
-            $session = new SubscriptionSession(mode: ConsumptionMode::SEEK);
-            $progress = $session->run($base, $rows, $stage, null);
+            $session = new SubscriptionSession();
+            $progress = $session->seek($base, $rows, $stage);
             self::assertSame(123, $progress->timestamp());
             self::assertSame(0, $db->query('SELECT COUNT(*) FROM updates')->fetchColumn());
             $this->position = $base->position;
@@ -206,7 +205,7 @@ final class SeekTest extends SubscriptionTestCase
             $events = [$ddl, ...$prepare, $end, $this->query('BEGIN'), ...$this->insert('t', 2)];
             $last = $this->query('COMMIT');
             $events[] = (new EventDecoder(Checksum::NONE))->decode(pack('V', 456) . substr($last->raw, 4));
-            self::assertSame(456, $session->run($base, $events, $stage, null)->timestamp());
+            self::assertSame(456, $session->seek($base, $events, $stage)->timestamp());
             self::assertSame([$ddl->nextPosition, $prepared, $end->nextPosition],
                 $db->query('SELECT pos FROM updates ORDER BY rowid')->fetchAll(PDO::FETCH_COLUMN));
             self::assertArrayHasKey('u', $stage->load()->tables);
@@ -222,9 +221,9 @@ final class SeekTest extends SubscriptionTestCase
     public function testRefreshKeepsPreparedColumnNamesAndSql(): void
     {
         // 先取得 amount 的快照，模拟从源端单独采集的结构。
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (amount INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (amount INT)')], $this->store, null);
         $fresh = $this->store->load();
-        (new SubscriptionSession())->run($fresh, [
+        (new SubscriptionSession())->subscribe($fresh, [
             $this->query('ALTER TABLE t RENAME COLUMN amount TO price'), ...$this->prepare('a', 11),
         ], $this->store, null);
         $old = $this->store->load();
@@ -236,7 +235,7 @@ final class SeekTest extends SubscriptionTestCase
         self::assertSame($old->lastGtid, $updated->lastGtid);
         self::assertSame($pending, $this->store->pendingXa());
         $rows = [];
-        (new SubscriptionSession())->run($updated, [
+        (new SubscriptionSession())->subscribe($updated, [
             $this->query("XA COMMIT X'61',X'',1"), $this->query('BEGIN'),
             ...$this->insert('t', 22), $this->query('COMMIT'),
         ], $this->store, static function (Transaction $tx) use (&$rows): void {
@@ -252,17 +251,17 @@ final class SeekTest extends SubscriptionTestCase
 
     public function testSubscribeDeliversRowsAndDdlBeforeXaDecision(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (old_id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (old_id INT)')], $this->store, null);
         $events = [$this->query('BEGIN'), ...$this->insert('t', 1), $this->query('COMMIT'),
             $this->query('ALTER TABLE t RENAME COLUMN old_id TO id'), ...$this->prepare('a', 2)];
         $seen = [];
         $accept = static function (Transaction $tx) use (&$seen): void {
             $seen[] = $tx->isDdl() ? 'DDL' : $tx->getEvents()[0]->getAfter();
         };
-        $this->session->run($this->store->load(), $events, $this->store, $accept);
+        $this->session->subscribe($this->store->load(), $events, $this->store, $accept);
         self::assertSame([['old_id' => 1], 'DDL'], $seen);
         $this->store->close();
-        (new SubscriptionSession())->run($this->store->load(), [$this->query("XA COMMIT X'61',X'',1")],
+        (new SubscriptionSession())->subscribe($this->store->load(), [$this->query("XA COMMIT X'61',X'',1")],
             $this->store, $accept);
         self::assertSame([['old_id' => 1], 'DDL', ['id' => 2]], $seen);
     }
@@ -272,7 +271,7 @@ final class SeekTest extends SubscriptionTestCase
     #[TestWith([true])]
     public function testSeekReusesXidAfterRename(bool $finish): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (old_id INT)'),
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (old_id INT)'),
             ...$this->prepare('a', 1)], $this->store, null);
         $base = $this->store->load();
         $lock = new SubscriptionLock($this->store->path);
@@ -285,15 +284,15 @@ final class SeekTest extends SubscriptionTestCase
             if ($finish) {
                 $events[] = $this->query("XA COMMIT X'61',X'',1");
             }
-            $session = new SubscriptionSession(mode: ConsumptionMode::SEEK);
-            $tracker = $session->run($base, $events, $stage, static fn() => self::fail('跳转不得交付'));
+            $session = new SubscriptionSession();
+            $tracker = $session->seek($base, $events, $stage);
             $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
             $stage->close();
             $this->store->publish($base, $next, $stage->path);
             self::assertCount($finish ? 0 : 1, $this->store->pendingXa());
             if (!$finish) {
                 $rows = [];
-                $this->session->run($this->store->load(), [$this->query("XA COMMIT X'61',X'',1")],
+                $this->session->subscribe($this->store->load(), [$this->query("XA COMMIT X'61',X'',1")],
                     $this->store, static function (Transaction $tx) use (&$rows): void {
                         $rows[] = $tx->getEvents()[0]->getAfter();
                     });
@@ -309,7 +308,7 @@ final class SeekTest extends SubscriptionTestCase
     public function testPublishRollsBackAllChangesAndNeverCopiesUnchangedXa(): void
     {
         $base = $this->initial;
-        (new SubscriptionSession())->run($base, [$this->query('CREATE TABLE t (id INT)'),
+        (new SubscriptionSession())->subscribe($base, [$this->query('CREATE TABLE t (id INT)'),
             ...$this->prepare('a', 1), ...$this->prepare('b', 2)], $this->store, null);
         $base = $this->store->load();
         $pending = $this->store->pendingXa();
@@ -319,12 +318,12 @@ final class SeekTest extends SubscriptionTestCase
         try {
             $stage->stage($this->store->path);
             self::assertSame([], $stage->pendingXa());
-            (new SubscriptionSession(mode: ConsumptionMode::SEEK))->run($base, [
+            (new SubscriptionSession())->seek($base, [
                 $this->query("XA COMMIT X'61',X'',1"), ...$this->prepare('a', 3),
                 $this->query("XA ROLLBACK X'61',X'',1"), ...$this->prepare('a', 4),
                 ...$this->prepare('c', 5), $this->query("XA COMMIT X'63',X'',1"),
                 $this->query('CREATE TABLE u (n INT)'),
-            ], $stage, null);
+            ], $stage);
             $next = $stage->load();
             self::assertSame(["X'61',X'',1"], array_column($stage->pendingXa(), 'xid'));
             $stage->close();
@@ -352,7 +351,7 @@ final class SeekTest extends SubscriptionTestCase
             self::assertSame($next->position, $this->store->load()->position);
             self::assertArrayHasKey('u', $this->store->load()->tables);
             $seen = [];
-            (new SubscriptionSession())->run($this->store->load(), [
+            (new SubscriptionSession())->subscribe($this->store->load(), [
                 $this->query("XA COMMIT X'61',X'',1"), $this->query("XA COMMIT X'62',X'',1"),
             ], $this->store, static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->getEvents()[0]->getAfter()['id'];
@@ -372,8 +371,7 @@ final class SeekTest extends SubscriptionTestCase
         $work = $lock->createWorkFile();
         $stage = new CheckpointStore($work);
         $stage->stage($path);
-        (new SubscriptionSession(mode: ConsumptionMode::SEEK))
-            ->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $stage, null);
+        (new SubscriptionSession())->seek($this->initial, [$this->query('CREATE TABLE t (id INT)')], $stage);
         $published = $stage->load();
         $stage->close();
         $this->store->publish($this->initial, $published, $work);

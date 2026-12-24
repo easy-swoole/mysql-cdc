@@ -55,9 +55,9 @@ final class Column
         return new self($name, $this->columnType, $this->nullable, $this->collation, $this->attributes, $this->position, $this->key);
     }
 
-    public function withFlags(?bool $invisible = null, ?bool $generatedDefault = null): self
+    public function withFlags(?bool $invisible = null, ?bool $generatedDefault = null, ?string $onUpdate = null): self
     {
-        $attributes = $this->attributes->withFlags($invisible, $generatedDefault);
+        $attributes = $this->attributes->withFlags($invisible, $generatedDefault, $onUpdate);
         return new self($this->name, $this->columnType, $this->nullable, $this->collation, $attributes, $this->position, $this->key);
     }
 

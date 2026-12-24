@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
@@ -15,6 +16,25 @@ use PHPUnit\Framework\TestCase;
 
 final class EventTest extends TestCase
 {
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testFixedXidLengthPrecedesBodySelection(bool $crc): void
+    {
+        $decoder = new EventDecoder($crc ? Checksum::CRC32 : Checksum::NONE);
+        foreach (DecodeMode::cases() as $mode) {
+            $event = $decoder->decode(self::event(EventType::XID->value, pack('P', 42), $crc), $mode);
+            self::assertSame($mode === DecodeMode::FULL, $event->data !== null);
+            foreach ([0, 7, 9] as $length) {
+                try {
+                    $decoder->decode(self::event(EventType::XID->value, str_repeat('x', $length), $crc), $mode);
+                    self::fail($mode->name);
+                } catch (BinlogException $error) {
+                    self::assertSame('XID 事件长度无效', $error->getMessage());
+                }
+            }
+        }
+    }
+
     private static function event(int $code, string $body, bool $crc = false): string
     {
         $raw = pack('VCVVVv', 123, $code, 12, 19 + strlen($body) + ($crc ? 4 : 0), 456, 1) . $body;
@@ -50,6 +70,22 @@ final class EventTest extends TestCase
         self::assertSame('18446744073709551615', $decoder->decode(self::event(16, str_repeat("\xff", 8)))->data->xid);
         $sql = 'INSERT INTO t VALUES (' . str_repeat('1,', 150) . '2)';
         self::assertSame($sql, $decoder->decode(self::event(29, chr(strlen($sql) & 255) . $sql))->data->sql);
+    }
+
+    public function testDdlDefaultsAreIndependentOfServerCollationAndPreviousQuery(): void
+    {
+        $decoder = new EventDecoder(Checksum::NONE);
+        foreach ([[45, false], [255, true], [null, null]] as [$collation, $explicit]) {
+            $vars = pack('Cvvv', 4, 45, 45, 46);
+            if ($collation !== null) {
+                $vars .= pack('CCCv', 16, (int) $explicit, 18, $collation);
+            }
+            $body = pack('VVCvv', 1, 0, 0, 0, strlen($vars)) . $vars . "\0CREATE TABLE t (ts TIMESTAMP)";
+            $query = $decoder->decode(self::event(2, $body))->data;
+            self::assertSame(46, $query->serverCollation);
+            self::assertSame($collation, $query->utf8mb4Collation);
+            self::assertSame($explicit, $query->explicitDefaultsForTimestamp);
+        }
     }
 
     public function testCanalQueryStatusVariablesAreBoundedByTheStatusLength(): void

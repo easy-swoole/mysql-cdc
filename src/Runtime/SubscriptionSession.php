@@ -39,18 +39,17 @@ final class SubscriptionSession
         private readonly ?TransactionLimits $limits = null,
         private readonly TableFilter $filter = new TableFilter(),
         private readonly BufferOptions $buffer = new BufferOptions(),
-        private readonly ConsumptionMode $mode = ConsumptionMode::SUBSCRIBE,
     ) {
         $this->history = new BinlogHistory();
     }
 
     public static function fromConfig(
-        Config $config, ?SubscriptionMonitor $monitor = null, ConsumptionMode $mode = ConsumptionMode::SUBSCRIBE,
+        Config $config, ?SubscriptionMonitor $monitor = null,
     ): self {
         return new self($config->isAllowPartialRowImages(), $config->isCheckCascadingForeignKeys(),
             $config->getCheckpointBatchSize(), $config->getCheckpointInterval(), $monitor,
             TransactionLimits::fromConfig($config), TableFilter::fromConfig($config),
-            new BufferOptions($config->getTransactionBufferBytes(), $config->getTempDir()), $mode);
+            new BufferOptions($config->getTransactionBufferBytes(), $config->getTempDir()));
     }
 
     public function isStopping(): bool
@@ -63,29 +62,47 @@ final class SubscriptionSession
         $this->stopping = true;
     }
 
-    /**
-     * @param iterable<Event> $events
-     * @return CheckpointTracker 最后完整事务的进度，供跳转发布使用
-     */
-    public function run(
-        Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa = null,
-        ?Checkpoint $durable = null, ?array $address = null, ?SeekTarget $target = null,
-        ?callable $onFirstGroup = null,
+    /** @param iterable<Event> $events */
+    public function subscribe(
+        Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store,
+        ?callable $callback, ?callable $onMissingXa = null, ?StreamStart $start = null, ?callable $onFirstGroup = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
-        $checkpoint = $snapshot->checkpoint;
-        $tracker = new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs, $this->mode, $durable, $address);
+        // 换源首组完成前，读取位置属于候选节点，已确认位置仍属于原节点。
+        $tracker = new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs,
+            ConsumptionMode::SUBSCRIBE, $start?->snapshot->checkpoint, $start?->address);
+        $stream = $this->history->verified($snapshot->checkpoint, $events);
+        return $this->consumeStream($snapshot, $stream, $store, $tracker, $onMissingXa, $callback, $onFirstGroup);
+    }
+
+    /**
+     * 跳转只演进工作库。指定目标时复核目标组，已截取的前段直接检查连续性。
+     * @param iterable<Event> $events
+     */
+    public function seek(
+        Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $stage,
+        ?callable $onMissingXa = null, ?SeekTarget $target = null,
+    ): CheckpointTracker {
+        $snapshot = StartupSnapshot::from($checkpoint);
+        $tracker = new CheckpointTracker($snapshot, $stage, $this->batchSize, $this->intervalMs, ConsumptionMode::SEEK);
+        $stream = $target === null
+            ? $this->history->verified($snapshot->checkpoint, $events)
+            : $target->before($this->history, $snapshot->checkpoint, $events);
+        return $this->consumeStream($snapshot, $stream, $stage, $tracker, $onMissingXa);
+    }
+
+    private function consumeStream(
+        StartupSnapshot $snapshot, iterable $stream, CheckpointStore $store, CheckpointTracker $tracker,
+        ?callable $onMissingXa, ?callable $callback = null, ?callable $onFirstGroup = null,
+    ): CheckpointTracker {
         if ($this->stopping) {
             return $tracker;
         }
         $this->monitor?->track($tracker);
-        $history = $this->history;
-        $stream = $target === null
-            ? $history->verified($checkpoint, $events)
-            : $target->before($history, $checkpoint, $events);
+        $checkpoint = $snapshot->checkpoint;
         $decoder = new SchemaDecoder($snapshot, $this->checkCascades, $this->filter);
         $assembler = new TransactionAssembler($checkpoint->serverUuid, $this->limits, $this->buffer,
-            $this->mode === ConsumptionMode::SUBSCRIBE);
+            $tracker->mode === ConsumptionMode::SUBSCRIBE);
         $payload = new TransactionPayload($checkpoint->file, $this->limits);
         foreach ($stream as $boundary => $physical) {
             if ($this->stopping) {
@@ -143,7 +160,7 @@ final class SubscriptionSession
     ): void {
         $tracker->observe($tx);
         $this->monitor?->processing();
-        $resolved = $tx->xaPhase?->usesPreparedBranch() ? $this->restoreXa($tx, $store, $onMissingXa) : $tx;
+        $resolved = $tx->xaPhase?->usesPreparedBranch() ? $this->restoreXa($tx, $store, $onMissingXa, $tracker->mode) : $tx;
         if ($resolved === null) {
             $tracker->skipMissingXa($tx);
         } else {
@@ -154,10 +171,11 @@ final class SubscriptionSession
     }
 
     /** 只在调用方明确授权跳过缺失分支时返回 null。 */
-    private function restoreXa(Transaction $tx, CheckpointStore $store, ?callable $onMissingXa): ?Transaction
-    {
+    private function restoreXa(
+        Transaction $tx, CheckpointStore $store, ?callable $onMissingXa, ConsumptionMode $mode,
+    ): ?Transaction {
         try {
-            $events = $this->mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
+            $events = $mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
             return $store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
         } catch (CheckpointException $error) {
             if ($error->reason === CheckpointError::XA_NOT_FOUND && $onMissingXa !== null && $onMissingXa($tx) === true) {
@@ -169,7 +187,7 @@ final class SubscriptionSession
 
     private function dispatch(Transaction $tx, ?callable $callback): void
     {
-        if ($this->mode === ConsumptionMode::SUBSCRIBE && $callback !== null
+        if ($callback !== null
             && $tx->xaPhase !== XaPhase::PREPARE && $tx->hasEvents()) {
             $started = hrtime(true);
             $callback($tx);

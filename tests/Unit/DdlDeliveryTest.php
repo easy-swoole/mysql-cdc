@@ -24,7 +24,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     #[TestWith(['DROP DATABASE test', []])]
     public function testDdlFailureAndRetry(string $sql, array $remaining): void
     {
-        $this->session->run($this->initial, [
+        $this->session->subscribe($this->initial, [
             $this->query('CREATE TABLE orders (id INT PRIMARY KEY) PARTITION BY RANGE(id)
                 (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN MAXVALUE)'),
             $this->query('CREATE TABLE staging (id INT PRIMARY KEY)'),
@@ -33,7 +33,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         $events = [$this->query($sql)];
         $failure = new RuntimeException('下游尚未完成');
         try {
-            (new SubscriptionSession())->run($before, $events, $this->store,
+            (new SubscriptionSession())->subscribe($before, $events, $this->store,
                 static function (Transaction $tx) use (&$failed, $failure): void {
                     $failed = $tx;
                     throw $failure;
@@ -43,7 +43,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
             self::assertSame($failure, $error);
         }
         self::assertEquals($before, $this->store->load());
-        (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
+        (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store,
             static function (Transaction $tx) use ($failed, $sql): void {
                 self::assertEquals($failed, $tx);
                 self::assertTrue($tx->isCommitted());
@@ -100,7 +100,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
 
     public function testExchangeRequiresBothHistoricalTables(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE orders (id INT)')],
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE orders (id INT)')],
             $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $this->initial = $this->store->load();
         try {
@@ -130,13 +130,13 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         $events = [$this->query('DROP DATABASE test')];
         $failure = new RuntimeException('删库回调失败');
         try {
-            $this->session->run($before, $events, $this->store, static fn() => throw $failure);
+            $this->session->subscribe($before, $events, $this->store, static fn() => throw $failure);
             self::fail('删库必须交付');
         } catch (RuntimeException $error) {
             self::assertSame($failure, $error);
         }
         self::assertEquals($before, $this->store->load());
-        (new SubscriptionSession())->run($this->store->load(), $events, $this->store,
+        (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store,
             static function (Transaction $tx) use ($before): void {
                 self::assertCount(1, $tx->getEvents());
                 $event = $tx->getEvents()[0];
@@ -162,7 +162,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     #[TestWith(['RENAME TABLE t TO z', 'z'])]
     public function testSingleTableComesFromOriginalStatement(string $sql, ?string $table): void
     {
-        $this->session->run($this->initial, [$first = $this->query('CREATE TABLE t (id INT)'), $this->query($sql)],
+        $this->session->subscribe($this->initial, [$first = $this->query('CREATE TABLE t (id INT)'), $this->query($sql)],
             $this->store, function (Transaction $tx) use ($table): void {
                 if ($tx->getEndPosition() === $this->position) {
                     $event = $tx->getEvents()[0];
@@ -180,7 +180,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         $initial = new Checkpoint('source', 'test', 'log.1', 157, [], $this->initial->schemaMetadata,
             1);
         $this->store->initialize($initial, true);
-        $this->session->run($initial, [
+        $this->session->subscribe($initial, [
             $this->query('CREATE TABLE Orders (id INT) PARTITION BY HASH(id) (PARTITION Part_A)'),
             $this->query('CREATE TABLE Staging (id INT)'),
             $this->query('ALTER TABLE Test.Orders EXCHANGE PARTITION `Part_A` WITH TABLE Test.Staging'),
@@ -203,7 +203,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     public function testDatabaseOptionsPreserveExistingColumns(string $sql, string $expected): void
     {
         $events = [$first = $this->query('CREATE TABLE t (v VARCHAR(10))'), $this->query($sql)];
-        $this->session->run($this->initial, $events, $this->store, function (Transaction $tx) use ($sql): void {
+        $this->session->subscribe($this->initial, $events, $this->store, function (Transaction $tx) use ($sql): void {
             if ($tx->getEndPosition() === $this->position) {
                 $event = $tx->getEvents()[0];
                 self::assertSame($sql, $event->getSql());
@@ -229,11 +229,11 @@ final class DdlDeliveryTest extends SubscriptionTestCase
 
     public function testRenameChainAndAlterUseEachIntermediateDefinition(): void
     {
-        $this->session->run($this->initial, [
+        $this->session->subscribe($this->initial, [
             $this->query('CREATE TABLE a (id INT, left_v INT)'),
             $this->query('CREATE TABLE b (id INT, right_v INT)'),
         ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
-        (new SubscriptionSession())->run($this->store->load(), [
+        (new SubscriptionSession())->subscribe($this->store->load(), [
             $this->query('RENAME TABLE a TO tmp, b TO a, tmp TO b'),
         ], $this->store, static function (Transaction $tx): void {
             self::assertCount(1, $tx->getEvents());
@@ -252,7 +252,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         self::assertSame(['a', 'b'], array_keys($saved->tables));
         self::assertSame(['id', 'right_v'], array_column($saved->tables['a'], 'COLUMN_NAME'));
         self::assertSame(['id', 'left_v'], array_column($saved->tables['b'], 'COLUMN_NAME'));
-        (new SubscriptionSession())->run($saved, [
+        (new SubscriptionSession())->subscribe($saved, [
             $this->query('ALTER TABLE b ADD score INT, RENAME TO c'),
         ], $this->store, static function (Transaction $tx): void {
             $ddl = $tx->getEvents()[0];
@@ -272,7 +272,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
         $srs = "CREATE SPATIAL REFERENCE SYSTEM 100000 NAME 'Custom WGS 84'
             DEFINITION 'GEOGCS[\"Custom WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],
             PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433],AXIS[\"Lat\",NORTH],AXIS[\"Lon\",EAST]]'";
-        $this->session->run($this->initial, [
+        $this->session->subscribe($this->initial, [
             $this->query('CREATE TABLE t (id INT)'),
             $this->query('CREATE TABLE geo (a INT, pt POINT NOT NULL SRID 4326, body TEXT) ENGINE=InnoDB'),
         ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
@@ -284,7 +284,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
             $this->query('CREATE UNIQUE INDEX uq ON test.geo(a)'),
             $this->query('CREATE FULLTEXT INDEX ft ON test.geo(body)'),
         ];
-        (new SubscriptionSession())->run($this->store->load(), $events, $this->store, static function (Transaction $tx) use (&$ends): void {
+        (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store, static function (Transaction $tx) use (&$ends): void {
             if (!$ends) {
                 self::assertSame(['id' => 9], $tx->getEvents()[0]->getAfter());
             } else {

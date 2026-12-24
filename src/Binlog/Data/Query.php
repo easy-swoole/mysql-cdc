@@ -21,6 +21,8 @@ final class Query implements EventDataInterface
         public readonly ?int $clientCharset,
         public readonly ?int $connectionCollation,
         public readonly ?int $serverCollation,
+        public readonly ?int $utf8mb4Collation,
+        public readonly ?bool $explicitDefaultsForTimestamp,
         public readonly int|string|null $ddlXid,
     ) {
     }
@@ -37,7 +39,7 @@ final class Query implements EventDataInterface
             throw new BinlogException('QUERY 缺少 SQL');
         }
         $vars = new Reader($status);
-        $mode = $charset = $connection = $server = $xid = null;
+        $mode = $charset = $connection = $server = $utf8mb4 = $explicit = $xid = null;
         // 状态变量各自有独立的编码，没有通用长度字段。不能猜测未知变量的长度。
         while ($vars->remaining()) {
             $code = $vars->uint8();
@@ -49,6 +51,12 @@ final class Query implements EventDataInterface
                     $charset = $vars->uint16();
                     $connection = $vars->uint16();
                     $server = $vars->uint16();
+                    break;
+                case 16: // Q_EXPLICIT_DEFAULTS_FOR_TIMESTAMP
+                    $explicit = (bool) $vars->uint8();
+                    break;
+                case 18: // Q_DEFAULT_COLLATION_FOR_UTF8MB4
+                    $utf8mb4 = $vars->uint16();
                     break;
                 case 17: // Q_DDL_LOGGED_WITH_XID
                     $xid = $vars->uint64();
@@ -78,15 +86,15 @@ final class Query implements EventDataInterface
                 default:
                     $vars->take(match ($code) {
                         0, 3 => 4, // FLAGS2、AUTO_INCREMENT
-                        7, 8, 18 => 2, // LC_TIME_NAMES、库排序规则、utf8mb4 默认排序规则
+                        7, 8 => 2, // LC_TIME_NAMES、库排序规则
                         9 => 8, // TABLE_MAP_FOR_UPDATE
                         13 => 3, // MICROSECONDS
-                        16, 19, 20 => 1, // 显式时间戳、强制主键、表加密
+                        19, 20 => 1, // 强制主键、表加密
                         default => throw new BinlogException("不支持的 QUERY 状态变量：{$code}"),
                     });
             }
         }
         return new self($thread, $seconds, $error, $database, $body->rest(), $status,
-            $mode, $charset, $connection, $server, $xid);
+            $mode, $charset, $connection, $server, $utf8mb4, $explicit, $xid);
     }
 }

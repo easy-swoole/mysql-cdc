@@ -60,6 +60,10 @@ final class EventDecoder
             unset($covered);
         }
         $trailer = $format ? 5 : ($checksum === Checksum::CRC32 ? 4 : 0);
+        // 固定长度属于事件格式，即使跳过事件体也能核对。
+        if ($type === EventType::XID && $size - Event::HEADER_LENGTH - $trailer !== 8) {
+            throw new BinlogException('XID 事件长度无效');
+        }
         $data = null;
         try {
             if ($type !== EventType::TRANSACTION_PAYLOAD && $mode->reads($type)) {
@@ -85,8 +89,7 @@ final class EventDecoder
             EventType::ROTATE => new Rotate($body->uint64(), $this->nonEmpty($body, $type)),
             EventType::HEARTBEAT => new Heartbeat($this->nonEmpty($body, $type)),
             EventType::STOP => $body->remaining() ? throw new BinlogException('STOP 事件体应为空') : null,
-            EventType::XID => $body->remaining() === 8
-                ? new Xid($body->uint64()) : throw new BinlogException('XID 事件长度无效'),
+            EventType::XID => new Xid($body->uint64()),
             EventType::GTID_TAGGED => Gtid::tagged($body),
             EventType::XA_PREPARE => XaPrepare::decode($body),
             EventType::GTID, EventType::ANONYMOUS_GTID => Gtid::decode($body, $type === EventType::ANONYMOUS_GTID),

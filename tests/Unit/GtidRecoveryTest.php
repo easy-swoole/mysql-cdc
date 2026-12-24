@@ -23,6 +23,7 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\StreamStart;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
@@ -70,7 +71,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
 
     private function largeCheckpoint(): Checkpoint
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
         $one = $this->store->load();
         $names = array_map(static fn(int $i) => "t$i", range(1, 5000));
         $metadata = $one->schemaMetadata;
@@ -121,7 +122,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
 
     public function testRefreshAfterRotationPreservesTheOriginalProgress(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
         $table = $this->store->load();
         $old = new Checkpoint('a', 'test', 'old', 500, [], $this->initial->schemaMetadata, 0,
             eventTimestamp: 123, lastGtid: self::A . ':3', gtidSet: self::A . ':1-3',
@@ -191,7 +192,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 'gap' => [$this->header(self::A . ':1-2')],
             };
             try {
-                $this->session->run($start, $events, $this->store, static fn() => self::fail('不应交付'));
+                $this->session->subscribe($start, $events, $this->store, static fn() => self::fail('不应交付'));
                 self::fail($case);
             } catch (CheckpointException $e) {
                 self::assertSame(CheckpointError::HISTORY_MISMATCH, $e->reason);
@@ -208,8 +209,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $candidate = $this->start('b', '');
         self::assertSame([$old->file, $old->position], [$candidate->file, $candidate->position]);
         try {
-            $this->session->run($candidate, [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
-                $this->store, null, durable: $candidate);
+            $this->session->subscribe($candidate, [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
+                $this->store, null);
             self::fail('过期的来源不能发布结构');
         } catch (CheckpointException $e) {
             self::assertSame(CheckpointError::INVALID_POSITION, $e->reason);
@@ -220,7 +221,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
 
     public function testUnflushedBatchIsReplayedOnANewSource(): void
     {
-        $this->session->run($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
         $start = $this->start('a', '', $this->store->load());
         $this->store->initialize($start, true);
         $seen = [];
@@ -241,7 +242,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             }
         };
         try {
-            (new SubscriptionSession(batchSize: 3, intervalMs: 60000))->run($start, $stream(1, 5), $this->store, $callback);
+            (new SubscriptionSession(batchSize: 3, intervalMs: 60000))->subscribe($start, $stream(1, 5), $this->store, $callback);
             self::fail('未模拟中断');
         } catch (RuntimeException $e) {
             self::assertSame('断开', $e->getMessage());
@@ -253,7 +254,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $this->trackPositions();
         $this->position = 900;
         $candidate = $this->start('b', $old->gtidSet, $old);
-        (new SubscriptionSession(batchSize: 3))->run($candidate, $stream(4, 6), $this->store, $callback, durable: $old);
+        (new SubscriptionSession(batchSize: 3))->subscribe($candidate, $stream(4, 6), $this->store, $callback,
+            start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress));
         $this->store->close();
         $new = $this->store->load();
         self::assertSame([$this->position], $this->writes());
@@ -310,8 +312,9 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                     $retry->watch($input, handoff: true), $session->history, $session->isStopping(...));
                 $retry->subscribed();
                 $snapshot = StartupSnapshot::from($old)->withPosition($position, $config->address());
-                $session->run($snapshot, $stream, $this->store, static fn() => self::fail(),
-                    durable: $old, onFirstGroup: $retry->progress(...));
+                $session->subscribe($snapshot, $stream, $this->store, static fn() => self::fail(),
+                    start: new StreamStart(StartupSnapshot::from($old), $uuid, $config->address()),
+                    onFirstGroup: $retry->progress(...));
                 self::fail();
             } catch (ReplicationEndedException $error) {
                 $state = $monitor->snapshot();
@@ -344,7 +347,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         };
         $events[] = $this->query();
         $progress = 0;
-        $this->session->run($this->initial, $events, $this->store, static fn() => self::fail(),
+        $this->session->subscribe($this->initial, $events, $this->store, static fn() => self::fail(),
             static fn() => true, onFirstGroup: static function () use (&$progress): void {
                 ++$progress;
             });
@@ -377,8 +380,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $retry->subscribed();
             self::assertSame(900, $position->position);
             $snapshot = StartupSnapshot::from($old)->withPosition($position, $address);
-            $session->run($snapshot, $events, $this->store, static fn() => self::fail('视图变更不能交付'),
-                durable: $old);
+            $session->subscribe($snapshot, $events, $this->store, static fn() => self::fail('视图变更不能交付'),
+                start: new StreamStart(StartupSnapshot::from($old), 'b', $address));
             // 自动定位已读取首个 GTID，交还连续流时不能二次计量。
             $state = $monitor->snapshot();
             self::assertSame(1 + count($body), $state->getReceivedEvents());
@@ -433,8 +436,9 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         (new PDO('sqlite:' . $this->store->path))->exec("CREATE TRIGGER block BEFORE UPDATE ON cdc_checkpoint
             BEGIN SELECT RAISE(ABORT, '拒绝首次换源提交'); END");
         try {
-            $this->session->run($candidate, [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
-                $this->store, null, durable: $old);
+            $this->session->subscribe($candidate, [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
+                $this->store, null,
+                start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress));
             self::fail('未模拟存储中断');
         } catch (CheckpointException $e) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $e->reason);
