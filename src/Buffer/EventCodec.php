@@ -32,6 +32,11 @@ final class EventCodec
                 }
             }
         }
+        foreach ([$event->beforeMembers, $event->afterMembers] as $members) {
+            if ($members) {
+                $bytes += 128 + 64 * count($members);
+            }
+        }
         return $bytes;
     }
 
@@ -133,7 +138,7 @@ final class EventCodec
             $rows[] = [$event->getType()->value, $event->getDatabase(), $event->getTable(), $id,
                 self::convertFloats($event->getBefore(), $columns, true),
                 self::convertFloats($event->getAfter(), $columns, true), $event->getTimestamp(),
-                $sqlId];
+                $sqlId, $event->beforeMembers, $event->afterMembers];
         }
         $body = serialize([$tables, $statements, $rows]);
         return hash('sha256', $body, true) . $body;
@@ -190,10 +195,10 @@ final class EventCodec
                 $rows[$i] = $ddl[$row];
                 continue;
             }
-            if (!is_array($row) || !array_is_list($row) || count($row) !== 8) {
+            if (!is_array($row) || !array_is_list($row) || count($row) !== 10) {
                 throw new UnexpectedValueException('行记录不完整');
             }
-            [$type, $database, $name, $id, $before, $after, $timestamp, $sqlId] = $row;
+            [$type, $database, $name, $id, $before, $after, $timestamp, $sqlId, $beforeMembers, $afterMembers] = $row;
             $kind = EventType::from($type);
             if (!isset($tables[$id]) || $kind === EventType::DDL
                 || ($kind === EventType::INSERT ? $before !== null : !is_array($before))
@@ -208,7 +213,7 @@ final class EventCodec
             $columns = $floats[$id] ??= self::floatingColumns($schemas[$id]);
             $rows[$i] = Event::dml($kind, $database, $name, $schemas[$id],
                 self::convertFloats($before, $columns, false), self::convertFloats($after, $columns, false),
-                $timestamp, $sqlId === null ? null : $sql[$sqlId]);
+                $timestamp, $sqlId === null ? null : $sql[$sqlId], $beforeMembers, $afterMembers);
         }
         return $rows;
     }

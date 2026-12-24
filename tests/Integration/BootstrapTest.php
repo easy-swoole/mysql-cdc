@@ -18,7 +18,12 @@ final class BootstrapTest extends MySqlTestCase
 {
     public function testRestoredIndexesFollowTheOriginalDeclarations(): void
     {
-        $this->runInCoroutine(function (): void {
+        $this->withDatabase($this->verifySnapshot(...));
+    }
+
+    private function withDatabase(callable $test): void
+    {
+        $this->runInCoroutine(function () use ($test): void {
             $sql = new Connection($this->config);
             $db = 'cdc_bootstrap_' . bin2hex(random_bytes(6));
             $sql->connect();
@@ -30,7 +35,7 @@ final class BootstrapTest extends MySqlTestCase
                     $this->config->setServerId(19003);
                     $this->config->setSqlitePath(tempnam(sys_get_temp_dir(), 'cdc-bootstrap-'));
                     try {
-                        $this->verifySnapshot($sql, $db);
+                        $test($sql, $db);
                     } finally {
                         $this->removeCheckpoint();
                     }
@@ -39,6 +44,54 @@ final class BootstrapTest extends MySqlTestCase
                 }
             } finally {
                 $sql->close();
+            }
+        });
+    }
+
+    public function testImplicitIndexOriginAcrossInitialSnapshotAndDdlReplay(): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db): void {
+            $cdc = new MysqlCdc($this->config);
+            $cdc->initialize();
+            $statements = [
+                'CREATE TABLE p (id INT PRIMARY KEY)',
+                'CREATE TABLE implicit_t (a INT, b INT, CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES p(id))',
+                'CREATE TABLE explicit_t (a INT, b INT, KEY fk_b(a), CONSTRAINT fk_b FOREIGN KEY (a) REFERENCES p(id))',
+                'CREATE TABLE cloned_t LIKE implicit_t',
+                'CREATE TABLE dropped_t (a INT, b INT, CONSTRAINT fk_d FOREIGN KEY (a) REFERENCES p(id))',
+                'ALTER TABLE dropped_t DROP FOREIGN KEY fk_d',
+            ];
+            $continuous = new SchemaRepository();
+            foreach ($statements as $ddl) {
+                $sql->query($ddl);
+                $continuous->apply($db, $ddl);
+            }
+            $count = 0;
+            $cdc->setOnTransaction(static function () use ($cdc, &$count, $statements): void {
+                if (++$count === count($statements)) {
+                    $cdc->stop();
+                }
+            })->subscribe();
+            $restored = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->initialize());
+            $show = static fn(string $name) => $sql->query("SHOW CREATE TABLE {$name}")[0]['Create Table'];
+            self::assertSame($show('implicit_t'), str_replace(['explicit_t', 'fk_b'], ['implicit_t', 'fk_a'], $show('explicit_t')));
+            $initial = SchemaRepository::fromCheckpoint($cdc->reset());
+            foreach (['implicit_t' => 'fk_a', 'explicit_t' => 'fk_b', 'cloned_t' => 'fk_a', 'dropped_t' => 'fk_d'] as $name => $key) {
+                $known = $name === 'explicit_t' ? [] : [$key];
+                self::assertSame($known, $restored->getTable($db, $name)->implicitIndexes);
+                // 标准字典看不到来源。仅记录采集能力，不能按名称误删显式索引。
+                self::assertSame([], $initial->getTable($db, $name)->implicitIndexes);
+                $ddl = "ALTER TABLE {$name} ADD INDEX ab(a,b)";
+                $sql->query($ddl);
+                $actual = array_column($sql->query("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS
+                    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{$name}' ORDER BY INDEX_NAME"), 'INDEX_NAME');
+                self::assertSame($known ? ['ab'] : ['ab', $key], $actual, $name);
+                foreach ([$continuous, $restored, $initial] as $repository) {
+                    $repository->apply($db, $ddl);
+                    $indexes = array_keys($repository->getTable($db, $name)->indexes());
+                    sort($indexes);
+                    self::assertSame($repository === $initial ? ['ab', $key] : $actual, $indexes, $name);
+                }
             }
         });
     }

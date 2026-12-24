@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -31,6 +32,38 @@ final class RollbackTest extends SubscriptionTestCase
         ], $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
         $this->first = $first->nextPosition;
         $this->initial = $this->store->load();
+    }
+
+    #[TestWith(['rows'])]
+    #[TestWith(['subscribe'])]
+    #[TestWith(['seek'])]
+    public function testDdlRollbackStopsAllCompleteStreams(string $entry): void
+    {
+        $events = [$this->query('BEGIN'), $this->query('ALTER TABLE t RENAME COLUMN id TO b'),
+            $this->query('ROLLBACK'), $this->query('BEGIN'), ...$this->insert('t', 42), $this->query('COMMIT')];
+        try {
+            if ($entry === 'rows') {
+                foreach ((new SchemaDecoder($this->initial))->stream($events) as $row) {
+                    self::fail('不能用回滚的结构映射后续行');
+                }
+            } elseif ($entry === 'seek') {
+                $this->session->seek($this->initial, $events, $this->store);
+            } else {
+                $this->consume($events);
+            }
+            self::fail('应在 ROLLBACK 处停止');
+        } catch (BinlogException $error) {
+            self::assertStringContainsString('含 DDL 的事务回滚', $error->getMessage());
+            self::assertEquals($this->initial, $this->store->load());
+        }
+    }
+
+    public function testPriorCommittedDdlDoesNotAffectFollowingRollback(): void
+    {
+        $events = [$this->query('ALTER TABLE t RENAME COLUMN id TO b'), $this->query('BEGIN'),
+            ...$this->insert('t', 42), $this->query('ROLLBACK')];
+        $rows = iterator_to_array((new SchemaDecoder($this->initial))->stream($events));
+        self::assertSame(['b' => 42], $rows[0]->after);
     }
 
     #[TestWith([true])]

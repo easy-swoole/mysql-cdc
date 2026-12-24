@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\GroupLength;
 use EasySwoole\MysqlCdc\Binlog\QueryKind;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
+use EasySwoole\MysqlCdc\Event as ChangeEvent;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\TransactionStatus;
 
@@ -18,6 +19,7 @@ final class TransactionBoundary
     private TransactionPhase $phase = TransactionPhase::IDLE;
     private ?string $xaId = null;
     private ?int $expectedEnd = null;
+    private bool $hasDdl = false;
 
     public function inXa(): bool
     {
@@ -32,8 +34,9 @@ final class TransactionBoundary
         }
     }
 
-    public function accept(Event $event, string $file, QueryKind|XaCommand|null $control = null): TransactionStatus|XaPhase|null
-    {
+    public function accept(
+        Event $event, string $file, QueryKind|XaCommand|ChangeEvent|null $control = null,
+    ): TransactionStatus|XaPhase|null {
         $type = $event->type;
         if ($type->isHeartbeat()) {
             return null;
@@ -42,6 +45,11 @@ final class TransactionBoundary
             $this->finish();
             $this->phase = TransactionPhase::GROUP;
             $this->expectedEnd = GroupLength::declaredEnd($event, $file);
+        }
+        if ($control instanceof ChangeEvent) {
+            // 只记录已应用到本订阅的结构变化，不持有事件或历史表。
+            $this->hasDdl = true;
+            $control = null;
         }
         $end = $this->advance($event, $control);
         $closed = $end !== null;
@@ -54,6 +62,10 @@ final class TransactionBoundary
             GroupLength::check($event, $file, $this->expectedEnd, $closed, $control instanceof QueryKind ? $control : null);
         }
         if ($closed) {
+            if ($end === TransactionStatus::ROLLED_BACK && $this->hasDdl) {
+                throw new BinlogException('含 DDL 的事务回滚，无法继续使用临时结构');
+            }
+            $this->hasDdl = false;
             $this->phase = TransactionPhase::IDLE;
             $this->expectedEnd = $this->xaId = null;
         }

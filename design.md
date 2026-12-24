@@ -2,7 +2,7 @@
 
 **开发草案**　[验收场景和待决问题](RFC.md) · [入口](src/MysqlCdc.php) · [配置](src/Config.php) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [断点合并](#checkpoint-tracker) · [重连](#reconnect) · [阶段一](#phase1) · [阶段二](#sql-design) · [阶段三](#phase3) · [表匹配、文件跳转与扩展事件](#extended-design) · [GTID Set 与主备切换](#failover)
 
-> **当前断点格式为 v9，待决 XA 载荷为 v4。** [链式注册回调](RFC.md#subscription-callbacks)、单源续读和按 GTID 集合换源均已接入。见 [v9 验证记录](RFC.md#v9-results)。
+> **当前断点格式为 v9，待决 XA 载荷为 v5。** [链式注册回调](RFC.md#subscription-callbacks)、单源续读和按 GTID 集合换源均已接入。见 [v9 验证记录](RFC.md#v9-results)。
 
 一次订阅对应一个数据库、一个本地 SQLite 文件和一条活跃复制流。[第 9 节](#failover)说明如何用同一份订阅状态依次连接可信的复制节点。目标是在停机期间发生多次改表、日志轮转或 XA 分支交错时，仍按每笔事务发生时的字段含义交付数据。
 
@@ -636,7 +636,7 @@ $cdc->setOnTransaction(static function (Transaction $tx) use ($sync): void {
 
 SQLite 的普通位点 UPDATE 只在当前写连接内复用。带结构头的更新单独准备，两者都检查原 UUID、文件和位点，写事务失败或关闭连接时释放缓存语句。XA 恢复逐块校验。订阅构建独立集合，跳转时校验后直接释放该块。回调前结束 SQLite 读取，不能依赖回调后的分支记录继续遍历。
 
-表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点使用 v9，不迁移旧格式。XA 载荷使用 v4。结构在块内复用，来源 SQL 按语句跨块共享，按表提取浮点列名。仅将镜像中存在且非 NULL 的浮点值用 `pack('e')` 保存，恢复时按相同列名读取 8 字节小端 DOUBLE。由此消除 PHP 序列化浮点文本造成的舍入，同时保持 BLOB、普通字符串、NULL 和缺列原样。开发阶段只实现当前格式的读写。版本字段用于防止误读，遇到不匹配的记录就停止，不切换到旧解码逻辑，也不自动迁移或重置。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
+表定义通过 `SnapshotCodec::encodeTable()` 与 `decodeTable()` 往返，DDL 确认和 XA 准备共享有序列及表元数据的表示。断点使用 v9，不迁移旧格式。XA 载荷使用 v5。结构在块内复用，来源 SQL 按语句跨块共享，按表提取浮点列名。仅将镜像中存在且非 NULL 的浮点值用 `pack('e')` 保存，恢复时按相同列名读取 8 字节小端 DOUBLE。由此消除 PHP 序列化浮点文本造成的舍入，同时保持 BLOB、普通字符串、NULL 和缺列原样。开发阶段只实现当前格式的读写。版本字段用于防止误读，遇到不匹配的记录就停止，不切换到旧解码逻辑，也不自动迁移或重置。独立的 XA COMMIT 和 XA ROLLBACK 都恢复准备段并校验载荷摘要、结构和行数，处理成功后才在同一 SQLite 事务中删除准备段并推进位点。本段直接回滚不涉及待决表。监控接口仅取头部，不读取全部行。
 
 | 中断时刻 | 下次恢复会发生什么 |
 |---|---|
@@ -760,7 +760,7 @@ flowchart TD
 | 职责 | 输入与结果 |
 |---|---|
 | SqlBuilder | 读取一个 Event 的实际类型、历史库表名、列和镜像，组装一条 DML，或保留 DDL 原文 |
-| WhereBuilder | 从当前 before 选唯一键，给出按索引顺序排列的列和值，只供 UPDATE、DELETE 使用 |
+| TablePlan | 按 Table 复用可写列、自动更新时间列和候选键，按每行 before 选择定位键 |
 | ValueEncoder | 按历史 Column 和已解码值产生 SQL 表达式及其绑定值。SET、VALUES 和 WHERE 共用相同规则 |
 | Sql | 保留模板、参数和生成时已知的参数位置，负责按需输出纯文本 |
 
@@ -768,7 +768,7 @@ flowchart TD
 
 浮点正零和负零按符号区分。UPDATE 读取当前事件的 `getChangedColumns()`，移除生成列，按历史列序从 after 取值写入 SET。没有可写变化则拒绝生成。对 `attributes->onUpdate` 标识的时间列，已变化或仅在 after 出现时显式赋值，两侧都有且相等时自赋值，缺少 after 值时拒绝生成。自赋值不占参数，避免执行时自动写入当前时间。参见 [MySQL 自动更新时间列](https://dev.mysql.com/doc/refman/8.4/en/timestamp-initialization.html)。
 
-**定位始终读取当前 before。** 例如 id 从 100 改为 200，逆向事件的 before.id 为 200、after.id 为 100，因此相同的生成逻辑会写回 100 并定位 200。WhereBuilder 先检查 PRIMARY，再依次检查 `Table::indexes()` 中的其他唯一索引。各键必须由完整的 NOT NULL 普通列构成，排除前缀、表达式、生成列和含缺失值或 NULL 的候选。只选一个合格键，不拼接不同索引的部分列。SET 参数始终先于 WHERE，见 [S52](RFC.md#sql-cases)。
+**定位始终读取当前 before。** 例如 id 从 100 改为 200，逆向事件的 before.id 为 200、after.id 为 100，因此相同的生成逻辑会写回 100 并定位 200。TablePlan 先检查 PRIMARY，再依次检查 `Table::indexes()` 中的其他唯一索引。各键必须由完整的 NOT NULL 普通列构成，排除前缀、表达式、生成列和含缺失值或 NULL 的候选。只选一个合格键，不拼接不同索引的部分列。SET 参数始终先于 WHERE，见 [S52](RFC.md#sql-cases)。
 
 ### 7.3 让预处理与纯文本保持一致
 
@@ -787,7 +787,7 @@ MySQL 的[参数标记](https://dev.mysql.com/doc/refman/8.4/en/prepare.html)只
 | BINARY、VARBINARY、BLOB | `UNHEX(?)`，大写十六进制字符串 | `UNHEX('00FF')`，空字节串写作 `UNHEX('')` |
 | CHAR、VARCHAR、TEXT | `CONVERT(UNHEX(?) USING cs)`，原列字节的十六进制 | cs 为历史列字符集，保留 latin1 等非 UTF-8 字节 |
 | JSON | `CAST(CONVERT(UNHEX(?) USING utf8mb4) AS JSON)`，JSON 文本的十六进制 | 以解码后的 JSON 逻辑值为准，不承诺恢复内部二进制布局及原生扩展类型 |
-| ENUM、SET | `CAST(? AS UNSIGNED)`，历史成员对应的序号或掩码十进制字符串 | 按声明顺序精确匹配，不能唯一还原时拒绝生成 |
+| ENUM、SET | `CAST(? AS UNSIGNED)`，历史成员对应的序号或掩码十进制字符串 | 优先使用日志原始数值，缺少原值时只允许唯一还原 |
 | 空间列 | `ST_GeomFromWKB(UNHEX(?), 0)`，去掉 4 字节 SRID 后的 WKB 十六进制 | 首版仅接受 SRID 0，其他情况拒绝生成 |
 
 字符串参数只包含约定格式的数字、日期时间或十六进制字符。任意业务字节均先转十六进制，避免连接字符集或反斜线模式改变含义。对象中的参数是**实际绑定值**，例如二进制 `00FF` 对应四个 ASCII 字符 `'00FF'`。编码规则参考 MySQL 的[类型转换](https://dev.mysql.com/doc/refman/8.4/en/cast-functions.html)、[UNHEX](https://dev.mysql.com/doc/refman/8.4/en/string-functions.html)、[ENUM](https://dev.mysql.com/doc/refman/8.4/en/enum.html)、[SET](https://dev.mysql.com/doc/refman/8.4/en/set.html) 和 [WKB 构造函数](https://dev.mysql.com/doc/refman/8.4/en/gis-wkb-functions.html)。
@@ -919,7 +919,7 @@ flowchart LR
 
 - 阶段一的缺失决策与阶段三的跳转共用事务处理逻辑。区分真实空记录与缺失。只比较结果是否严格等于 true。订阅时先合并确认未刷新的完整事务及核准的结束段，再响应停止。拒绝或异常绝不触发尾部刷新。
 - `forgetPendingXa(string $xid): void` 在订阅锁内按查询返回的 XID 原串原子删除单条本地准备记录，不解析其他写法，不执行源端命令、不改变位点。重复 PREPARE 仅对 XID 唯一性冲突报 `XA_ALREADY_EXISTS`，不覆盖旧值。待决查询从分支头返回 `payload_bytes`，不解码行。结构刷新后旧 XA 的 SQL 仍用历史列名，目标结构由调用方核对。
-- 阶段二的 SET 空集合仅在无歧义时编码为掩码 0。先判定实际可写变化，再处理时间列自赋值。定位字符集和 COLLATE 必须来自同一历史列。
+- 阶段二的 SET 空集合按原位图编码，缺少原值时仅在无歧义时编码为掩码 0。先判定实际可写变化，再处理时间列自赋值。定位字符集和 COLLATE 必须来自同一历史列。
 - 跳转在主库同目录独立暂存，锁文件登记随机后缀 `.seek.<32 位十六进制>`。释放锁时清理工作库及其附属文件，若进程中断，下次持锁者只清理已登记的文件。只记录新准备段和旧记录删除标记。按临时新增、删除标记、原库的顺序读取。原分支结束后同名重用不能使已删除的旧载荷重新可见。
 - 最终将暂存文件通过 ATTACH 作为只读来源。正式库一个写事务内核对原断点、按标记删除旧 XID、用 INSERT SELECT 合入新记录并更新结构和位点。WAL 下不依赖跨库写事务的原子性，避免载荷经过 PHP 全量复制。临时文件永远不是恢复依据。指定起点重置要求当前目标库存在，无法采集时不发布。
 
@@ -1390,7 +1390,7 @@ flowchart LR
     B --> S[XA 按序号恢复]
 ```
 
-同一语句共用一个只读来源对象，两个文本相同的语句仍是独立对象。内存估算按语句计一次原文，块目标按行开销和新增来源估算，续块不重复计费。只保存命中行需要的来源。块内 SQL 按序编号，跨块只允许延续上一块末行的来源。XA v4 按序读取时只保留最后一个来源，逐块校验，恢复至文件时沿用原始块。匿名文件额外保存可直接定位来源的偏移，支持冷启动倒序及下标访问，避免全事务字典和逐块回溯。事件集合持有文件，用户保留集合时不提前关闭。SQLite 表结构仍为 v9，开发期不迁移旧 XA 载荷。
+同一语句共用一个只读来源对象，两个文本相同的语句仍是独立对象。内存估算按语句计一次原文，块目标按行开销和新增来源估算，续块不重复计费。只保存命中行需要的来源。块内 SQL 按序编号，跨块只允许延续上一块末行的来源。XA v5 按序读取时只保留最后一个来源，逐块校验，恢复至文件时沿用原始块。匿名文件额外保存可直接定位来源的偏移，支持冷启动倒序及下标访问，避免全事务字典和逐块回溯。事件集合持有文件，用户保留集合时不提前关闭。SQLite 表结构仍为 v9，开发期不迁移旧 XA 载荷。
 
 ### 15.3 完整事务的处理
 
@@ -1517,3 +1517,32 @@ flowchart TD
 ```
 
 调用方在回调返回前完成可靠交付。SQLite 只合并已处理的进度，DDL、XA、轮转及正常停止均可提前刷新。下游已成功但本地尚未持久化时可能重放，去重由调用方处理。没有下游批量回调、单独 ACK 或 onBeforeFlush。
+
+<a id="member-and-layout"></a>
+
+## 字段原值、完整流边界和 SQL 结构复用
+
+对应 [S302 至 S309](RFC.md#member-cases)。
+
+```mermaid
+flowchart TD
+    A[TABLE_MAP 与历史 Table] --> B[Layout 校验]
+    B --> C[RowDecoder]
+    C --> D[展示镜像与成员原值]
+    D --> E[Event]
+    E --> F[文件缓存及 XA v5]
+    F --> G[恢复事件]
+    G --> H[变更判断与 SQL]
+    E --> H
+    E --> I[交换镜像及原值]
+    I --> H
+    J[按 Table 缓存候选键和可写列] --> H
+```
+
+1. **保留原值**　只对实际记录且非 NULL 的 ENUM 和 SET 附带前后序号或无符号位图。行解码按物理序号记录，StatementContext 与展示镜像一起映射列名。getBefore 和 getAfter 仍返回原有标量数组。变更检测同时比较两侧原值。定位取 before，赋值取 after。ENUM 0 无法保证写回，拒绝生成。逆向事件交换两侧，EventCodec 同时估算、编码和恢复，文件与 XA 共用。没有成员列时不构造逐字段对象。
+2. **统一判定**　普通字符列和 ENUM、SET 各自按类别计数。复用 Collation 规范化已提供的编号，二进制列使用 binary，冲突在创建 RowDecoder 前拒绝。没有元数据时不查当前库。TransactionBoundary 在完整流内记录本组是否实际演进订阅结构，组尾统一拒绝含结构变化的普通回滚。rows 仍逐行返回，不缓存整笔事务。只提供片段的独立 decode 保持原契约。
+3. **SQL 复用**　SQL 模块以 WeakMap 按不可变 Table 身份惰性缓存结构信息。值只引用列和候选列表，不引用表、事件或镜像。主键优先，每行依据 before 重新选择完整候选。DDL 产生新 Table 后自然隔离。未调用 toSql 的消费者无额外建表开销。
+
+**外键索引**　[两版 InnoDB 实测](RFC.md#member-results)表明，STATISTICS 和 SHOW CREATE 无法区分自动建立的索引与显式同名索引。LIKE 复制和 DROP FOREIGN KEY 后仍可能触发自动替换。连续 DDL 已知的隐式来源随 SQLite 快照保存。仅从字典初始化时保留已有索引，不按约束名或当前外键列表推断来源。此时后续新增覆盖索引可能导致普通索引清单与源库不同。引入 UNKNOWN 枚举本身无法恢复该信息，本轮不改索引模型。
+
+**独立进程查询**　轻量级断点查询保留待决。运行态查询沿用 getState()，不为此增加定时器、后台连接或 SQLite 轮询。

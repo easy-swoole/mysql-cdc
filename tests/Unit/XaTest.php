@@ -188,9 +188,9 @@ final class XaTest extends TestCase
         self::assertNull($store->load());
     }
 
-    #[TestWith([3, 1, false])]
-    #[TestWith([4, 1, true])]
-    #[TestWith([4, 0, false])]
+    #[TestWith([4, 1, false])]
+    #[TestWith([5, 1, true])]
+    #[TestWith([5, 0, false])]
     public function testValidDigestCannotHideInvalidPayload(int $version, int $count, bool $corruptBody): void
     {
         $events = self::stream();

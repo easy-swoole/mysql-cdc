@@ -10,6 +10,9 @@ final class RowChange
     public function __construct(
         public readonly ?array $before,
         public readonly ?array $after,
+        /** @internal 非空 ENUM 和 SET 的原始数值，按物理列号保存。 */
+        public readonly array $beforeMembers = [],
+        public readonly array $afterMembers = [],
     ) {
     }
 }

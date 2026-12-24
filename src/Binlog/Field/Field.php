@@ -22,8 +22,10 @@ final class Field
     ) {
     }
 
-    public function read(Reader $input): int|float|string
+    /** 成员的空字符串可能对应不同序号，原值随展示值交给行解码器。 */
+    public function read(Reader $input, int|string|null &$member = null): int|float|string
     {
+        $member = null;
         return match ($this->type) {
             FieldType::TINY, FieldType::SHORT, FieldType::INT24, FieldType::LONG, FieldType::LONGLONG
                 => $this->integer($input),
@@ -36,8 +38,8 @@ final class Field
                 => Temporal::decode($input, $this->type, $this->scale),
             FieldType::STRING, FieldType::VARCHAR => $this->string($input),
             FieldType::BIT => self::mask(strrev($input->take(intdiv($this->size + 7, 8)))),
-            FieldType::ENUM => $this->enum($input->unsigned($this->size)),
-            FieldType::SET => $this->set($input->take($this->size)),
+            FieldType::ENUM => $this->enum($member = $input->unsigned($this->size)),
+            FieldType::SET => $this->set($input->take($this->size), $member),
             FieldType::BLOB, FieldType::GEOMETRY => $input->take($input->unsigned($this->size)),
             FieldType::JSON => BinaryJson::decode($this->jsonBytes($input)),
         };
@@ -94,10 +96,11 @@ final class Field
         return $index === 0 ? '' : ($this->members[$index - 1] ?? throw new BinlogException('ENUM 编号越界'));
     }
 
-    private function set(string $bytes): int|string
+    private function set(string $bytes, int|string|null &$member): int|string
     {
+        $member = self::mask($bytes);
         if (!$this->members) {
-            return self::mask($bytes);
+            return $member;
         }
         $selected = [];
         for ($i = 0; $i < $this->size * 8; ++$i) {

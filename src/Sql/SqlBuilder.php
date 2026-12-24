@@ -17,7 +17,7 @@ final class SqlBuilder
     private array $parameters = [];
     private array $offsets = [];
 
-    private function __construct(private readonly Event $event)
+    private function __construct(private readonly Event $event, private readonly TablePlan $plan)
     {
     }
 
@@ -27,7 +27,7 @@ final class SqlBuilder
         if ($type === EventType::DDL) {
             return new Sql($type, $event->getSql(), [], []);
         }
-        $builder = new self($event);
+        $builder = new self($event, TablePlan::forTable($event->getSchema()));
         $target = self::quote($event->getDatabase()) . '.' . self::quote($event->getTable());
         if ($type === EventType::INSERT) {
             $builder->insert($target);
@@ -37,7 +37,7 @@ final class SqlBuilder
             } else {
                 $builder->sql = "DELETE FROM {$target}";
             }
-            foreach (WhereBuilder::locator($event) as $i => $column) {
+            foreach ($builder->plan->locator($event) as $i => $column) {
                 $builder->sql .= ($i ? ' AND ' : ' WHERE ') . self::quote($column->name) . ' = ';
                 $builder->value($column, true);
             }
@@ -64,8 +64,7 @@ final class SqlBuilder
 
     private function insert(string $target): void
     {
-        $columns = array_values(array_filter($this->event->getSchema()->columns(),
-            static fn(Column $column) => $column->isWritable()));
+        $columns = array_values($this->plan->writable);
         $names = array_map(static fn(Column $column) => self::quote($column->name), $columns);
         $this->sql = "INSERT INTO {$target} (" . implode(', ', $names) . ') VALUES (';
         foreach ($columns as $i => $column) {
@@ -78,17 +77,11 @@ final class SqlBuilder
     private function update(string $target): void
     {
         $changed = array_fill_keys($this->event->getChangedColumns(), true);
-        $columns = array_filter($this->event->getSchema()->columns(), static fn(Column $c) => $c->isWritable());
-        if (!array_filter($columns, static fn(Column $c) => isset($changed[$c->name]))) {
-            throw new SqlGenerationException('NO_WRITABLE_CHANGE', $this->event);
-        }
+        $columns = $this->plan->assignments($this->event, $changed);
         $this->sql = "UPDATE {$target} SET ";
         $separator = '';
         foreach ($columns as $column) {
             $name = $column->name;
-            if (!isset($changed[$name]) && $column->attributes->onUpdate === null) {
-                continue;
-            }
             $this->sql .= $separator . self::quote($name) . ' = ';
             if (isset($changed[$name]) || !array_key_exists($name, $this->event->getAfter())) {
                 $this->value($column);

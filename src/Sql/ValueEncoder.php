@@ -24,9 +24,10 @@ final class ValueEncoder
             throw new SqlGenerationException('UNSUPPORTED_VALUE', $event, $column->name);
         }
         if ($base === Type::ENUM || $base === Type::SET) {
-            $number = self::memberNumber($base, $type->members, $value);
-            if ($number !== null) {
-                return ['CAST(? AS UNSIGNED)', $number];
+            $numbers = $locator ? $event->beforeMembers : $event->afterMembers;
+            $number = $numbers[$column->name] ?? self::memberNumber($base, $type->members, $value);
+            if ($number !== null && !($base === Type::ENUM && $number === 0)) {
+                return ['CAST(? AS UNSIGNED)', (string) $number];
             }
         } elseif ($type->isBinary()) {
             return ['UNHEX(?)', strtoupper(bin2hex($value))];

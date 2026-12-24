@@ -50,7 +50,7 @@ final class FloatPrecisionTest extends TestCase
             XaStore::create($db);
             XaStore::prepare($db, new Transaction(new TransactionMetadata(null, null, 1, 's', 'log.1', 4, 104, 1), $buffer->finish(), [],
                 XaPhase::PREPARE, 'a'));
-            self::assertSame(4, XaStore::pending($db)[0]['version']);
+            self::assertSame(5, XaStore::pending($db)[0]['version']);
             $end = new Transaction(new TransactionMetadata(null, null, 1, 's', 'log.1', 104, 204, 2), [], [], XaPhase::COMMIT, 'a');
             self::assertSame(count($changes), $db->query('SELECT count(*) FROM cdc_xa_chunk')->fetchColumn());
             $restored = XaStore::restore($db, $end, new EventBuffer(new BufferOptions(1)), allowPartialRowImages: true)->getEvents();

@@ -62,19 +62,22 @@ final class RowDecoder
                 yield $this->partialRow($input, $first, $second, $json, $rows->afterBitmap);
                 continue;
             }
-            $image = $this->image($input, $first);
-            yield match ($event->type) {
-                EventType::WRITE_ROWS => new RowChange(null, $image),
-                EventType::DELETE_ROWS => new RowChange($image, null),
-                EventType::UPDATE_ROWS => new RowChange($image, $this->image($input, $second)),
-            };
+            $members = $afterMembers = [];
+            $image = $this->image($input, $first, $members);
+            if ($event->type === EventType::WRITE_ROWS) {
+                yield new RowChange(null, $image, afterMembers: $members);
+            } else {
+                $after = $second === null ? null : $this->image($input, $second, $afterMembers);
+                yield new RowChange($image, $after, $members, $afterMembers);
+            }
         }
     }
 
     /** 只为带差异的列保留可修改树。临时游标和树在交出每一行前释放。 */
     private function partialRow(Reader $input, array $first, array $second, array $json, string $afterBitmap): RowChange
     {
-        $before = $this->image($input, $first, deferJson: true);
+        $beforeMembers = $afterMembers = [];
+        $before = $this->image($input, $first, $beforeMembers, deferJson: true);
         $changes = $this->changes($input, $json, $afterBitmap, $before);
         foreach ($json as $index) {
             if (!isset($before[$index])) {
@@ -93,7 +96,8 @@ final class RowDecoder
                 throw $this->columnFailure($index, $error);
             }
         }
-        return new RowChange($before, $this->image($input, $second, changes: $changes));
+        $after = $this->image($input, $second, $afterMembers, changes: $changes);
+        return new RowChange($before, $after, $beforeMembers, $afterMembers);
     }
 
     private function present(string $bitmap): array
@@ -135,8 +139,9 @@ final class RowDecoder
         return $changes;
     }
 
-    private function image(Reader $input, array $columns, bool $deferJson = false, array $changes = []): array
-    {
+    private function image(
+        Reader $input, array $columns, array &$members, bool $deferJson = false, array $changes = [],
+    ): array {
         $image = [];
         $index = null;
         try {
@@ -152,8 +157,13 @@ final class RowDecoder
                     $image[$index] = JsonDiff::apply($changes[$index], $field->jsonBytes($input));
                 } elseif ($deferJson && !$null && $field->type === FieldType::JSON) {
                     $image[$index] = $field->deferJson($input);
+                } elseif ($null) {
+                    $image[$index] = null;
                 } else {
-                    $image[$index] = $null ? null : $field->read($input);
+                    $image[$index] = $field->read($input, $member);
+                    if ($member !== null) {
+                        $members[$index] = $member;
+                    }
                 }
             }
         } catch (ProtocolException | BinlogException | \JsonException $error) {

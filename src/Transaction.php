@@ -184,7 +184,7 @@ final class Transaction
                 }
             }
             $result->append(Event::dml($type, $event->getDatabase(), $event->getTable(), $event->getSchema(),
-                $after, $before, $event->getTimestamp(), null));
+                $after, $before, $event->getTimestamp(), null, $event->afterMembers, $event->beforeMembers));
         }
         return $result->finish();
     }

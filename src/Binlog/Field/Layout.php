@@ -9,6 +9,9 @@ use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Schema\Builder\Charset;
 use EasySwoole\MysqlCdc\Schema\Enum\ColumnTypeEnum as Base;
+use EasySwoole\MysqlCdc\Schema\Collation;
+use EasySwoole\MysqlCdc\Schema\Column;
+use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\Table;
 
 /** @internal 按物理列序号展开 TABLE_MAP。可选字段的下标只统计对应类别的列。 */
@@ -23,13 +26,14 @@ final class Layout
         }
         $optional = self::optional($map->optionalMetadata);
         $signs = $optional[1] ?? null;
-        $collations = self::collations($optional);
+        $collations = self::collations($optional, 2, 3);
+        $memberCollations = self::collations($optional, 10, 11);
         $names = isset($optional[4]) && $schema ? new Reader($optional[4]) : null;
         $enums = new Reader($optional[6] ?? '');
         $sets = new Reader($optional[5] ?? '');
         $meta = new Reader($map->metadata);
         $fields = [];
-        $numeric = $character = 0;
+        $numeric = $character = $member = 0;
         for ($i = 0; $i < $map->columnCount; ++$i) {
             $code = ord($map->columnTypes[$i]);
             $type = FieldType::tryFrom($code) ?? throw new BinlogException("列 {$i} 不支持的类型码：{$code}");
@@ -58,14 +62,17 @@ final class Layout
                 }
                 $unsigned = $flag;
             }
+            // 两套排序规则按各自类别编号，ENUM/SET 的底层类型也可能是 STRING。
             if (in_array($type, [FieldType::STRING, FieldType::VARCHAR, FieldType::BLOB], true)) {
-                $collation = $collations[$character++] ?? $collations[-1] ?? null;
+                $collation = self::collationAt($collations, $character++, $columns[$i] ?? null, $i);
                 if ($collation !== null) {
-                    if ($column && $type === FieldType::STRING && $binary !== ($collation === 63)) {
-                        throw new BinlogException("列 {$i} 的二进制属性与 TABLE_MAP 不一致");
-                    }
                     $binary = $collation === 63;
                 }
+                if ($column) {
+                    self::checkWidth($columns[$i], $size, $i);
+                }
+            } elseif ($type === FieldType::ENUM || $type === FieldType::SET) {
+                self::collationAt($memberCollations, $member++, $columns[$i] ?? null, $i);
             }
             if (($type === FieldType::ENUM && isset($optional[6]))
                 || ($type === FieldType::SET && isset($optional[5]))) {
@@ -79,6 +86,10 @@ final class Layout
             $fields[] = new Field($type, $size, $scale, $unsigned, $binary, $members);
         }
         if ($meta->remaining() || $enums->remaining() || $sets->remaining() || $names?->remaining()
+            || (isset($optional[3]) && count($collations) !== $character)
+            || (isset($optional[11]) && count($memberCollations) !== $member)
+            || (isset($optional[2]) && max(array_keys($collations)) >= $character)
+            || (isset($optional[10]) && max(array_keys($memberCollations)) >= $member)
             || ($signs !== null && strlen($signs) !== intdiv($numeric + 7, 8))) {
             throw new BinlogException('TABLE_MAP 元数据与列清单不匹配');
         }
@@ -154,23 +165,57 @@ final class Layout
         return $fields;
     }
 
-    private static function collations(array $optional): array
+    /** 默认编号存于 -1，例外编号和逐列清单都从 0 开始。 */
+    private static function collations(array $optional, int $default, int $list): array
     {
         $result = [];
-        if (isset($optional[2])) {
-            $input = new Reader($optional[2]);
+        if (isset($optional[$default])) {
+            $input = new Reader($optional[$default]);
             $result[-1] = $input->length();
             while ($input->remaining()) {
                 $index = $input->length();
                 $result[$index] = $input->length();
             }
-        } elseif (isset($optional[3])) {
-            $input = new Reader($optional[3]);
+        } elseif (isset($optional[$list])) {
+            $input = new Reader($optional[$list]);
             while ($input->remaining()) {
                 $result[] = $input->length();
             }
         }
         return $result;
+    }
+
+    private static function collationAt(array $ids, int $offset, ?Column $column, int $index): ?int
+    {
+        $id = $ids[$offset] ?? $ids[-1] ?? null;
+        if ($column !== null && $id !== null) {
+            $expected = Collation::name($column->collation ?? 'binary');
+            try {
+                $actual = Collation::name($id);
+            } catch (SchemaException $error) {
+                throw new BinlogException("列 {$index} 无法识别 TABLE_MAP 排序规则 {$id}", 0, $error);
+            }
+            if ($expected !== $actual) {
+                throw new BinlogException("列 {$index} 的排序规则与 TABLE_MAP 不一致：{$expected} / {$actual}");
+            }
+        }
+        return $id;
+    }
+
+    private static function checkWidth(Column $column, int $size, int $index): void
+    {
+        $type = $column->columnType;
+        // TEXT/BLOB 记录长度前缀占用的字节数，字符串记录声明的最大字节数。
+        $expected = match ($type->base) {
+            Base::TINYBLOB, Base::TINYTEXT => 1,
+            Base::BLOB, Base::TEXT => 2,
+            Base::MEDIUMBLOB, Base::MEDIUMTEXT => 3,
+            Base::LONGBLOB, Base::LONGTEXT => 4,
+            default => $type->length * Charset::width($column->charset ?? 'binary'),
+        };
+        if ($expected !== $size) {
+            throw new BinlogException("列 {$index} 的字节宽度与 TABLE_MAP 不一致：{$expected} / {$size}");
+        }
     }
 
     /** FULL 中的成员按列字符集编码。具名行使用历史成员值，binary 保留原字节。 */

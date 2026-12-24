@@ -67,6 +67,7 @@ final class TransactionAssembler
 
     public function add(
         Event $event, TableMap $map, Table $table, ?array $before, ?array $after, ?RowsQuery $source,
+        array $beforeMembers, array $afterMembers,
     ): void {
         $type = match ($event->type) {
             EventType::WRITE_ROWS => ChangeType::INSERT,
@@ -74,13 +75,13 @@ final class TransactionAssembler
             EventType::DELETE_ROWS => ChangeType::DELETE,
         };
         $this->changes->append(ChangeEvent::dml($type, $map->database, $map->table, $table,
-            $before, $after, $event->timestamp, $source));
+            $before, $after, $event->timestamp, $source, $beforeMembers, $afterMembers));
     }
 
     public function accept(
         Event $event, string $file, ChangeEvent|QueryKind|XaCommand|null $query = null,
     ): ?Transaction {
-        $end = $this->boundary->accept($event, $file, $query instanceof ChangeEvent ? null : $query);
+        $end = $this->boundary->accept($event, $file, $query);
         if ($event->type->isGroupHeader()) {
             $this->start = self::position($event);
             $this->group = $event->data;
@@ -95,9 +96,6 @@ final class TransactionAssembler
         }
         if ($end === null) {
             return null;
-        }
-        if ($end === TransactionStatus::ROLLED_BACK && $this->ddlEvents) {
-            throw new BinlogException('含 DDL 的事务回滚，无法继续使用临时结构');
         }
         $xid = match ($event->type) {
             EventType::XID => $event->data->xid,

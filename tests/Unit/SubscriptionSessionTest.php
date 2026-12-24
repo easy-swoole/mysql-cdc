@@ -199,6 +199,34 @@ final class SubscriptionSessionTest extends SubscriptionTestCase
         self::assertSame($this->position, $this->store->load()->position);
     }
 
+    public function testConflictingCharacterLayoutStopsAtMapAndPreservesCheckpoint(): void
+    {
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t(s VARCHAR(8) CHARACTER SET latin1)')],
+            $this->store, null);
+        $start = $this->store->load();
+        foreach ([[8, 11], [9, 8], [8, 8]] as [$width, $collation]) {
+            $this->position = $start->position;
+            $map = pack('Vvv', 1, 0, 1) . "\4test\0\1t\0\1\x0f\2" . pack('v', $width) . "\1\3\1" . chr($collation);
+            $events = [$this->query('BEGIN'), $this->nextEvent(EventType::TABLE_MAP, $map),
+                $this->nextEvent(EventType::WRITE_ROWS, pack('Vvvv', 1, 0, 1, 2) . "\1\1\0\1\xe9"), $this->query('COMMIT')];
+            $delivered = [];
+            try {
+                (new SubscriptionSession())->subscribe($start, $events, $this->store,
+                    static function (Transaction $tx) use (&$delivered) {
+                        $delivered[] = $tx->getEvents()[0]->getAfter();
+                    });
+                self::assertSame([8, 8], [$width, $collation]);
+                self::assertSame([['s' => "\xe9"]], $delivered);
+                self::assertSame($this->position, $this->store->load()->position);
+            } catch (BinlogException $error) {
+                self::assertNotSame([8, 8], [$width, $collation]);
+                self::assertStringContainsString('TABLE_MAP 下一位置', $error->getMessage());
+                self::assertSame([], $delivered);
+                self::assertEquals($start, $this->store->load());
+            }
+        }
+    }
+
     public function testWrongByteOrderCannotAcknowledgeAndCorrectMapCanRetry(): void
     {
         $this->session->subscribe($this->initial, [$this->query(

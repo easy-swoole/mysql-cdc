@@ -26,6 +26,67 @@ final class RowDecoderTest extends TestCase
         o DATETIME(3), p TIME(6), q TIMESTAMP(3), r DATE, s POINT, t INT AS (a+1), u INT AS (a+2) STORED,
         v INT INVISIBLE) DEFAULT CHARSET utf8mb4";
 
+    #[TestWith(["\3\1\10"])]
+    #[TestWith(["\2\3\10\2\77"])]
+    #[TestWith(["\13\2\10\10"])]
+    #[TestWith(["\12\3\10\1\10"])]
+    public function testCollationsCannotReferToMissingColumns(string $optional): void
+    {
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('元数据与列清单不匹配');
+        new RowDecoder(self::map("\x0f\xfe\xfc", "\10\0\xf7\1\2", $optional)->data);
+    }
+
+    #[TestWith(["\3\1\10"])]
+    #[TestWith(["\2\1\10"])]
+    public function testCharacterMetadataWithoutColumnNames(string $optional): void
+    {
+        $map = self::map("\x0f", pack('v', 8), $optional)->data;
+        foreach (['latin1_swedish_ci', 'ascii_general_ci', 'latin1_bin', 'binary'] as $collation) {
+            $schema = new SchemaRepository();
+            $schema->apply('d', "CREATE TABLE t(s VARCHAR(8) COLLATE {$collation})");
+            try {
+                new RowDecoder($map, $schema->getTable('d', 't'));
+                self::assertSame('latin1_swedish_ci', $collation);
+            } catch (BinlogException $error) {
+                self::assertNotSame('latin1_swedish_ci', $collation);
+                self::assertStringContainsString('排序规则', $error->getMessage());
+            }
+        }
+    }
+
+    #[TestWith(["\2\3\10\1\x3f\12\3\13\1\10"])]
+    #[TestWith(["\3\2\10\x3f\13\2\13\10"])]
+    public function testCharacterAndMemberOffsetsAreIndependent(string $optional): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('d', "CREATE TABLE t(a TEXT, b ENUM('x') CHARACTER SET ascii, c INT,
+            d BLOB, e SET('a')) CHARACTER SET latin1");
+        $map = self::map("\xfc\xfe\3\xfc\xfe", "\2\xf7\1\2\xf8\1", $optional)->data;
+        new RowDecoder($map, $schema->getTable('d', 't'));
+        $schema->apply('d', "ALTER TABLE t MODIFY e SET('a') CHARACTER SET ascii");
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('列 4 的排序规则');
+        new RowDecoder($map, $schema->getTable('d', 't'));
+    }
+
+    #[TestWith(['CHAR(2)', "\xfe", "\xfe\10", "\xfe\2"])]
+    #[TestWith(['BINARY(2)', "\xfe", "\xfe\2", "\xfe\3"])]
+    #[TestWith(['VARBINARY(8)', "\x0f", "\10\0", "\11\0"])]
+    #[TestWith(['VARCHAR(64)', "\x0f", "\0\1", "\xff\0"])]
+    #[TestWith(['TEXT', "\xfc", "\2", "\3"])]
+    #[TestWith(['MEDIUMBLOB', "\xfc", "\3", "\4"])]
+    public function testPhysicalWidthWithoutOptionalMetadata(string $type, string $code, string $good, string $bad): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('d', "CREATE TABLE t(s {$type}) CHARACTER SET utf8mb4");
+        $table = $schema->getTable('d', 't');
+        new RowDecoder(self::map($code, $good)->data, $table);
+        $this->expectException(BinlogException::class);
+        $this->expectExceptionMessage('字节宽度');
+        new RowDecoder(self::map($code, $bad)->data, $table);
+    }
+
     #[TestWith(['fields80-minimal', false])]
     #[TestWith(['fields80-minimal', true])]
     #[TestWith(['fields84-full', false])]

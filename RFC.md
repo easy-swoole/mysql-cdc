@@ -2,7 +2,7 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和待决事项。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-> **开发版使用 v9 断点和 v4 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v9 验证记录](#v9-results)。
+> **开发版使用 v9 断点和 v5 待决 XA 载荷，不迁移旧格式。** 通过 [setter 注册回调](#subscription-callbacks)，再调用 `subscribe()`。默认同源直接续读，启用 [GTID 模式](#failover)可切换到同一复制历史的其他节点。已实现手动 [SQLite 整理](#vacuum)和[独立视图变更组检查](#special-events)。见 [v9 验证记录](#v9-results)。
 
 [三阶段实现](#roadmap) · [支持范围](#scope) · [启动与清空](#startup) · [订阅回调](#subscription-callbacks) · [特殊 Binlog 事件](#special-events) · [直接续读](#direct-resume) · [GTID Set 与主备切换](#failover) · [切换验收](#failover-cases) · [表匹配和扩展事件](#extended) · [兼容性验证入口](#compatibility-cli) · [SQLite 空间回收](#vacuum) · [DDL 解析边界](#ddl-scope) · [字段值](#values) · [改表与分区](#ddl-examples) · [回滚交付](#rollback) · [断点策略](#checkpoint-policy) · [断线重连](#disconnect) · [运行状态与限制](#runtime) · [事务时间与指标](#metrics) · [逆向事件与 SQL](#sql-replay) · [逆向与 SQL 验收](#sql-cases) · [故障定位](#diagnosis) · [场景矩阵](#scenarios) · [新增验收](#review-cases) · [验证进度](#verification) · [实测记录](#baseline) · [规模验证](#capacity) · [待决问题](#open)
 
@@ -350,7 +350,7 @@ INSERT INTO shop.staging VALUES (7), (8);
 ### 如何判定交付正确
 
 - 提交与回滚遵守相同的确认规则。主动过滤后直接返回或返回 `false` 都视为处理成功。抛异常终止本次订阅。回调中 `stop()` 后正常返回，仍确认本笔。只有本地写入成功才算确认。业务处理与本地确认之间发生中断，允许重新交付未确认事务。不得漏掉应交付的结束段或重发已确认的事务。
-- 比较列序和值时保留类型，显式区分缺列、NULL、空串和二进制值。`isBeforeImageComplete()` 和 `isAfterImageComplete()` 对缺列及不适用的镜像都返回 false。UPDATE 的 `getChangedColumns()` 包含值不同及仅在后镜像出现的列，浮点正负零按符号区分，旧值缺失时无法判定等值写入。
+- 比较列序和值时保留类型，显式区分缺列、NULL、空串和二进制值。`isBeforeImageComplete()` 和 `isAfterImageComplete()` 对缺列及不适用的镜像都返回 false。UPDATE 的 `getChangedColumns()` 包含值不同及仅在后镜像出现的列，ENUM 和 SET 同时比较原始数值，浮点正负零按符号区分，旧值缺失时无法判定等值写入。
 
 <a id="checkpoint-policy"></a>
 
@@ -503,7 +503,7 @@ $config->setTransactionBufferBytes(8 * 1024 * 1024);
 - XA 的交付范围在准备时确定。过滤后零行仍持久化准备记录。重启变更规则后旧分支按准备时的结果交付，即使该表已被排除。不会补回以前未收集的行。新规则从实际重读的断点生效，可能改变未落盘批次的重放结果。
 - `tempDir` 留空或默认使用 `sys_get_temp_dir()`，使用已存在的本地可写目录。`transactionBufferBytes` 为正整数，默认 8 MiB，按事件估算开销决定何时转入临时文件。它与两个硬限制独立，不能限制单包、单行、单块、结构或应用持有对象的峰值。临时文件只在溢出时创建，读写失败抛 `TransactionBufferException`，不重连、不确认失败事务。文件由事件集合持有，释放最后引用后回收，不能用于恢复。
 - 业务始终按完整事务同步回调。`getEvents()` 和 `toBackEvents()` 返回只读 `EventCollection`，支持重复 foreach、count、从 0 开始的下标读取。文件集合推荐顺序遍历。连续递增或递减的下标访问按块推进，任意跳读最坏仍需扫描整个集合。`hasEvents()` 和 `getEventCount()` 无需解码。需要 PHP 数组时显式 `iterator_to_array($events)`，其内存由调用方承担。
-- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点使用 v9，XA 使用 v4，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
+- 待决 XA 使用 SQLite 分块持久化。确认准备段之前写完全部块，终态回调之前校验完整分支。配置目录改变不会影响已有准备段。断点使用 v9，XA 使用 v5，开发期无旧格式迁移。见[实现设计](design.md#buffers)与[验收](#buffer-cases)。
 - 同一语句跨表、跨行块复用一次来源 SQL，独立语句即使文本相同也分别计入缓存。未记录 ROWS_QUERY 时行事件 getSql() 为 null。确认后由用户保留的集合仍可访问。[语句和文件生命周期](#lifecycle-cases)覆盖过滤、逆向读取及 XA 恢复。
 - 普通事务的临时文件块和 SQLite 中的 XA 事件块均不压缩，不提供分块压缩开关。保留块校验和 XA 分支完整性校验。MySQL 网络协议压缩独立配置。
 - 调用方负责临时目录和 SQLite 所在磁盘的容量规划、待决分支等待时长统计与告警。组件不按超时删除分支。空间耗尽时报告写入错误，保留最后成功提交的断点。资源占用与满盘恢复按 [V02 至 V04](#capacity) 验收。
@@ -758,6 +758,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S302 至 S309](#member-cases) | [成员、结构与 SQL 验证](#member-results) | [结构复用与索引来源限制](design.md#member-and-layout) |
 | [S292 至 S301](#contract-cases) | [名称、异常与确认验证](#contract-results) | [消费契约](design.md#contract-design) |
 | [S280 至 S291](#boundary-cases) | [排序规则、事务边界和展开限制验证](#boundary-results) | [统一事务边界](design.md#boundary-design) |
 | [S270 至 S279](#ddl-default-cases) | [语句默认值与消费入口验证](#ddl-default-results) | [结构构建与校验分层](design.md#ddl-defaults) |
@@ -1129,7 +1130,7 @@ INSERT INTO bits VALUES (1,1,3);
 
 - JSON DOUBLE 必须生成合法数字，读回后与解码出的双精度数逐位一致。`1.0`、`-0.0` 保留浮点形式，JSON 整数和定点数沿用原有表示。非有限值停止解码。
 - 普通事务与两阶段 XA 对相同 FLOAT、DOUBLE 镜像给出相同的 PHP float。按 IEEE 754 字节比较正负零、极小值和高精度小数。仅要求保留源端实际存入的精度。前后镜像分别校验，SQL NULL 及缺列保持原样。
-- XA 载荷使用当前格式 v4。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
+- XA 载荷使用当前格式 v5。读取时发现版本不匹配，报 `INVALID_XA` 并保留断点。
 
 #### S48　字段宽度与位图边界
 
@@ -1225,7 +1226,7 @@ UPDATE `shop`.`orders` SET `id` = 100, `amount` = CAST('100.00' AS DECIMAL(12,2)
 
 - `BIGINT UNSIGNED` 和 `BIT(64)` 最大值均绑定 `'18446744073709551615'`，回读无符号十进制相同。`DECIMAL(12,4)` 的 `'12.3000'` 保留四位。低精度 PHP 配置下复用 S47 的有限浮点样本，比较相应宽度的浮点值。
 - 使用[时区示例](#values)的行，按 UTC 恢复后时间戳与原行相同，DATETIME 的墙上时间不变。对 SQL NULL、JSON `null`、JSON 字符串 `"null"` 查询 `IS NULL` 和 `JSON_TYPE()`，结果依次为 `(1,NULL)`、`(0,'NULL')`、`(0,'STRING')`。
-- `ENUM('春','秋')` 的秋写入序号 2，`SET('甲','乙','丙')` 的甲和丙写入掩码 5。不能唯一确定序号的空成员报 `UNSUPPORTED_VALUE`。SRID 0 的 POINT(1,2) 回读 SRID、WKB 相同，首版非零 SRID 报 `UNSUPPORTED_VALUE`。
+- `ENUM('春','秋')` 的秋写入序号 2，`SET('甲','乙','丙')` 的甲和丙写入掩码 5。缺少原始数值且不能唯一确定序号的空成员报 `UNSUPPORTED_VALUE`。SRID 0 的 POINT(1,2) 回读 SRID、WKB 相同，首版非零 SRID 报 `UNSUPPORTED_VALUE`。
 
 #### S57　事务内逆序与失败范围
 
@@ -1398,7 +1399,7 @@ S55、S60 增加 utf8mb4 的 0900_ai_ci、general_ci、unicode_ci、bin 和 lati
 
 #### S85　第二阶段 · 空集合与自更新时间
 
-`SET('a','b')` 的空串绑定 `'0'`，a、b、a,b 依次为 `'1'`、`'2'`、`'3'`。历史定义含空成员且当前值无法唯一反推掩码时拒绝生成。ENUM 的空字符串无法分辨 0 与合法空成员时同样拒绝。只有生成列不同、自动更新时间未变时先报 `NO_WRITABLE_CHANGE`，不凭自赋值生成空更新。
+`SET('a','b')` 的空串绑定 `'0'`，a、b、a,b 依次为 `'1'`、`'2'`、`'3'`。缺少原始数值且当前值无法唯一反推掩码时拒绝生成。ENUM 的空字符串无法分辨 0 与合法空成员时同样拒绝。只有生成列不同、自动更新时间未变时先报 `NO_WRITABLE_CHANGE`，不凭自赋值生成空更新。
 
 #### S86　第二阶段 · 操作分类
 
@@ -2229,9 +2230,51 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | S300 同步确认 | 批量 3，依次交付 T1、T2、T3，间隔未到期且无其他强制确认。每次回调只收到一笔，回调内均读到 P0。第三次正常返回后只写一次 P3。若 T3 抛异常则保留 P0，重启重放三笔 |
 | S301 提前合并 | 批量 100，T1 返回后遇到订阅库 DDL，DDL 回调正常返回即合并落盘至 P2。只有 T1 后进入空闲时，由到期后的心跳确认 P1。两种路径均无额外业务回调，调用方不能依赖攒满 100 笔再写下游 |
 
+<a id="member-cases"></a>
+
+### S302 至 S309　字段保真、结构一致性与 SQL 生成
+
+[实现设计](design.md#member-and-layout)。开发期 XA 载荷升至 v5，断点仍为 v9。三批按下列顺序验收。
+
+| 场景 | 输入与预期 |
+|---|---|
+| S302 成员原值 | id=7，s 为 `SET('','x')`，e 为 `ENUM('','x')`，n 从 10 变为 11。s 掩码 0 → 1，两侧均展示空串，变更列仍含 s 和 n，正向参数为 ['1',11,7]，逆向为 ['0',10,7]。单独改变 s 也生成 UPDATE。e 序号 0 → 1 可区分，写入 1 成功，写回错误值 0 报 UNSUPPORTED_VALUE。 |
+| S303 镜像与缓存 | SET 全 64 位绑定 '18446744073709551615'。NULL、缺列、掩码 0 分开。定位用 before，写入用 after。普通行、局部 JSON 更新、1 字节文件缓存、XA PREPARE 后重开再提交应保持相同语义，逆向交换两侧原值，旧载荷拒绝恢复。 |
+| S304 字符列 | VARCHAR(8) 排序规则编号 8 对应 latin1_swedish_ci，历史定义为 ascii、VARBINARY 或其他排序规则时拒绝。分别验证列清单和默认值加例外两种编码，包含 TEXT、BLOB 及 FULL 中独立编号的 ENUM、SET。未提供排序规则时仍按历史结构解释。若给出逐列清单，则列数必须匹配对应类别，默认值的例外序号不得越界。 |
+| S305 物理宽度 | 精确可计算的 CHAR、BINARY、VARCHAR、VARBINARY 核对最大字节数，区分多字节字符与字节，TEXT、BLOB 核对长度前缀。矛盾时在 TABLE_MAP 停止，无后续交付或确认。 |
+| S306 结构回滚 | S34 的异常流在 rows、订阅和跳转均于 ROLLBACK 停止。用 RENAME COLUMN a TO b 后回滚再写 42，不能交出 b=42。普通回滚仍按原契约处理，上一组已提交的 DDL 不影响下一组。 |
+| S307 SQL 定位 | 同一 Table 分别以完整主键、仅有唯一键、无可用键的镜像生成 SQL，依次用主键、唯一键、报 NO_LOCATOR。ALTER 后按新结构选键，旧事件不受影响。 |
+| S308 宽表 | 8、128、512 列，首列为主键。各生成 5,000 条 DELETE，核对模板和参数。结构只按需分析一次，最后引用释放后可回收。记录耗时，不规定机器相关阈值。 |
+| S309 独立验证 | MySQL 8.0、8.4 分别构造隐式外键索引和显式同名索引，比较 SHOW CREATE、字典采集、连续演进及 SQLite 重开后 ADD KEY ab(a,b) 的索引集合。另测 LIKE 和先删外键。记录差异，不按名称猜测来源。 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="member-results"></a>
+
+### 成员、结构与 SQL 验证
+
+基于 57d404f 的本轮工作区。PHP 8.5.11、PHPUnit 10.5.67。无 ext-zstd 的单元测试通过 3,132 项、18,704 个断言。加载 ext-zstd 0.19.1 后，在两套隔离的 Docker 主从上执行单元、集成与兼容性套件，含 gh-ost 1.1.11、pt-online-schema-change 3.7.2。两套均无跳过。
+
+| MySQL | binlog_row_metadata | 测试数 | 断言 | 结果 |
+|---|---|---:|---:|---|
+| 8.0.46 | MINIMAL | 4,831 | 68,713 | 全部通过 |
+| 8.4.13 | FULL | 4,831 | 68,716 | 全部通过 |
+
+- S302、S303。[成员原值](tests/Unit/MemberValueTest.php)覆盖稀疏镜像、空成员、ENUM 0、64 位位图、局部更新事件和跨块 XA 恢复。[实机回放](tests/Integration/SubscribeTest.php)把缓存阈值降为 1 字节，写入 n=10、s=0、e=2，再更新为 11、1、1。两侧 s 都展示为空串。依次执行逆向和正向 SQL，两版 MySQL 读回的 n、s+0、e+0 分别为 (10,0,2) 和 (11,1,1)。
+- S304 至 S306。[布局校验](tests/Unit/RowDecoderTest.php)覆盖两套独立序号和清单边界。[订阅重试](tests/Unit/SubscriptionSessionTest.php)中字符集冲突、宽度冲突都拒绝确认，纠正后收到原字节 E9。[回滚用例](tests/Unit/RollbackTest.php)对三个完整流入口重放同一异常序列。
+- S307、S308。[SQL 用例](tests/Unit/SqlTest.php)检查换键、历史版本、释放和参数顺序。本地另以同一事件预热一次，每轮生成 5,000 条单主键 DELETE，取 5 轮中位数。8、128、512 列在 57d404f 分别为 7.32、50.53、193.87 ms，本轮为 3.35、3.41、3.44 ms。仅测 SQL 生成，不含事件解码、网络、数据库执行或结构首次构建。
+- S309。[外键索引实测](tests/Integration/BootstrapTest.php)在两版 InnoDB 上得到下表结果。四张表起初各有索引 k(a)，随后新增 ab(a,b)。表名、约束名和索引名统一后，前两种 SHOW CREATE 结果相同。
+
+| 起始建表方式 | MySQL 新增 ab 后 | 连续解析与已知来源的 SQLite 重开 | 从现存字典初始化再解析 ALTER |
+|---|---|---|---|
+| 外键自动建立 k | ab | ab | ab、k |
+| 显式创建与约束同名的 k | ab、k | ab、k | ab、k |
+| LIKE 复制第一张表 | ab | ab | ab、k |
+| 自动建索引后先删除外键 | ab | ab | ab、k |
+
+后三列出现差异的根因是现有字典采集无法判定 k 的来源。多保留的普通索引不会被选作唯一定位键，但后续同名建索引可能触发重复索引错误。此项记录实测边界，未承诺从字典还原隐式来源。
 
 <a id="contract-results"></a>
 
@@ -2675,10 +2718,11 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 6. 待决问题
 
-以下两项保留待决，当前不增加配置或回调。
+以下三项保留待决，当前不增加配置或回调。
 
 1. 非零 SRID 的 SQL 生成。需核对坐标轴顺序及正反向 WKB。
 2. 按时间戳定位。需确定时间来源、非单调时间和历史结构边界。
+3. 独立进程轻量级断点查询。暂不增加 API，运行中仍使用 `getState()`，完整断点使用 `getCheckpoint()`。
 
 XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。恢复策略已确定为[直接续读](#direct-resume)。[事务分块](#buffers)和[手动回收 SQLite 空间](#vacuum)均已定案。轮转按[单事件确认规则](#lifecycle-cases)处理。组复制期间的特殊事件按 [S186 至 S191](#special-event-cases) 和 [V06](#special-event-workload) 验证，验证进度见[状态表](#verification)。
 

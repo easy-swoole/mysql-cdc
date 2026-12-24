@@ -70,7 +70,8 @@ final class StatementContext
         foreach ($decoder->decode($event, $allowPartial) as $row) {
             if ($assembler->collectRow($file)) {
                 $assembler->add($event, $map, $table, self::named($row->before, $names),
-                    self::named($row->after, $names), $source);
+                    self::named($row->after, $names), $source,
+                    self::named($row->beforeMembers, $names), self::named($row->afterMembers, $names));
             }
         }
     }

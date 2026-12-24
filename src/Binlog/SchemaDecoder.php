@@ -9,7 +9,6 @@ use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\Transaction\StatementContext;
 use EasySwoole\MysqlCdc\Binlog\Transaction\TransactionAssembler;
 use EasySwoole\MysqlCdc\Binlog\Transaction\TransactionBoundary;
-use EasySwoole\MysqlCdc\Binlog\Transaction\XaCommand;
 use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
@@ -133,8 +132,7 @@ final class SchemaDecoder
                 case EventType::QUERY:
                     $this->statement->reset();
                     $query = $this->schema->apply($data, $this->version, $event->timestamp);
-                    $check?->accept($event, $this->file,
-                        $query instanceof QueryKind || $query instanceof XaCommand ? $query : null);
+                    $check?->accept($event, $this->file, $query);
                     return $assembler?->accept($event, $this->file, $query);
                 case EventType::ROWS_QUERY:
                     $this->statement->reset($data);

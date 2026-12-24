@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\EventReversalException;
 use EasySwoole\MysqlCdc\Exception\SqlGenerationException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
+use EasySwoole\MysqlCdc\Sql\TablePlan;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionMetadata;
@@ -17,6 +18,59 @@ use PHPUnit\Framework\Attributes\TestWith;
 
 final class SqlTest extends SubscriptionTestCase
 {
+    public function testPlanIsSharedButChoiceDependsOnTheImageAndSchemaVersion(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', 'CREATE TABLE t (id INT PRIMARY KEY, u INT NOT NULL UNIQUE, n INT)');
+        $delete = static fn(array $before) => Event::dml(EventType::DELETE, 'test', 't',
+            $schema->getTable('test', 't'), $before, null, 123, null);
+        $original = $delete(['id' => 1, 'u' => 2]);
+        $old = \WeakReference::create($original->getSchema());
+        $plan = TablePlan::forTable($old->get());
+        self::assertSame([1], $original->toSql()->parameters);
+        self::assertSame([2], $delete(['u' => 2])->toSql()->parameters);
+        self::assertSame($plan, TablePlan::forTable($schema->getTable('test', 't')));
+        try {
+            $delete(['n' => 1])->toSql();
+            self::fail('不能沿用上一行的唯一键');
+        } catch (SqlGenerationException $error) {
+            self::assertSame('NO_LOCATOR', $error->reason);
+            unset($error);
+        }
+        $schema->apply('test', 'ALTER TABLE t DROP PRIMARY KEY');
+        self::assertNotSame($plan, TablePlan::forTable($schema->getTable('test', 't')));
+        self::assertSame([2], $delete(['id' => 1, 'u' => 2])->toSql()->parameters);
+        self::assertSame([1], $original->toSql()->parameters);
+        unset($original);
+        self::assertNull($old->get());
+    }
+
+    #[TestWith([8])]
+    #[TestWith([128])]
+    #[TestWith([512])]
+    public function testWideDeleteReusesPrimaryKey(int $width): void
+    {
+        $names = array_map(static fn($i) => 'column' . $i, range(1, $width - 1));
+        $event = $this->row('id INT PRIMARY KEY, ' . implode(' INT, ', $names) . ' INT',
+            ['id' => 7] + array_fill_keys($names, 0), null);
+        for ($i = 0; $i < 5000; ++$i) {
+            $sql = $event->toSql();
+            if ($sql->sql !== 'DELETE FROM `test`.`t` WHERE `id` = ?' || $sql->parameters !== [7]) {
+                self::fail("第 {$i} 次生成的 SQL 或参数有误");
+            }
+        }
+        self::assertSame('DELETE FROM `test`.`t` WHERE `id` = 7', $sql->toPlainText());
+    }
+
+    public function testAssignmentsFollowTableOrderEvenWhenImagesAreReordered(): void
+    {
+        $event = $this->row('id INT PRIMARY KEY, a INT, ts TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, b INT',
+            ['id' => 4, 'a' => 0, 'b' => 0, 'ts' => null],
+            ['b' => 2, 'a' => 1, 'id' => 4, 'ts' => null]);
+        self::assertSame('UPDATE `test`.`t` SET `a` = ?, `ts` = `ts`, `b` = ? WHERE `id` = ?', $event->toSql()->sql);
+        self::assertSame([1, 2, 4], $event->toSql()->parameters);
+    }
+
     public function testNumericColumnNamesStayStringsInBothDirections(): void
     {
         $columns = '`0` INT PRIMARY KEY, `1` INT';

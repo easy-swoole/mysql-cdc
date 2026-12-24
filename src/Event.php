@@ -24,6 +24,9 @@ final class Event
         /** @internal DDL 后的库默认排序规则，删库后为 null。 */
         public readonly ?string $databaseCollation,
         private readonly array $ddlOperations = [],
+        /** @internal 仅按列名保留非 NULL 的 ENUM 序号和 SET 掩码。 */
+        public readonly array $beforeMembers = [],
+        public readonly array $afterMembers = [],
     ) {
     }
 
@@ -31,9 +34,10 @@ final class Event
     public static function dml(
         EventType $type, string $database, string $table, Table $schema,
         ?array $before, ?array $after, int $timestamp, RowsQuery|string|null $sql,
+        array $beforeMembers = [], array $afterMembers = [],
     ): self {
         return new self($type, $database, $table, $schema, $before, $after, $timestamp,
-            is_string($sql) ? new RowsQuery($sql) : $sql, [], null);
+            is_string($sql) ? new RowsQuery($sql) : $sql, [], null, [], $beforeMembers, $afterMembers);
     }
 
     /** @internal */
@@ -112,6 +116,7 @@ final class Event
         $changed = [];
         foreach ($this->after as $name => $value) {
             if (!array_key_exists($name, $this->before) || $value !== $this->before[$name]
+                || ($this->beforeMembers[$name] ?? null) !== ($this->afterMembers[$name] ?? null)
                 // PHP 严格比较认为两个浮点零相等，日志镜像仍保留符号位。
                 || ($value === 0.0 && fdiv(1.0, $value) !== fdiv(1.0, $this->before[$name]))) {
                 $changed[] = (string) $name;

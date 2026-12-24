@@ -176,6 +176,28 @@ final class SubscribeTest extends MySqlTestCase
         });
     }
 
+    public function testMemberNumbersSurviveSpillAndSqlReplay(): void
+    {
+        $this->config->setTransactionBufferBytes(1);
+        $this->runWithTables(function (Connection $sql, MysqlCdc $cdc, string $table): void {
+            $sql->query("ALTER TABLE {$table} ADD s SET('','x'), ADD e ENUM('','x')");
+            $sql->query("INSERT INTO {$table} VALUES(7,10,0,2)");
+            $cdc->initialize();
+            $sql->query("UPDATE {$table} SET n=11, s=1, e=1 WHERE id=7");
+            $tx = self::nextTransaction($cdc);
+            self::assertTrue($tx->getEvents()->isFileBacked());
+            $row = $tx->getEvents()[0];
+            self::assertSame('', $row->getBefore()['s']);
+            self::assertSame('', $row->getAfter()['s']);
+            self::assertSame(['n', 's', 'e'], $row->getChangedColumns());
+            foreach ([$tx->toBackEvents()[0], $row] as $i => $event) {
+                $sql->query($event->toSql()->toPlainText());
+                $values = $sql->query("SELECT n, s+0 AS mask, e+0 AS ordinal FROM {$table} WHERE id=7")[0];
+                self::assertSame([10 + $i, $i, 2 - $i], array_map('intval', array_values($values)));
+            }
+        });
+    }
+
     public function testMissingGtidKeepsOriginalCheckpoint(): void
     {
         $this->runWithTables(function (Connection $sql, MysqlCdc $cdc): void {
