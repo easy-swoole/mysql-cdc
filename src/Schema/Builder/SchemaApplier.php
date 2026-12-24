@@ -43,7 +43,8 @@ final class SchemaApplier
             $name = $context->normalize($statement->database);
             if (!isset($tables[$name])) {
                 $tables[$name] = [];
-                $collations[$name] = $this->collation($statement->options, $context->defaultCollation);
+                $collations[$name] = $this->collation($statement->options,
+                    $this->defaults->serverCollation ?? $context->defaultCollation);
             } elseif (!$statement->optional) {
                 throw new SchemaException("数据库已存在：{$name}");
             }
@@ -126,7 +127,7 @@ final class SchemaApplier
         return [$tables, $collations, $changes];
     }
 
-    private function collation(CharsetOption $options, string $default): string
+    private function collation(CharsetOption $options, int|string $default): string
     {
         return Charset::collation($options->charset, $options->collation, $default, $this->defaults);
     }

@@ -80,14 +80,16 @@ final class TransactionTest extends TestCase
     public function testQueryBoundaryAndHeartbeat(string $sql, TransactionStatus $status): void
     {
         $events = self::stream();
-        $stream = [...array_slice($events, 0, 8), $events[15], self::query($sql, 3000)];
+        // 替换真实 XID 时保留源组声明的结束位置。
+        $end = $events[8]->nextPosition;
+        $stream = [...array_slice($events, 0, 8), $events[15], self::query($sql, $end)];
         $transactions = iterator_to_array((new SchemaDecoder(self::checkpoint()))->transactions($stream));
         self::assertCount(2, $transactions);
         self::assertCount(1, $transactions[1]->getEvents());
         self::assertSame($status, $transactions[1]->getStatus());
         self::assertSame(['id' => 1, 's' => 'abc'], $transactions[1]->getEvents()[0]->getAfter());
         self::assertNull($transactions[1]->getXid());
-        self::assertSame(3000, $transactions[1]->getEndPosition());
+        self::assertSame($end, $transactions[1]->getEndPosition());
     }
 
     public static function interrupted(): Generator

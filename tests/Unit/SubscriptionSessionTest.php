@@ -22,6 +22,26 @@ use RuntimeException;
 
 final class SubscriptionSessionTest extends SubscriptionTestCase
 {
+    public function testUnknownServerCollationStopsOnlyWhenDatabaseNeedsIt(): void
+    {
+        $this->session->subscribe($this->initial, [$this->query('DROP DATABASE test')], $this->store, null);
+        $base = $this->store->load();
+        $status = pack('Cvvv', 4, 255, 255, 65535);
+        $body = pack('VVCvv', 1, 0, 4, 0, strlen($status)) . $status . "test\0CREATE DATABASE test";
+        try {
+            $this->session->subscribe($base, [$this->nextEvent(EventType::QUERY, $body)], $this->store,
+                static fn() => self::fail('无法确定库默认值时不能交付'));
+            self::fail();
+        } catch (BinlogException $error) {
+            self::assertStringContainsString('65535', $error->getMessage());
+            self::assertEquals($base, $this->store->load());
+        }
+        $this->position = $base->position;
+        $event = $this->nextEvent(EventType::QUERY, $body . ' COLLATE utf8mb4_bin');
+        $this->session->subscribe($base, [$event], $this->store, null);
+        self::assertSame('utf8mb4_bin', $this->store->load()->schemaMetadata['collation']);
+    }
+
     public function testFailureDoesNotConfirmFirstGroupOrNotifyRetry(): void
     {
         $progress = 0;

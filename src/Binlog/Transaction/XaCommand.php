@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Binlog;
+namespace EasySwoole\MysqlCdc\Binlog\Transaction;
 
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 

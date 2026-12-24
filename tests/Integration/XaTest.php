@@ -463,9 +463,9 @@ final class XaTest extends MySqlTestCase
             self::assertEquals($old, $this->cdc->getCheckpoint());
             $before = $this->cdc->seekToGtid($gtids[2], fn(Transaction $end) => $end->getXaId() === $this->a);
             self::assertSame(0, $subscriptionCalls);
-            $set = \EasySwoole\MysqlCdc\Binlog\GtidSet::parse($before->gtidSet);
-            self::assertTrue($set->contains(\EasySwoole\MysqlCdc\Binlog\GtidIdentifier::parse($gtids[1])));
-            self::assertFalse($set->contains(\EasySwoole\MysqlCdc\Binlog\GtidIdentifier::parse($gtids[2])));
+            $set = \EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet::parse($before->gtidSet);
+            self::assertTrue($set->contains(\EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier::parse($gtids[1])));
+            self::assertFalse($set->contains(\EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier::parse($gtids[2])));
             self::assertSame([$this->b], $this->savedIds());
             $this->cdc->seekToGtid(strtoupper($gtids[5]));
             self::assertSame([$this->b], $this->savedIds());
@@ -474,7 +474,7 @@ final class XaTest extends MySqlTestCase
             self::assertSame(4, $tx->getEvents()[0]->getAfter()['id']);
             self::assertSame([], $this->savedIds());
             $after = $this->cdc->reset(afterGtid: $gtids[2]);
-            $set->add(\EasySwoole\MysqlCdc\Binlog\GtidIdentifier::parse($gtids[2]));
+            $set->add(\EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier::parse($gtids[2]));
             self::assertSame((string) $set, $after->gtidSet);
             self::assertSame([], $this->savedIds());
         });

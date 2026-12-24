@@ -8,8 +8,9 @@ namespace EasySwoole\MysqlCdc\Schema;
 final class DdlDefaults
 {
     public function __construct(
-        public readonly string $utf8mb4Collation = 'utf8mb4_0900_ai_ci',
+        public readonly int|string $utf8mb4Collation = 'utf8mb4_0900_ai_ci',
         public readonly bool $explicitDefaultsForTimestamp = true,
+        public readonly int|string|null $serverCollation = null,
     ) {
     }
 }

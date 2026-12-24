@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Binlog;
 
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBoundary;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;

@@ -8,7 +8,7 @@ use Closure;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
 use EasySwoole\MysqlCdc\Binlog\Event;
-use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\TableFilter;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
@@ -150,7 +150,7 @@ class MysqlCdc
         $config = clone $this->config;
         foreach ($this->session($mode, $config) as [$snapshot, $events]) {
             yield from (new SchemaDecoder($snapshot, $config->isCheckCascadingForeignKeys(),
-                TableFilter::fromConfig($config)))->decode($events, TransactionLimits::fromConfig($config));
+                TableFilter::fromConfig($config)))->stream($events, TransactionLimits::fromConfig($config));
         }
     }
 

@@ -98,14 +98,14 @@ final class ContinuityTest extends SubscriptionTestCase
         self::assertEquals($this->initial, $this->store->load());
     }
 
-    #[TestWith(['BEGIN', 0, false])]
-    #[TestWith(['COMMIT', 0, true])]
-    #[TestWith(['ROLLBACK', 0, true])]
-    #[TestWith(['BEGIN', 1, false])]
-    #[TestWith(['SAVEPOINT sp', 0, false])]
-    #[TestWith(['FLUSH STATUS', 0, false])]
-    #[TestWith(["XA START X'61',X'',1", 0, false])]
-    public function testSnapshotWindowOnlyAllowsOrdinaryControls(string $sql, int $error, bool $safe): void
+    #[TestWith(['BEGIN', 0])]
+    #[TestWith(['COMMIT', 0])]
+    #[TestWith(['ROLLBACK', 0])]
+    #[TestWith(['BEGIN', 1])]
+    #[TestWith(['SAVEPOINT sp', 0])]
+    #[TestWith(['FLUSH STATUS', 0])]
+    #[TestWith(["XA START X'61',X'',1", 0])]
+    public function testSnapshotWindowRejectsStandaloneControlsAndNonRowStatements(string $sql, int $error): void
     {
         $format = $this->events[13];
         $start = $this->position = $format->nextPosition;
@@ -116,13 +116,10 @@ final class ContinuityTest extends SubscriptionTestCase
             yield $format;
             yield $query;
         })();
-        if (!$safe) {
-            $this->expectException(BootstrapException::class);
-        }
+        $this->expectException(BootstrapException::class);
         $from = new Checkpoint('source', self::DATABASE, 'binlog.000003', $start, [], $this->initial->schemaMetadata, 0);
         SchemaVerifier::verifySchema($from, [], $from->file, $start,
             BinlogScanner::bounded($stream, $from->file, $from->file, $this->position, $start));
-        self::assertTrue($safe);
     }
 
     public function testRealRotateMustFollowLastPhysicalEvent(): void

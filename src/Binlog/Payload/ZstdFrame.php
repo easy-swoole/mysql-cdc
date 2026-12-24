@@ -2,8 +2,9 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Binlog;
+namespace EasySwoole\MysqlCdc\Binlog\Payload;
 
+use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use Generator;
 

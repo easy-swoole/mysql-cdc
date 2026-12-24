@@ -415,9 +415,19 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         $lines = file(__DIR__ . '/../fixtures/binlog/xa84-tagged.hex', FILE_IGNORE_NEW_LINES);
         $stream = (function () use ($lines) {
             foreach ([6, 12] as $i) {
-                $gtid = $this->nextEvent(EventType::GTID_TAGGED, substr(hex2bin($lines[$i]), 19));
-                yield $gtid;
-                yield from $this->row($i);
+                // 样本原来记录 XA 分支，换成普通行后同步更新带标签组的长度字段。
+                $body = substr(hex2bin($lines[$i]), 19);
+                $start = $this->position;
+                $this->position += 19 + strlen($body);
+                $next = $this->position;
+                $rows = $this->row($i);
+                $original = self::event(EventType::GTID_TAGGED, $body, $next);
+                $length = $original->data->transactionLength();
+                $offset = strpos($body, "\x10" . pack('v', ($length << 2) | 1));
+                self::assertNotFalse($offset);
+                $body = substr_replace($body, pack('v', (($this->position - $start) << 2) | 1), $offset + 1, 2);
+                yield $gtid = self::event(EventType::GTID_TAGGED, $body, $next);
+                yield from $rows;
                 self::assertSame($i === 6 ? null : $gtid->data->identifier(), $this->store->load()->lastGtid);
             }
             self::assertStringEndsWith(':order_1:2', $this->store->load()->lastGtid);

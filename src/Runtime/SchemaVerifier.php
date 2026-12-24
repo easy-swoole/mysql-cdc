@@ -9,12 +9,15 @@ use EasySwoole\MysqlCdc\Binlog\DdlScope;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\QueryClassifier;
 use EasySwoole\MysqlCdc\Binlog\QueryKind;
-use EasySwoole\MysqlCdc\Binlog\TransactionPayload;
-use EasySwoole\MysqlCdc\Binlog\ViewChangeGroup;
+use EasySwoole\MysqlCdc\Binlog\Transaction\TransactionBoundary;
+use EasySwoole\MysqlCdc\Binlog\Transaction\ViewChangeGroup;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Schema\SchemaContext;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\ServerVersion;
@@ -52,7 +55,7 @@ final class SchemaVerifier
         $version = null;
         $view = new ViewChangeGroup();
         $reached = $from->file === $file && $from->position === $position;
-        $groupEnd = $beginAt = null;
+        $boundary = new TransactionBoundary();
         $stream = $history->track($from, $events);
         foreach (TransactionPayload::expand($stream, DecodeMode::SCHEMA, $from->file, $limits) as $event) {
             $type = $event->type;
@@ -66,31 +69,23 @@ final class SchemaVerifier
             $location = "{$history->file}:{$event->nextPosition}";
             try {
                 $control = $type === EventType::QUERY && $event->data->errorCode === 0
-                    ? QueryClassifier::transactionControl($event->data->sql) : null;
-                $viewChange = $view->accept($event, $control);
+                    ? QueryClassifier::control(trim($event->data->sql, " \t\r\n;")) : null;
+                $ordinary = in_array($control, [QueryKind::BEGIN, QueryKind::COMMIT, QueryKind::ROLLBACK], true)
+                    ? $control : null;
+                $viewChange = $view->accept($event, $ordinary);
+                $boundary->accept($event, $control);
                 if ($type === EventType::ROTATE) {
-                    $groupEnd = null;
                     continue;
-                }
-                if ($type->isGroupHeader()) {
-                    $length = $event->data->transactionLength();
-                    $groupEnd = $length === null ? null : $event->startPosition() + $length;
-                }
-                // 载荷内事件共享外层终点，内部顺序由 TransactionPayload 核对。
-                $beginAt = $control === QueryKind::BEGIN && $event->payloadLast === null ? $location : null;
-                if ($beginAt !== null && ($event->nextPosition === $groupEnd
-                    || ($history->file === $file && $event->nextPosition === $position))) {
-                    throw new BootstrapException('BEGIN 不能作为事务组或采集区间的终点');
                 }
                 if ($reached) {
                     // 从 P0 直接读取时，源端仍会先发送起始格式描述。
                     if (!$viewChange && $type !== EventType::FORMAT_DESCRIPTION) {
-                        self::checkConcurrentWrite($event, $control);
+                        self::checkConcurrentWrite($event, $ordinary);
                     }
                     continue;
                 }
                 if ($type === EventType::QUERY) {
-                    if ($scope->affectsStructure($event->data, $version)) {
+                    if ($control === null && $scope->affectsStructure($event->data, $version)) {
                         throw new BootstrapException('目标 GTID 之后存在相关 DDL，当前表结构不适用于该位置');
                     }
                 } elseif (!$viewChange && !in_array($type, [
@@ -101,21 +96,31 @@ final class SchemaVerifier
                 ], true)) {
                     throw new BootstrapException('无法确认目标 GTID 后的事件是否影响结构');
                 }
-            } catch (SchemaException | BootstrapException $error) {
+            } catch (SchemaException | BootstrapException | BinlogException | CheckpointException $error) {
+                if ($event->payloadLast !== null && $error instanceof BinlogException) {
+                    throw $error;
+                }
                 throw new BootstrapException("{$location} " . $error->getMessage(), 0, $error);
             }
             $reached = $event->payloadLast !== false && $history->file === $file && $event->nextPosition === $position;
             if ($reached) {
-                $view->finish();
+                self::finish($view, $boundary, $location);
                 $view = new ViewChangeGroup();
             }
         }
-        $view->finish();
-        if ($beginAt !== null) {
-            throw new BootstrapException("{$beginAt} 采集区间不能在 BEGIN 后结束");
-        }
+        self::finish($view, $boundary, $location ?? "{$file}:{$position}");
         if (!$reached || $history->file !== $file) {
             throw BinlogHistory::mismatch($file, $position);
+        }
+    }
+
+    private static function finish(ViewChangeGroup $view, TransactionBoundary $boundary, string $location): void
+    {
+        $view->finish();
+        try {
+            $boundary->finish();
+        } catch (BinlogException $error) {
+            throw new BootstrapException("{$location} " . $error->getMessage(), 0, $error);
         }
     }
 

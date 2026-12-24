@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Binlog\Data;
 
 use EasySwoole\MysqlCdc\AbstractInterface\EventDataInterface;
 use EasySwoole\MysqlCdc\Binlog\Reader;
-use EasySwoole\MysqlCdc\Binlog\XaId;
+use EasySwoole\MysqlCdc\Binlog\Transaction\XaId;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 
 /** XA 标识含全局事务号、分支号和格式号，前两项是任意字节。 */

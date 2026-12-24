@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Binlog\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\MysqlCdc;

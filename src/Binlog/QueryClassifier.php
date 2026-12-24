@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Binlog;
 
 use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
+use EasySwoole\MysqlCdc\Binlog\Transaction\XaCommand;
 use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\Parser\Lexer;
 use EasySwoole\MysqlCdc\Schema\Parser\TokenStream;

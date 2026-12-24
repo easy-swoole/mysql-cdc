@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Binlog;
 use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
 use EasySwoole\MysqlCdc\Binlog\Data\Query;
 use EasySwoole\MysqlCdc\Binlog\Data\TableMap;
+use EasySwoole\MysqlCdc\Binlog\Transaction\XaCommand;
 use EasySwoole\MysqlCdc\Event as ChangeEvent;
 use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
@@ -82,12 +83,9 @@ final class SubscriptionSchema
             $this->repository->getTable($db, $statement->exchange->table->name);
         }
         $defaults = new DdlDefaults(
-            match ($query->utf8mb4Collation) {
-                45 => 'utf8mb4_general_ci',
-                255, null => 'utf8mb4_0900_ai_ci',
-                default => throw new SchemaException("不支持的 utf8mb4 默认排序规则编号：{$query->utf8mb4Collation}"),
-            },
+            $query->utf8mb4Collation ?? 'utf8mb4_0900_ai_ci',
             $query->explicitDefaultsForTimestamp ?? true,
+            $query->serverCollation,
         );
         $changes = $this->repository->applyStatement($query->database, $statement, $defaults);
         return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes,

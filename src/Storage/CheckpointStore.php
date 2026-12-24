@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Storage;
 
-use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Buffer\EventBuffer;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;

@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Runtime;
 
-use EasySwoole\MysqlCdc\Binlog\GtidSet;
-use EasySwoole\MysqlCdc\Binlog\ZstdFrame;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\Payload\ZstdFrame;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;

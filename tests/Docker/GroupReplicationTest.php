@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Docker;
 
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Binlog\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Runtime\BinlogScanner;

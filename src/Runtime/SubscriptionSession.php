@@ -6,11 +6,11 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Binlog\SeekTarget;
 use EasySwoole\MysqlCdc\Binlog\TableFilter;
-use EasySwoole\MysqlCdc\Binlog\TransactionAssembler;
-use EasySwoole\MysqlCdc\Binlog\TransactionPayload;
+use EasySwoole\MysqlCdc\Binlog\Transaction\TransactionAssembler;
 use EasySwoole\MysqlCdc\Binlog\XaPhase;
 use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Buffer\EventBuffer;

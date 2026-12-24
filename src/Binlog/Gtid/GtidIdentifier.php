@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Binlog;
+namespace EasySwoole\MysqlCdc\Binlog\Gtid;
 
 use EasySwoole\MysqlCdc\Binlog\Data\Gtid;
 use InvalidArgumentException;

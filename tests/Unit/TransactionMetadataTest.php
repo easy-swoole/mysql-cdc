@@ -23,7 +23,7 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         if ($original !== null) {
             $body .= substr(pack('P', $original), 0, 7);
         }
-        return $this->nextEvent($type, $body . "\xfc\x00\x02");
+        return $this->nextEvent($type, $body);
     }
 
     private function transaction(Event $header): Transaction
@@ -40,7 +40,9 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         $time = 1_700_000_000_123_456;
         foreach ([false, true] as $anonymous) {
             $event = $anonymous ? $this->header($time + 909, $time, true) : $this->header($time);
-            self::assertSame(512, $event->data->transactionLength());
+            $extended = self::event($event->type, substr($event->raw, Event::HEADER_LENGTH) . "\xfc\x00\x02", 0);
+            self::assertSame(512, $extended->data->transactionLength());
+            self::assertNull($event->data->transactionLength());
             $tx = $this->transaction($event);
             self::assertSame($time, $tx->getOriginalCommitTimestamp());
             self::assertSame($anonymous ? $time + 909 : $time, $tx->getImmediateCommitTimestamp());
@@ -71,10 +73,13 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         // 单字节变长整数。字段 6、7 是无符号微秒，字段 4、5 是 ZigZag 逻辑时钟。
         $fields = "\0\0\2" . str_repeat("\x22", 16) . "\4\x1c\6\x08Blue"
             . "\x08\x08\x0a\x0c\x0c\x78" . ($separate ? "\x0e\x52" : '') . "\x10\x70\x12\0";
+        // 组头长度加默认 DROP TABLE other.t 查询事件长度。
+        $length = Event::HEADER_LENGTH + 3 + strlen($fields) + 37 + strlen('DROP TABLE other.t');
+        $fields = substr_replace($fields, chr($length * 2), -3, 1);
         $header = $this->nextEvent(EventType::GTID_TAGGED, "\2" . chr((strlen($fields) + 3) * 2) . "\0" . $fields);
         $tx = $this->transaction($header);
         self::assertStringEndsWith(':blue:7', $tx->getGtid());
-        self::assertSame(56, $header->data->transactionLength());
+        self::assertSame($tx->getBinlogBytes(), $header->data->transactionLength());
         self::assertSame(60, $tx->getImmediateCommitTimestamp());
         self::assertSame($separate ? 41 : 60, $tx->getOriginalCommitTimestamp());
         self::assertSame(2, $tx->getLastCommitted());
@@ -83,7 +88,7 @@ final class TransactionMetadataTest extends SubscriptionTestCase
 
     public function testTruncatedOriginalTimestampFails(): void
     {
-        $body = substr($this->header(11, 10)->raw, Event::HEADER_LENGTH, -4);
+        $body = substr($this->header(11, 10)->raw, Event::HEADER_LENGTH, -1);
         $this->expectException(BinlogException::class);
         $this->nextEvent(EventType::GTID, $body);
     }
@@ -119,7 +124,7 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         $this->session->subscribe($this->initial, $events, $this->store, null);
         $start = $this->store->load();
         $body = "\0" . str_repeat("\xbb", 16) . pack('PCPP', 9, 2, 8, 10)
-            . substr(pack('P', (1 << 55) | 400), 0, 7) . substr(pack('P', 300), 0, 7) . "\xfc\x00\x02";
+            . substr(pack('P', (1 << 55) | 400), 0, 7) . substr(pack('P', 300), 0, 7);
         $header = $this->nextEvent(EventType::GTID, $body);
         $end = $this->query("XA COMMIT {$xid}");
         $seen = [];

@@ -2,9 +2,12 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Binlog;
+namespace EasySwoole\MysqlCdc\Binlog\Gtid;
 
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\EventType;
 use Generator;
 
 /** @internal 自动定位可省略文件开头已覆盖的事务。首个新 GTID 起恢复严格连续性检查。 */

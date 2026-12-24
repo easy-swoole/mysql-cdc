@@ -5,6 +5,11 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Binlog;
 
 use EasySwoole\MysqlCdc\Binlog\Data\NamedRow;
+use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
+use EasySwoole\MysqlCdc\Binlog\Transaction\StatementContext;
+use EasySwoole\MysqlCdc\Binlog\Transaction\TransactionAssembler;
+use EasySwoole\MysqlCdc\Binlog\Transaction\TransactionBoundary;
+use EasySwoole\MysqlCdc\Binlog\Transaction\XaCommand;
 use EasySwoole\MysqlCdc\Buffer\BufferOptions;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
@@ -35,13 +40,28 @@ final class SchemaDecoder
         $this->statement = new StatementContext();
     }
 
-    /** @return Generator<int, NamedRow> */
+    /** @return Generator<int, NamedRow> 独立解码允许只提供单条语句的表映射和行。 */
     public function decode(iterable $events, ?TransactionLimits $limits = null): Generator
     {
+        return $this->rows($events, $limits, false);
+    }
+
+    /** @return Generator<int, NamedRow> 完整复制流在自然结束时检查组尾。 */
+    public function stream(iterable $events, ?TransactionLimits $limits = null): Generator
+    {
+        return $this->rows($events, $limits, true);
+    }
+
+    private function rows(iterable $events, ?TransactionLimits $limits, bool $complete): Generator
+    {
+        $boundary = new TransactionBoundary();
         $decoder = new self($this->snapshot, $this->checkCascades, $this->filter);
         foreach (TransactionPayload::expand($events, file: $decoder->file, limits: $limits) as $event) {
+            // 独立解码中遇到完整载荷时，仍须逐条验证内部边界。
+            $check = $complete || $event->payloadLast !== null ? $boundary : null;
             if ($event->type->isRows()) {
                 try {
+                    $check?->accept($event);
                     foreach ($decoder->statement->rows($event) as $row) {
                         yield $row;
                     }
@@ -50,10 +70,11 @@ final class SchemaDecoder
                     throw $decoder->failure($event, $error);
                 }
             } else {
-                $decoder->control($event, null);
+                $decoder->control($event, null, $check);
             }
             unset($event);
         }
+        $boundary->finish();
     }
 
     /** @internal 离线组装完整事务，空事务同样保留。 */
@@ -78,6 +99,7 @@ final class SchemaDecoder
             return $this->control($event, $assembler);
         }
         try {
+            $assembler->accept($event, $this->file);
             $this->statement->collect($event, $assembler, $this->file, $allowPartial);
             return null;
         } catch (SchemaException | BinlogException $error) {
@@ -85,10 +107,14 @@ final class SchemaDecoder
         }
     }
 
-    private function control(Event $event, ?TransactionAssembler $assembler): ?Transaction
-    {
+    private function control(
+        Event $event, ?TransactionAssembler $assembler, ?TransactionBoundary $check = null,
+    ): ?Transaction {
         $data = $event->data;
         try {
+            if ($event->type !== EventType::QUERY) {
+                $check?->accept($event);
+            }
             if ($event->type->isGroupHeader()) {
                 $this->statement->reset();
                 return $assembler?->accept($event, $this->file);
@@ -107,14 +133,11 @@ final class SchemaDecoder
                 case EventType::QUERY:
                     $this->statement->reset();
                     $query = $this->schema->apply($data, $this->version, $event->timestamp);
-                    $tx = $assembler?->query($event, $this->file, $query);
-                    if ($assembler && $event->payloadLast && !$tx) {
-                        throw new BinlogException('压缩事务未在最后的 QUERY 结束');
-                    }
-                    return $tx;
+                    $check?->accept($event, $query instanceof QueryKind || $query instanceof XaCommand ? $query : null);
+                    return $assembler?->accept($event, $this->file, $query);
                 case EventType::ROWS_QUERY:
                     $this->statement->reset($data);
-                    return null;
+                    break;
                 case EventType::TABLE_MAP:
                     $this->statement->map($data, $this->schema->table($data));
                     break;

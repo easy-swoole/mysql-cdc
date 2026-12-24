@@ -6,7 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Integration;
 
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Binlog\ZstdFrame;
+use EasySwoole\MysqlCdc\Binlog\Payload\ZstdFrame;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
@@ -106,13 +106,16 @@ final class HistoryTest extends MySqlTestCase
         }, 'id INT PRIMARY KEY, n INT');
     }
 
-    public function testOversizedCompressedRowCanResumeFromOriginalCheckpoint(): void
+    #[TestWith(['maxInnerEventBytes'])]
+    #[TestWith(['maxUncompressedTransactionBytes'])]
+    public function testOversizedCompressedRowCanResumeFromOriginalCheckpoint(string $limit): void
     {
         if (!ZstdFrame::available()) {
             self::markTestSkipped('需要支持增量解压的 ext-zstd');
         }
-        $this->config->setMaxInnerEventBytes(65536);
-        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+        $setter = 'set' . ucfirst($limit);
+        $this->config->$setter(65536);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t) use ($limit, $setter): void {
             $before = $cdc->initialize();
             $sql->query('SET SESSION binlog_transaction_compression=ON');
             $sql->query("INSERT INTO {$t} VALUES (1, REPEAT('z', 300000))");
@@ -127,7 +130,7 @@ final class HistoryTest extends MySqlTestCase
                     $read();
                     self::fail('应在拼接大字段前停止');
                 } catch (TransactionLimitException $e) {
-                    self::assertSame('maxInnerEventBytes', $e->limitName);
+                    self::assertSame($limit, $e->limitName);
                     self::assertSame(65536, $e->limit);
                     self::assertGreaterThan(300000, $e->actual);
                     self::assertSame($before->file, $e->binlogFile);
@@ -135,7 +138,7 @@ final class HistoryTest extends MySqlTestCase
                     self::assertEquals($before, $cdc->getCheckpoint());
                 }
             }
-            $this->config->setMaxInnerEventBytes(400000);
+            $this->config->$setter(400000);
             $tx = self::next(new MysqlCdc($this->config));
             self::assertSame(str_repeat('z', 300000), $tx->getEvents()[0]->getAfter()['v']);
             self::assertSame((int) $target['File_size'], $tx->getEndPosition());

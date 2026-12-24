@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Binlog;
+namespace EasySwoole\MysqlCdc\Binlog\Transaction;
 
+use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\QueryKind;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 
 /** @internal 只接受独立的 GTID → BEGIN → VIEW_CHANGE → COMMIT，不放宽其他事件的检查。 */

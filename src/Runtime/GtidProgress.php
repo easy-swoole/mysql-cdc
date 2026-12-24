@@ -6,9 +6,9 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\Binlog\GtidSet;
-use EasySwoole\MysqlCdc\Binlog\PreviousGtids;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\Gtid\PreviousGtids;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Transaction;
@@ -17,7 +17,6 @@ use EasySwoole\MysqlCdc\Transaction;
 final class GtidProgress
 {
     private ?GtidIdentifier $current = null;
-    private ?int $end = null;
 
     public function __construct(private readonly GtidSet $set)
     {
@@ -28,8 +27,7 @@ final class GtidProgress
     {
         if ($item instanceof Transaction) {
             $id = $this->current;
-            if ($id === null || (string) $id !== $item->getGtid()
-                || ($this->end !== null && $this->end !== $item->getEndPosition())) {
+            if ($id === null || (string) $id !== $item->getGtid()) {
                 throw new CheckpointException(CheckpointError::HISTORY_MISMATCH, 'GTID 与实际事务边界不一致');
             }
             return;
@@ -47,8 +45,6 @@ final class GtidProgress
                 throw new CheckpointException(CheckpointError::HISTORY_MISMATCH, "GTID 组重叠或已被覆盖：{$id}");
             }
             $this->current = $id;
-            $length = $item->data->transactionLength();
-            $this->end = $length === null ? null : $item->startPosition() + $length;
         }
     }
 
@@ -56,7 +52,7 @@ final class GtidProgress
     public function confirm(): void
     {
         $this->set->add($this->current);
-        $this->current = $this->end = null;
+        $this->current = null;
     }
 
     public function encode(): string

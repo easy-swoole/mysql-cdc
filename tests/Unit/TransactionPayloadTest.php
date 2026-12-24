@@ -8,9 +8,9 @@ use EasySwoole\MysqlCdc\Binlog\Checksum;
 use EasySwoole\MysqlCdc\Binlog\DecodeMode;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
+use EasySwoole\MysqlCdc\Binlog\Payload\ZstdFrame;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
-use EasySwoole\MysqlCdc\Binlog\TransactionPayload;
-use EasySwoole\MysqlCdc\Binlog\ZstdFrame;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
@@ -245,15 +245,18 @@ final class TransactionPayloadTest extends SubscriptionTestCase
         }
     }
 
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function testSingleEventLimitAcrossConsumers(bool $anonymous): void
+    #[TestWith(['maxInnerEventBytes', false])]
+    #[TestWith(['maxInnerEventBytes', true])]
+    #[TestWith(['maxUncompressedTransactionBytes', false])]
+    #[TestWith(['maxUncompressedTransactionBytes', true])]
+    public function testPayloadLimitsAcrossConsumers(string $name, bool $anonymous): void
     {
         $body = $this->plain();
-        $size = strlen($body) - 27; // BEGIN 比 XID 长。两者分别计量。
+        // 单事件取较大的 BEGIN，累计值再计入 27 字节的 XID。
+        $size = strlen($body) - ($name === 'maxInnerEventBytes' ? 27 : 0);
         $this->position = $this->initial->position;
         $events = $this->group($body, anonymous: $anonymous);
-        $config = new Config(['maxInnerEventBytes' => $size - 1]);
+        $config = new Config([$name => $size - 1]);
         $limits = TransactionLimits::fromConfig($config);
         $schema = new SchemaDecoder($this->initial);
         $runs = [
@@ -267,9 +270,9 @@ final class TransactionPayloadTest extends SubscriptionTestCase
         foreach ($runs as $run) {
             try {
                 $run();
-                self::fail('应拒绝超限内部事件');
+                self::fail('应拒绝超限载荷');
             } catch (TransactionLimitException $error) {
-                self::assertSame('maxInnerEventBytes', $error->limitName);
+                self::assertSame($name, $error->limitName);
                 self::assertSame(self::FILE, $error->binlogFile);
                 self::assertSame($this->initial->position, $error->startPosition);
                 self::assertSame($anonymous ? null : $events[0]->data->identifier(), $error->gtid);
@@ -278,9 +281,65 @@ final class TransactionPayloadTest extends SubscriptionTestCase
                 self::assertSame([], $this->writes());
             }
         }
-        $config->setMaxInnerEventBytes($size);
+        $config = new Config([$name => $size]);
         $this->session = SubscriptionSession::fromConfig($config);
         $this->consume($events);
+        self::assertSame([$this->position], $this->writes());
+    }
+
+    public function testDeclaredSizeIsCheckedBeforeZstdStarts(): void
+    {
+        $events = $this->group('invalid frame', 0, 300000);
+        $limits = TransactionLimits::fromConfig(new Config(['maxUncompressedTransactionBytes' => 200000]));
+        $this->expectException(TransactionLimitException::class);
+        iterator_to_array(TransactionPayload::expand($events, limits: $limits));
+    }
+
+    public function testActualSizeIncludesLastBlockAndResetsBetweenPayloads(): void
+    {
+        $plain = $this->query('BEGIN')->raw
+            . str_repeat(self::event(EventType::ROWS_QUERY, "\0" . str_repeat('a', 100000), 0)->raw, 3)
+            . self::event(EventType::XID, pack('P', 1), 0)->raw;
+        $size = strlen($plain);
+        $bodies = [255 => $plain];
+        if (ZstdFrame::available()) {
+            $bodies[0] = zstd_compress($plain);
+        }
+        foreach ($bodies as $algorithm => $body) {
+            $events = [...$this->group($body, $algorithm), ...$this->group($body, $algorithm)];
+            foreach ([0, $size, $size - 1] as $limit) {
+                $limits = TransactionLimits::fromConfig(new Config(['maxUncompressedTransactionBytes' => $limit]));
+                try {
+                    self::assertCount(12, iterator_to_array(TransactionPayload::expand($events, limits: $limits)));
+                    self::assertNotSame($size - 1, $limit);
+                } catch (TransactionLimitException $error) {
+                    self::assertSame($size - 1, $limit);
+                    self::assertSame($size, $error->actual);
+                }
+            }
+        }
+    }
+
+    #[TestWith(['test'])]
+    #[TestWith(['other'])]
+    public function testFilteredRowsCountAgainstActualSize(string $database): void
+    {
+        $body = implode('', array_column([$this->query('BEGIN'), ...$this->insert('skip', 1, $database),
+            $this->nextEvent(EventType::XID, pack('P', 1))], 'raw'));
+        $this->position = $this->initial->position;
+        $config = new Config(['excludeTables' => ['skip'], 'maxUncompressedTransactionBytes' => strlen($body) - 1]);
+        $this->session = SubscriptionSession::fromConfig($config);
+        try {
+            $this->consume($this->group($body, size: strlen($body) - 1));
+            self::fail('低报展开长度不能绕过实际计量');
+        } catch (TransactionLimitException $error) {
+            self::assertSame(strlen($body), $error->actual);
+            self::assertSame([], $this->writes());
+        }
+        $this->position = $this->initial->position;
+        $config->setMaxUncompressedTransactionBytes(strlen($body));
+        $this->session = SubscriptionSession::fromConfig($config);
+        $this->consume($this->group($body));
         self::assertSame([$this->position], $this->writes());
     }
 
@@ -302,10 +361,11 @@ final class TransactionPayloadTest extends SubscriptionTestCase
     public function testCrossBlockHeaderAndLimitApplyBeforeBodyDecoding(): void
     {
         // 第二个头跨越 128 KiB 边界，单事件限额不能用累计展开量代替。
-        $size = 131072 - 7;
+        $begin = $this->query('BEGIN')->raw;
+        $size = 131072 - 7 - strlen($begin);
         $first = self::event(EventType::ROWS_QUERY, "\0" . str_repeat('a', $size - 20), 0)->raw;
         $second = self::event(EventType::ROWS_QUERY, "\0" . str_repeat('b', $size - 19), 0)->raw;
-        $plain = $first . $second . $this->plain();
+        $plain = $begin . $first . $second . self::event(EventType::XID, pack('P', 1), 0)->raw;
         $bodies = [255 => $plain];
         if (ZstdFrame::available()) {
             $bodies[0] = zstd_compress($plain);

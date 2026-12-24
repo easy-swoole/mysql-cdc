@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Schema\Builder;
 
+use EasySwoole\MysqlCdc\Schema\Collation;
 use EasySwoole\MysqlCdc\Schema\DdlDefaults;
 use EasySwoole\MysqlCdc\Schema\SchemaException;
 
@@ -120,7 +121,7 @@ final class Charset
     }
 
     public static function collation(
-        ?string $charset, ?string $collation, string $default, DdlDefaults $defaults,
+        ?string $charset, ?string $collation, int|string $default, DdlDefaults $defaults,
     ): string {
         $charset = $charset === null ? null : self::normalize(strtolower($charset));
         if ($collation !== null) {
@@ -131,10 +132,14 @@ final class Charset
             return $collation;
         }
         if ($charset === null) {
-            return $default;
+            return Collation::name($default);
         }
         if ($charset === 'utf8mb4') {
-            return $defaults->utf8mb4Collation;
+            $name = Collation::name($defaults->utf8mb4Collation);
+            if (self::fromCollation($name) !== 'utf8mb4') {
+                throw new SchemaException("utf8mb4 默认排序规则无效：{$name}");
+            }
+            return $name;
         }
         return self::DEFAULTS[$charset][0] ?? throw new SchemaException("未知的默认排序规则：{$charset}");
     }

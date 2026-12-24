@@ -19,6 +19,29 @@ use PHPUnit\Framework\TestCase;
 #[Group('ddl')]
 final class SchemaRepositoryTest extends TestCase
 {
+    public function testDatabaseCollationOnlyResolvesTheSelectedDefault(): void
+    {
+        $repo = new SchemaRepository();
+        $unknown = new DdlDefaults(65534, serverCollation: 65535);
+        $repo->apply('', 'CREATE DATABASE a COLLATE utf8mb4_bin', defaults: $unknown);
+        $repo->apply('', 'CREATE DATABASE b', defaults: new DdlDefaults(serverCollation: 45));
+        $repo->apply('', 'CREATE DATABASE c CHARSET utf8mb4', defaults: new DdlDefaults(255, serverCollation: 65535));
+        $repo->apply('', 'CREATE DATABASE IF NOT EXISTS b', defaults: $unknown);
+        $repo->apply('b', 'CREATE TABLE t (s VARCHAR(9))', defaults: $unknown);
+        self::assertSame('utf8mb4_bin', $repo->databaseCollation('a'));
+        self::assertSame('utf8mb4_general_ci', $repo->getTable('b', 't')->columns()[0]->collation);
+        self::assertSame('utf8mb4_0900_ai_ci', $repo->databaseCollation('c'));
+        foreach (['CREATE DATABASE d' => 65535, 'CREATE DATABASE d CHARSET utf8mb4' => 65534] as $sql => $id) {
+            try {
+                $repo->apply('', $sql, defaults: $unknown);
+                self::fail();
+            } catch (SchemaException $e) {
+                self::assertStringContainsString((string) $id, $e->getMessage());
+                self::assertNull($repo->databaseCollation('d'));
+            }
+        }
+    }
+
     public function testDefaultsBelongToOneStatement(): void
     {
         $repo = new SchemaRepository();

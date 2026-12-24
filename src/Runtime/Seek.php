@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Runtime;
 
-use EasySwoole\MysqlCdc\Binlog\DecodeMode;
-use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\Binlog\SeekTarget;
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\SeekTarget;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\StartupMode;

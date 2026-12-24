@@ -12,7 +12,10 @@ use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 final class TransactionLimits
 {
     private function __construct(
-        private readonly int $events, private readonly int $bytes, private readonly int $innerBytes,
+        private readonly int $events,
+        private readonly int $bytes,
+        private readonly int $innerBytes,
+        private readonly int $uncompressedBytes,
     ) {
     }
 
@@ -21,7 +24,9 @@ final class TransactionLimits
         $events = $config->getMaxTransactionEvents();
         $bytes = $config->getMaxTransactionBytes();
         $innerBytes = $config->getMaxInnerEventBytes();
-        return $events || $bytes || $innerBytes ? new self($events, $bytes, $innerBytes) : null;
+        $uncompressedBytes = $config->getMaxUncompressedTransactionBytes();
+        return $events || $bytes || $innerBytes || $uncompressedBytes
+            ? new self($events, $bytes, $innerBytes, $uncompressedBytes) : null;
     }
 
     /** 每个物理事件检查一次。无组头的 QUERY 本身也是一个可能的起点。 */
@@ -42,10 +47,19 @@ final class TransactionLimits
 
     public function checkInnerEvent(string $file, BinlogEvent $head, int $size): void
     {
-        if ($this->innerBytes && $size > $this->innerBytes) {
+        $this->checkPayload($file, $head, 'maxInnerEventBytes', $this->innerBytes, $size);
+    }
+
+    public function checkUncompressed(string $file, BinlogEvent $head, int $size): void
+    {
+        $this->checkPayload($file, $head, 'maxUncompressedTransactionBytes', $this->uncompressedBytes, $size);
+    }
+
+    private function checkPayload(string $file, BinlogEvent $head, string $name, int $limit, int $size): void
+    {
+        if ($limit && $size > $limit) {
             $gtid = $head->type->isNamedGtid() ? $head->data->identifier() : null;
-            throw new TransactionLimitException($file, $head->startPosition(), $gtid,
-                'maxInnerEventBytes', $this->innerBytes, $size);
+            throw new TransactionLimitException($file, $head->startPosition(), $gtid, $name, $limit, $size);
         }
     }
 

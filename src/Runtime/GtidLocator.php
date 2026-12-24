@@ -6,10 +6,10 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Event;
-use EasySwoole\MysqlCdc\Binlog\GtidBaseline;
-use EasySwoole\MysqlCdc\Binlog\GtidBoundary;
-use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\Binlog\GtidProbe;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBaseline;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBoundary;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidProbe;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;

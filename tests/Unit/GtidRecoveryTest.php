@@ -4,14 +4,14 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
-use EasySwoole\MysqlCdc\Binlog\GtidBaseline;
-use EasySwoole\MysqlCdc\Binlog\GtidHandoff;
-use EasySwoole\MysqlCdc\Binlog\GtidIdentifier;
-use EasySwoole\MysqlCdc\Binlog\GtidSet;
-use EasySwoole\MysqlCdc\Binlog\PreviousGtids;
-use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBaseline;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidHandoff;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\Gtid\PreviousGtids;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\CheckpointProgress;

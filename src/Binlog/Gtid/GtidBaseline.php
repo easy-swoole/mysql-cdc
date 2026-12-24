@@ -2,8 +2,10 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Binlog;
+namespace EasySwoole\MysqlCdc\Binlog\Gtid;
 
+use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
+use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 
 /** @internal 只读取一个文件的头部和完整组。指定 GTID 重置与首次建点共用此扫描。 */

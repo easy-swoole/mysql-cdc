@@ -11,6 +11,7 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Schema\Collation;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
@@ -69,6 +70,44 @@ final class SubscribeTest extends MySqlTestCase
         self::assertSame($transaction->getTimestamp(), $saved->eventTimestamp);
         self::assertSame($transaction->getGtid(), $saved->lastGtid);
         return $transaction;
+    }
+
+    public function testRecreateDatabaseUsesWriterCollationAfterRestart(): void
+    {
+        $this->runInCoroutine(function (): void {
+            $sql = new Connection(clone $this->config);
+            $sql->connect();
+            $db = 'cdc_defaults_' . bin2hex(random_bytes(6));
+            try {
+                foreach ($sql->query('SELECT ID, COLLATION_NAME FROM information_schema.COLLATIONS') as $row) {
+                    self::assertSame($row['COLLATION_NAME'], Collation::name((int) $row['ID']));
+                }
+                $sql->query("CREATE DATABASE {$db} COLLATE utf8mb4_bin");
+                $this->config->setDatabase($db);
+                (new MysqlCdc($this->config))->initialize();
+                $sql->query("SET SESSION collation_server='utf8mb4_general_ci',
+                    SESSION default_collation_for_utf8mb4='utf8mb4_0900_ai_ci'");
+                $sql->query("DROP DATABASE {$db}");
+                $sql->query("CREATE DATABASE {$db}");
+                $sql->query("CREATE TABLE {$db}.t (k VARCHAR(8) PRIMARY KEY)");
+                $sql->query("INSERT INTO {$db}.t VALUES ('ABC')");
+                $sql->query("DELETE FROM {$db}.t");
+                for ($i = 0; $i < 3; ++$i) {
+                    self::assertTrue(self::nextTransaction(new MysqlCdc($this->config))->isDdl());
+                }
+                $saved = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->getCheckpoint());
+                self::assertSame('utf8mb4_general_ci', $saved->databaseCollation($db));
+                self::assertSame('utf8mb4_general_ci', $saved->getTable($db, 't')->collation);
+                self::nextTransaction(new MysqlCdc($this->config));
+                $delete = self::nextTransaction(new MysqlCdc($this->config));
+                self::assertStringContainsString('COLLATE utf8mb4_general_ci', $delete->getEvents()[0]->toSql()->sql);
+                $fresh = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->reset());
+                self::assertEquals($fresh->snapshot($db), $saved->snapshot($db));
+            } finally {
+                $sql->query("DROP DATABASE IF EXISTS {$db}");
+                $sql->close();
+            }
+        });
     }
 
     public function testAlternatingWritersMatchFreshSchemaAfterEveryDdl(): void

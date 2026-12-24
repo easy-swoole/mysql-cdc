@@ -19,7 +19,7 @@ enum DecodeMode
         }
         return match ($type) {
             EventType::ROTATE, EventType::FORMAT_DESCRIPTION => true,
-            EventType::QUERY => $this === self::SCHEMA || $this === self::FULL,
+            EventType::QUERY, EventType::XA_PREPARE => $this === self::SCHEMA || $this === self::FULL,
             default => $this === self::FULL,
         };
     }

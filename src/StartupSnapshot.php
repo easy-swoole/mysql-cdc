@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc;
 
-use EasySwoole\MysqlCdc\Binlog\GtidSet;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 
 /** @internal 起点的结构和集合只构建一次，工作副本按写时复制隔离。 */

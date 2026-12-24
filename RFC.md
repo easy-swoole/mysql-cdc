@@ -531,13 +531,14 @@ $config->setTransactionBufferBytes(8 * 1024 * 1024);
 $config->setMaxTransactionEvents(50000);      // 业务事件数
 $config->setMaxTransactionBytes(32 * 1024 * 1024); // 单个日志组的物理字节
 $config->setMaxInnerEventBytes(64 * 1024 * 1024); // 单个载荷内部事件，含事件头
+$config->setMaxUncompressedTransactionBytes(256 * 1024 * 1024); // 单个载荷的累计展开字节
 ```
 
-三项均为非负整数，默认 0 表示该项不限。前两项约束 subscribe 和两种 seek 的事务组装，包含 XA。事件数按命中的行变化和订阅库 DDL 计，一次 UPDATE 算一条。字节数从组起点至当前事件末尾，包含控制事件及同组外库字节，不含心跳。XA 准备和终态按各自物理组计算。等于上限允许，超过抛 `TransactionLimitException`，包含文件、组起点、限制名、阈值、观测值及可用 GTID。不得交付半笔、跳过、重连或在异常退出时补写。调整限额后从最后断点重试。
+四项均为非负整数，默认 0 表示该项不限。前两项约束 subscribe 和两种 seek 的事务组装，包含 XA。事件数按命中的行变化和订阅库 DDL 计，一次 UPDATE 算一条。字节数从组起点至当前事件末尾，包含控制事件及同组外库字节，不含心跳。XA 准备和终态按各自物理组计算。等于上限允许，超过抛 `TransactionLimitException`，包含文件、组起点、限制名、阈值、观测值及可用 GTID。不得交付半笔、跳过、重连或在异常退出时补写。调整限额后从最后断点重试。
 
-`maxInnerEventBytes` 约束所有展开 TRANSACTION_PAYLOAD 的路径，包括订阅、跳转演进、rows()、采集窗口和 reset 结构检查。按每个内部事件独立核算，表过滤前生效。只读取物理事件或定位组头时不展开。它不限制累计解压量，也不限制普通复制包、解压上下文或字段解码的内存。以上限额均无法保证进程不发生 OOM。
+`maxInnerEventBytes` 约束所有展开 TRANSACTION_PAYLOAD 的路径，包括订阅、跳转演进、rows()、采集窗口和 reset 结构检查。按每个内部事件独立核算，表过滤前生效。只读取物理事件或定位组头时不展开。同一组入口使用 `maxUncompressedTransactionBytes` 限制每个载荷的累计展开量，包含内部事件头及被过滤表。两项独立计量，不限制普通复制包、解压上下文或字段解码的内存。以上限额均无法保证进程不发生 OOM。
 
-见[实现设计](design.md#runtime-design)、[验收 S131 至 S144](#runtime-cases)及[内部事件限额 S266、S267](#handoff-payload)。
+见[实现设计](design.md#runtime-design)、[验收 S131 至 S144](#runtime-cases)、[内部事件限额 S266、S267](#handoff-payload)和[累计展开限额 S288 至 S291](#boundary-cases)。
 
 <a id="extended"></a>
 
@@ -749,6 +750,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S280 至 S291](#boundary-cases) | [排序规则、事务边界和展开限制验证](#boundary-results) | [统一事务边界](design.md#boundary-design) |
 | [S270 至 S279](#ddl-default-cases) | [语句默认值与消费入口验证](#ddl-default-results) | [结构构建与校验分层](design.md#ddl-defaults) |
 | [S260 至 S269](#handoff-payload) | [换源与压缩事务验证](#handoff-results) | [换源和载荷边界设计](design.md#handoff-payload) |
 | [S248 至 S259](#lifecycle-cases) | [单元与本地样本](#lifecycle-results)覆盖物理边界、资源释放、语句共享与交付 | [生命周期设计](design.md#lifecycle) |
@@ -2182,9 +2184,45 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 | S278 XID 事件体 | 去除事件头和校验尾后长度 8 通过，7、9、0 均拒绝。覆盖四种模式、CRC32 和原样载荷内部事件，不要求纯物理扫描解压载荷 |
 | S279 QUERY 组尾 | SCHEMA 已解码的 BEGIN 不能在声明组尾或采集终点结束。BEGIN 后接合法 XID 通过，独立 DDL 仍按范围判断。GTID 定位只看物理组和长度，FULL 由组装器确认 |
 
+<a id="boundary-cases"></a>
+
+### 数据库默认值、事务边界和展开限制 · S280 至 S291
+
+| 场景 | 输入和验收 |
+|---|---|
+| S280 重建库 | 写入端 collation_server 为 utf8mb4_general_ci，default_collation_for_utf8mb4 为 utf8mb4_0900_ai_ci。DROP DATABASE 后重建同名库，省略字符集。库、表、文本主键及 DELETE 的 COLLATE 均为 general_ci。逐条重开 SQLite 后与首次采集一致 |
+| S281 默认值优先级 | 显式 COLLATE 优先，其次是指定字符集的默认值。仅省略两者的 CREATE DATABASE 继承写入会话的 serverCollation。未知编号仅在需要该值时停止，保留原断点。两版 MySQL 的 COLLATIONS 编号和名称与内置表逐项核对 |
+| S282 普通组截断 | GTID → BEGIN → TABLE_MAP，可再跟 WRITE_ROWS。到声明终点、快照 P0 或扫描 P1 仍未结束时拒绝。活动事务后出现下一组头、STOP 或真实轮转也拒绝。心跳不结束事务 |
+| S283 物理跨度 | 声明 128 字节，实际 128 通过，127 和 129 均拒绝。文件和 GTID 模式均在业务交付前停止，保留原断点。无声明长度的组按事件语义结束 |
+| S284 载荷顺序 | 缺少 BEGIN 的 TABLE_MAP、ROWS_QUERY、行事件在解码行之前失败。BEGIN → XA COMMIT、XA END 后继续写行、提前 XID 和最后仍处于活动状态均拒绝。SCHEMA 和 FULL 对已展开载荷执行相同顺序检查 |
+| S285 正常终态 | 单条 DDL、BEGIN 内建表并写行、保存点、普通回滚、XA 准备、单阶段提交、直接回滚和独立结束段均按原有规则交付。XA PREPARE 闭合当前物理组，后续普通事务可以继续 |
+| S286 读取入口 | 订阅和跳转共用边界判定，rows() 在返回行前拒绝已知错误，调用方提前结束迭代不强制读尾。独立字段解码仍接受 TABLE_MAP 加行事件片段。纯 GTID 定位不解压、不解析 DDL |
+| S287 结构窗口 | 正常 BEGIN → 行事件 → XID 通过，P0 不得切开事务。历史段允许已识别且不影响订阅库的组，采集窗口仍拒绝 DDL、XA 和未知事件。VIEW_CHANGE 保留 S186 至 S191 的独立限制 |
+| S288 累计上限 | 载荷展开 N 字节，每个内部事件均小于 N。上限 0、N 通过，N−1 报 maxUncompressedTransactionBytes。错误包含文件、组起点、GTID、限制和观测值 |
+| S289 声明与实际 | 有声明时解压前拒绝超限。省略声明时逐块累加，跨块及末块都计入，下一载荷从零开始。伪造较小声明仍校验真实长度 |
+| S290 过滤与恢复 | 被过滤表和外库产生的物理展开字节也计入。超限组不交付、不重连、不落盘，放宽后从原断点重读。已返回的只读行不具备事务确认语义 |
+| S291 资源配置 | 单事件限制、累计展开限制、物理事务字节和业务事件数分别生效。保持扁平 Config，普通订阅仍按批次与时间确认，跳转沿用工作库语义 |
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="boundary-results"></a>
+
+### 排序规则、事务边界和展开限制验证
+
+以 b64b906 为基线。PHP 8.5.11、PHPUnit 10.5.67，临时加载 ext-zstd 0.19.1，在两套隔离的 Docker 主从环境执行默认套件，包含 gh-ost 1.1.11 和 pt-online-schema-change 3.7.2。两版均无跳过。
+
+| MySQL | 单元、集成和兼容性测试总数 | 断言 | 结果 |
+|---|---:|---:|---|
+| 8.0.46 | 4,785 | 68,102 | 全部通过 |
+| 8.4.13 | 4,785 | 68,105 | 全部通过 |
+
+随后补齐未知编号、跨文件和提前停止的单元用例，复跑单元套件。未加载 ext-zstd 时 3,093 项、18,140 个断言通过，加载后 3,093 项、18,169 个断言通过。另行执行[断线和恢复](tests/Docker/RecoveryTest.php) 4 项、206 个断言和[十万行负载](tests/Workload/RowStreamTest.php) 4 项、26 个断言，均通过。
+
+- S280、S281。[重建库实测](tests/Integration/SubscribeTest.php)逐项对照两版各 286 个排序规则，重开 SQLite 后断言文本主键 DELETE 使用 utf8mb4_general_ci。[未知编号](tests/Unit/SubscriptionSessionTest.php)在必须用到默认值时停止且不推进位点。
+- S282 至 S287。[边界用例](tests/Unit/TransactionBoundaryTest.php)对照订阅、跳转、只读行和结构扫描，覆盖同一段普通及载荷内的错误事件。实际 128 字节的组分别声明 127、129 和 128，前两次没有回调，第三次只交付一次。
+- S288 至 S291。[载荷用例](tests/Unit/TransactionPayloadTest.php)检查声明值、跨块累计、末块和过滤。[压缩事务实测](tests/Integration/HistoryTest.php)插入 300,000 字节文本，分别将单事件或累计上限设为 65,536。读取、订阅和跳转均保留原断点。放宽到 400,000 后读回完整原文，再收到下一笔。
 
 <a id="ddl-default-results"></a>
 
@@ -2592,6 +2630,13 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 <a id="open"></a>
 
 ## 6. 待决问题
+
+以下四项保留待决，当前不增加配置或回调。
+
+1. 非零 SRID 的 SQL 生成。需核对坐标轴顺序及正反向 WKB。
+2. 按时间戳定位。需确定时间来源、非单调时间和历史结构边界。
+3. 协程调度性能验证。先测共享 Worker 中定时器抖动、停止响应与吞吐量。
+4. 批量事务交付。需独立定义业务确认、失败重放和 DDL、XA 边界。
 
 XA 起点、级联外键与引擎、DDL 操作已列入[三阶段实现](#roadmap)，按对应场景验收。待决载荷大小已纳入 S82。恢复策略已确定为[直接续读](#direct-resume)。[事务分块](#buffers)和[手动回收 SQLite 空间](#vacuum)均已定案。轮转按[单事件确认规则](#lifecycle-cases)处理。组复制期间的特殊事件按 [S186 至 S191](#special-event-cases) 和 [V06](#special-event-workload) 验证，验证进度见[状态表](#verification)。
 

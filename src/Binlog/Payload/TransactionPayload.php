@@ -2,8 +2,14 @@
 
 declare(strict_types=1);
 
-namespace EasySwoole\MysqlCdc\Binlog;
+namespace EasySwoole\MysqlCdc\Binlog\Payload;
 
+use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\DecodeMode;
+use EasySwoole\MysqlCdc\Binlog\Event;
+use EasySwoole\MysqlCdc\Binlog\EventDecoder;
+use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\Reader;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\TransactionLimits;
 use EasySwoole\Mysqli\Exception\ProtocolException;
@@ -98,11 +104,13 @@ final class TransactionPayload
     private function unpack(Event $outer, DecodeMode $mode, Event $head): Generator
     {
         [$blocks, $remaining] = self::readHeader($outer);
+        if ($remaining !== null) {
+            $this->limits?->checkUncompressed($this->file, $head, $remaining);
+        }
         $decoder = new EventDecoder(Checksum::NONE);
         $pending = '';
-        $begun = false;
         $size = null;
-        foreach (self::chunks($blocks) as $last => $chunk) {
+        foreach ($this->chunks($blocks, $head) as $last => $chunk) {
             if ($remaining !== null) {
                 $remaining -= strlen($chunk);
                 if ($remaining < 0 || ($last && $remaining !== 0)) {
@@ -129,7 +137,11 @@ final class TransactionPayload
                 $offset += $size;
                 $size = null;
                 $final = $last && $offset === strlen($pending);
-                self::checkBoundary($event, $final, $begun);
+                if (!$event->type->isRows() && !in_array($event->type, [
+                    EventType::QUERY, EventType::ROWS_QUERY, EventType::TABLE_MAP, EventType::XID, EventType::XA_PREPARE,
+                ], true)) {
+                    throw new BinlogException("非法内部事件：{$event->type->name}");
+                }
                 yield new Event($event->raw, $event->timestamp, $event->type, $event->typeCode, $event->serverId,
                     $outer->nextPosition, $event->flags, Checksum::NONE, $event->data, $outer->startPosition(), $final);
                 unset($event);
@@ -144,13 +156,16 @@ final class TransactionPayload
     }
 
     /** 前瞻一个非空块。只有解压器读完帧尾并通过校验，才交出最后一块。 */
-    private static function chunks(Generator $blocks): Generator
+    private function chunks(Generator $blocks, Event $head): Generator
     {
+        $total = 0;
         $pending = null;
         foreach ($blocks as $chunk) {
             if ($chunk === '') {
                 continue;
             }
+            $total += strlen($chunk);
+            $this->limits?->checkUncompressed($this->file, $head, $total);
             if ($pending !== null) {
                 yield false => $pending;
             }
@@ -160,37 +175,6 @@ final class TransactionPayload
             throw new BinlogException('事务载荷为空');
         }
         yield true => $pending;
-    }
-
-    /** 仅判断事件能否位于该边界。XA 标识和行语义仍由完整事务组装器核对。 */
-    private static function checkBoundary(Event $event, bool $final, bool &$begun): void
-    {
-        $type = $event->type;
-        if ($type === EventType::QUERY) {
-            $control = QueryClassifier::control(trim($event->data->sql, " \t\r\n;"));
-            if ($control === QueryKind::BEGIN || ($control instanceof XaCommand && $control->action === 'START')) {
-                $allowed = !$begun && !$final;
-                $begun = true;
-            } elseif ($control instanceof XaCommand) {
-                $allowed = $control->action === 'END' ? $begun && !$final : $final;
-            } elseif ($control === QueryKind::COMMIT || $control === QueryKind::ROLLBACK) {
-                $allowed = $begun && $final;
-            } elseif ($control === QueryKind::SAVEPOINT) {
-                $allowed = $begun && !$final;
-            } else {
-                // 独立 QUERY 自成一组，显式事务内的普通 QUERY 还需等待组尾。
-                $allowed = $begun ? !$final : $final;
-            }
-        } else {
-            $allowed = match ($type) {
-                EventType::XID, EventType::XA_PREPARE => $begun && $final,
-                EventType::TABLE_MAP, EventType::ROWS_QUERY => !$final,
-                default => !$final && $type->isRows(),
-            };
-        }
-        if (!$allowed) {
-            throw new BinlogException("非法内部事件或事务边界：{$type->name}");
-        }
     }
 
     private static function plain(Reader $input, int $length): Generator

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Runtime;
 
-use EasySwoole\MysqlCdc\Binlog\GtidHandoff;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidHandoff;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
