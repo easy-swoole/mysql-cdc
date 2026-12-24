@@ -15,13 +15,19 @@ final class ImplicitIndexDetector
     private const INDEX_LIMIT = 64;
     private const COMPRESSED_TEMP_TABLE = 3500;
 
+    /** 采集与刷新共用候选范围，表达式所在列在字典中为 null。 */
+    public static function isCandidate(array $index): bool
+    {
+        return !$index['unique'] && ($index['type'] ?? 'BTREE') === 'BTREE'
+            && empty($index['prefixes']) && !in_array(null, $index['columns'], true);
+    }
+
     /** @return list<string> 按原表索引顺序返回，列序相同的多个索引共用一个探测键。 */
     public static function detect(Closure $query, string $table, array $indexes): array
     {
         $groups = [];
         foreach ($indexes as $name => $index) {
-            if ($index['unique'] || ($index['type'] ?? 'BTREE') !== 'BTREE'
-                || !empty($index['prefixes']) || in_array(null, $index['columns'], true)) {
+            if (!self::isCandidate($index)) {
                 continue;
             }
             $columns = implode(',', array_map(self::quote(...), $index['columns']));

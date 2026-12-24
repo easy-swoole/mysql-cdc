@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Schema\Parser\DdlParser;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Tests\Support\ReplaysDdl;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 #[Group('ddl')]
@@ -98,6 +99,45 @@ final class IndexResolverTest extends TestCase
         self::assertSame([], $after->implicitIndexes);
         self::assertSame(['keep_b', 'ab', 'ba'], array_keys($after->indexes()));
         self::assertSame(['b'], $after->indexes()['keep_b']->columns);
+    }
+
+    #[TestWith(['RENAME INDEX k TO k2', 'k2'])]
+    #[TestWith(['RENAME INDEX k TO k', 'k'])]
+    #[TestWith(['RENAME KEY k TO K', 'K'])]
+    #[TestWith(['RENAME INDEX k TO k2, ADD KEY ab(a,b)', 'k2'])]
+    #[TestWith(['ADD KEY ab(a,b), RENAME INDEX k TO k2', 'k2'])]
+    public function testRenameClearsImplicitOriginBeforeCoverage(string $alter, string $name): void
+    {
+        $schema = $this->replayWithReload([
+            'CREATE TABLE p (id INT PRIMARY KEY)',
+            'CREATE TABLE t (a INT, b INT, CONSTRAINT k FOREIGN KEY (a) REFERENCES p(id))',
+            "ALTER TABLE t {$alter}",
+        ]);
+        $table = $schema->getTable('test', 't');
+        self::assertSame([], $table->implicitIndexes);
+        if (!isset($table->indexes()['ab'])) {
+            $schema = $this->applyAndReload($schema, 'ALTER TABLE t ADD KEY ab(a,b)');
+        }
+        self::assertSame([$name, 'ab'], array_keys($schema->getTable('test', 't')->indexes()));
+        $schema->apply('test', "ALTER TABLE t DROP KEY {$name}");
+        self::assertSame(['ab'], array_keys($schema->getTable('test', 't')->indexes()));
+    }
+
+    public function testRenameOnlyClearsOriginOfTheRenamedIndex(): void
+    {
+        $schema = $this->replayWithReload([
+            'CREATE TABLE p (id INT PRIMARY KEY)',
+            'CREATE TABLE t (a INT, b INT, CONSTRAINT ka FOREIGN KEY (a) REFERENCES p(id),
+                CONSTRAINT kb FOREIGN KEY (b) REFERENCES p(id))',
+            'ALTER TABLE t RENAME INDEX ka TO other',
+            'ALTER TABLE t RENAME INDEX other TO ka',
+            'RENAME TABLE t TO t2',
+            'ALTER TABLE t2 RENAME COLUMN b TO bb',
+            'ALTER TABLE t2 ALTER INDEX kb INVISIBLE',
+        ]);
+        self::assertSame(['kb'], $schema->getTable('test', 't2')->implicitIndexes);
+        $schema->apply('test', 'ALTER TABLE t2 ADD KEY ab(a,bb), ADD KEY ba(bb,a)');
+        self::assertSame(['ka', 'ab', 'ba'], array_keys($schema->getTable('test', 't2')->indexes()));
     }
 
     public function testDisplayedPrimaryKeyDoesNotInventAnExplicitPrimaryIndex(): void

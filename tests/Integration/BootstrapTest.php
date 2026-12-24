@@ -4,15 +4,23 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
+use EasySwoole\MysqlCdc\CheckpointError;
+use EasySwoole\MysqlCdc\DisconnectEvent;
+use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\ReconnectAction;
 use EasySwoole\MysqlCdc\Runtime\SchemaSnapshotReader;
 use EasySwoole\MysqlCdc\Schema\Enum\IndexType;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\ServerVersion;
+use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
+use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 
 #[Group('ddl')]
 final class BootstrapTest extends MySqlTestCase
@@ -49,6 +57,98 @@ final class BootstrapTest extends MySqlTestCase
         });
     }
 
+    private function consumeTransactions(MysqlCdc $cdc, int $remaining): void
+    {
+        $cdc->setOnTransaction(static function () use ($cdc, &$remaining): void {
+            if (--$remaining === 0) {
+                $cdc->stop();
+            }
+        })->subscribe(StartupMode::RESUME);
+        self::assertSame(0, $remaining);
+    }
+
+    #[TestWith(['RENAME INDEX k TO k', 'k'])]
+    #[TestWith(['RENAME KEY k TO K', 'K'])]
+    #[TestWith(['RENAME INDEX k TO k2', 'k2'])]
+    #[TestWith(['RENAME INDEX k TO k2, ADD KEY ab(a,b)', 'k2'])]
+    #[TestWith(['ADD KEY ab(a,b), RENAME INDEX k TO k2', 'k2'])]
+    public function testRenamedImplicitIndexAfterRestart(string $alter, string $name): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db) use ($alter, $name): void {
+            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
+            $sql->query('CREATE TABLE child (a INT, b INT, CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))');
+            $this->config->setDetectImplicitIndexes(true);
+            $cdc = new MysqlCdc($this->config);
+            $initial = SchemaRepository::fromCheckpoint($cdc->initialize());
+            self::assertSame(['k'], $initial->getTable($db, 'child')->implicitIndexes);
+            $sql->query("ALTER TABLE child {$alter}");
+            $this->consumeTransactions($cdc, 1);
+
+            $reader = new MysqlCdc($this->config);
+            $restored = SchemaRepository::fromCheckpoint($reader->initialize(StartupMode::RESUME));
+            self::assertSame([], $restored->getTable($db, 'child')->implicitIndexes);
+            if (!str_contains($alter, 'ADD KEY')) {
+                $sql->query('ALTER TABLE child ADD KEY ab(a,b)');
+                $this->consumeTransactions($reader, 1);
+            }
+            $keys = array_unique(array_column($sql->query('SHOW INDEX FROM child'), 'Key_name'));
+            self::assertEqualsCanonicalizing([$name, 'ab'], $keys);
+            $schema = SchemaRepository::fromCheckpoint($reader->getCheckpoint());
+            self::assertEqualsCanonicalizing($keys, array_keys($schema->getTable($db, 'child')->indexes()));
+            $sql->query("ALTER TABLE child DROP KEY {$name}");
+            $this->consumeTransactions($reader, 1);
+            $schema = SchemaRepository::fromCheckpoint($reader->getCheckpoint());
+            self::assertSame(['ab'], array_keys($schema->getTable($db, 'child')->indexes()));
+        });
+    }
+
+    #[TestWith(['ALTER TABLE child DROP KEY k, ADD KEY k(a)', 'child'])]
+    #[TestWith(['RENAME TABLE child TO renamed', 'renamed'])]
+    #[TestWith(['DROP TABLE child', 'other'])]
+    public function testRefreshDoesNotGuessIndexOrigin(string $maintenance, string $candidate): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db) use ($maintenance, $candidate): void {
+            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
+            $sql->query('CREATE TABLE child (a INT, b INT, CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))');
+            $this->config->setDetectImplicitIndexes(true);
+            $cdc = new MysqlCdc($this->config);
+            $before = $cdc->initialize();
+            $original = $sql->query('SHOW CREATE TABLE child');
+            // 在已追平的隔离库模拟没有进入 binlog 的维护。
+            $sql->query('SET SESSION sql_log_bin = OFF');
+            try {
+                $sql->query($maintenance);
+                if ($candidate === 'other') {
+                    $sql->query('CREATE TABLE other (a INT, KEY k(a))');
+                } elseif ($candidate === 'child') {
+                    self::assertSame($original, $sql->query('SHOW CREATE TABLE child'));
+                }
+            } finally {
+                $sql->query('SET SESSION sql_log_bin = ON');
+            }
+
+            $this->config->setDetectImplicitIndexes(false);
+            try {
+                $cdc->syncSchema();
+                self::fail('不能用未探测的结构覆盖已知来源');
+            } catch (BootstrapException $e) {
+                self::assertStringContainsString("{$candidate}.k", $e->getMessage());
+            }
+            self::assertEquals($before, $cdc->getCheckpoint());
+            $this->config->setDetectImplicitIndexes(true);
+            $fresh = $cdc->syncSchema();
+            self::assertSame([$before->file, $before->position], [$fresh->file, $fresh->position]);
+            $schema = SchemaRepository::fromCheckpoint($fresh);
+            self::assertSame($candidate === 'renamed' ? ['k'] : [], $schema->getTable($db, $candidate)->implicitIndexes);
+            if ($candidate === 'child') {
+                $sql->query('ALTER TABLE child ADD KEY ab(a,b)');
+                $this->consumeTransactions($cdc, 1);
+                $schema = SchemaRepository::fromCheckpoint($cdc->getCheckpoint());
+                self::assertSame(['k', 'ab'], array_keys($schema->getTable($db, 'child')->indexes()));
+            }
+        });
+    }
+
     public function testImplicitIndexOriginAcrossInitialSnapshotAndDdlReplay(): void
     {
         $this->withDatabase(function (Connection $sql, string $db): void {
@@ -67,12 +167,7 @@ final class BootstrapTest extends MySqlTestCase
                 $sql->query($ddl);
                 $continuous->apply($db, $ddl);
             }
-            $count = 0;
-            $cdc->setOnTransaction(static function () use ($cdc, &$count, $statements): void {
-                if (++$count === count($statements)) {
-                    $cdc->stop();
-                }
-            })->subscribe();
+            $this->consumeTransactions($cdc, count($statements));
             $restored = SchemaRepository::fromCheckpoint((new MysqlCdc($this->config))->initialize());
             $show = static fn(string $name) => $sql->query("SHOW CREATE TABLE {$name}")[0]['Create Table'];
             self::assertSame($show('implicit_t'), str_replace(['explicit_t', 'fk_b'], ['implicit_t', 'fk_a'], $show('explicit_t')));
@@ -145,12 +240,7 @@ final class BootstrapTest extends MySqlTestCase
             // 真实订阅回放覆盖索引，再复用已被淘汰的索引名。
             $sql->query('ALTER TABLE mix ADD KEY xy(x,y), ADD KEY zyw(z,y,w), ADD KEY wy(w,y)');
             $sql->query('ALTER TABLE mix ADD KEY fx(y)');
-            $count = 0;
-            $cdc->setOnTransaction(static function () use ($cdc, &$count): void {
-                if (++$count === 2) {
-                    $cdc->stop();
-                }
-            })->subscribe();
+            $this->consumeTransactions($cdc, 2);
             $table = SchemaRepository::fromCheckpoint($cdc->getCheckpoint())->getTable($db, 'mix');
             self::assertSame([], $table->implicitIndexes);
             $actual = array_unique(array_column($sql->query('SHOW INDEX FROM mix'), 'Key_name'));
@@ -204,12 +294,7 @@ final class BootstrapTest extends MySqlTestCase
                 self::assertSame($keys, $schema->getTable($db, $name)->implicitIndexes, $name);
                 $sql->query("ALTER TABLE {$name} ADD KEY ab(a,b)");
             }
-            $remaining = count($expected);
-            $cdc->setOnTransaction(static function () use ($cdc, &$remaining): void {
-                if (--$remaining === 0) {
-                    $cdc->stop();
-                }
-            })->subscribe();
+            $this->consumeTransactions($cdc, count($expected));
             $schema = SchemaRepository::fromCheckpoint($cdc->getCheckpoint());
             foreach ($expected as $name => $keys) {
                 $actual = array_unique(array_column($sql->query("SHOW INDEX FROM {$name}"), 'Key_name'));
@@ -263,6 +348,89 @@ final class BootstrapTest extends MySqlTestCase
                 $sql->query("DROP USER '{$user}'@'%'");
             }
         });
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testReplicationOnlyAccountResumesAndReconnects(bool $gtid): void
+    {
+        $this->withDatabase(function (Connection $sql, string $db) use ($gtid): void {
+            if ($gtid && $sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需启用 GTID');
+            }
+            $sql->query('CREATE TABLE p (id INT PRIMARY KEY)');
+            $sql->query('INSERT INTO p VALUES (1)');
+            $sql->query('CREATE TABLE existing (a INT, b INT, CONSTRAINT fk_a FOREIGN KEY(a) REFERENCES p(id))
+                ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
+            $this->config->setGtidMode($gtid);
+            $reader = clone $this->config;
+            $user = 'reader_' . bin2hex(random_bytes(6));
+            $password = bin2hex(random_bytes(12));
+            $reader->setUser($user);
+            $reader->setPassword($password);
+            $cdc = new MysqlCdc($reader);
+            $sql->query("CREATE USER '{$user}'@'%' IDENTIFIED BY '{$password}'");
+            try {
+                $sql->query("GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO '{$user}'@'%'");
+                try {
+                    $cdc->setOnTransaction(static fn() => self::fail())->subscribe(StartupMode::RESUME);
+                    self::fail('缺少断点不能自动采集');
+                } catch (CheckpointException $e) {
+                    self::assertSame(CheckpointError::NOT_FOUND, $e->reason);
+                }
+                self::assertNull($cdc->getCheckpoint());
+                $this->config->setDetectImplicitIndexes(true);
+                $initial = (new MysqlCdc($this->config))->initialize();
+                self::assertEquals($initial, $cdc->initialize(StartupMode::RESUME));
+                $sql->query('CREATE TABLE added (a INT, b INT, CONSTRAINT fk_new FOREIGN KEY(a) REFERENCES p(id))
+                    ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
+                $this->verifyReaderReconnect($sql, $cdc, $user, $db);
+                self::assertSame($gtid, $cdc->getCheckpoint()->gtidSet !== null);
+            } finally {
+                $sql->query("DROP USER '{$user}'@'%'");
+            }
+        });
+    }
+
+    private function verifyReaderReconnect(Connection $sql, MysqlCdc $cdc, string $user, string $db): void
+    {
+        $seen = [];
+        $attempts = 0;
+        $firstEnd = null;
+        $cdc->setOnTransaction(static function (Transaction $tx) use ($sql, $cdc, $user, &$seen, &$firstEnd): void {
+            $seen[] = $tx->isDdl() ? 'DDL' : $tx->getEvents()[0]->getAfter();
+            if (count($seen) === 1) {
+                $firstEnd = $tx->getEndPosition();
+                // 只中断本用例的专属账号，隔离主备节点间的复制连接。
+                $dumps = array_values(array_filter($sql->query('SHOW PROCESSLIST'),
+                    static fn(array $row) => $row['User'] === $user && str_starts_with($row['Command'], 'Binlog Dump')));
+                self::assertCount(1, $dumps);
+                $sql->query('KILL CONNECTION ' . (int) $dumps[0]['Id']);
+            } elseif (count($seen) === 5) {
+                $cdc->stop();
+            }
+        })->setOnDisconnect(static function (DisconnectEvent $event) use ($sql, $cdc, $db, &$attempts, &$firstEnd): ReconnectAction {
+            self::assertSame(1, ++$attempts, $event->getException()->getMessage());
+            self::assertSame(DisconnectPhase::SUBSCRIBE, $event->getPhase());
+            $saved = $cdc->getCheckpoint();
+            self::assertSame($firstEnd, $saved->position);
+            $schema = SchemaRepository::fromCheckpoint($saved);
+            self::assertSame(['fk_a'], $schema->getTable($db, 'existing')->implicitIndexes);
+            self::assertSame(['fk_new'], $schema->getTable($db, 'added')->implicitIndexes);
+            $sql->query('ALTER TABLE existing ADD KEY ab(a,b)');
+            $sql->query('ALTER TABLE added RENAME COLUMN a TO parent_id');
+            $sql->query('ALTER TABLE added ADD KEY ab(parent_id,b)');
+            $sql->query('INSERT INTO added VALUES (1,9)');
+            return ReconnectAction::RETRY;
+        })->subscribe(StartupMode::RESUME);
+        self::assertSame(1, $attempts);
+        self::assertSame(['DDL', 'DDL', 'DDL', 'DDL', ['parent_id' => 1, 'b' => 9]], $seen);
+        $schema = SchemaRepository::fromCheckpoint($cdc->getCheckpoint());
+        foreach (['existing', 'added'] as $name) {
+            $keys = array_unique(array_column($sql->query("SHOW INDEX FROM {$name}"), 'Key_name'));
+            self::assertSame(['ab'], array_values($keys));
+            self::assertSame(['ab'], array_keys($schema->getTable($db, $name)->indexes()));
+        }
     }
 
     private function verifySnapshot(Connection $sql, string $db): void

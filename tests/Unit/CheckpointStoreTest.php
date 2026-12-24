@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Runtime\Bootstrap;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -47,6 +48,26 @@ final class CheckpointStoreTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
         new Checkpoint('u', 'db', 'log', 3, [], [], 0);
+    }
+
+    public function testResumeKeepsImplicitIndexesWithoutAcquisitionPrivileges(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('shop', 'CREATE TABLE p (id INT PRIMARY KEY)');
+        $schema->apply('shop', 'CREATE TABLE t (a INT, b INT, CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))');
+        $snapshot = $schema->snapshot('shop');
+        $store = new CheckpointStore($this->path);
+        $store->initialize(new Checkpoint(
+            'source', 'shop', 'binlog.000031', 550, $snapshot['tables'], $snapshot['metadata'], 0,
+        ));
+        $store->close();
+
+        $config = new Config(['user' => 'reader', 'database' => 'shop', 'sqlitePath' => $this->path]);
+        $saved = Bootstrap::load($config, new CheckpointStore($this->path), StartupMode::RESUME);
+        $restored = SchemaRepository::fromCheckpoint($saved->checkpoint);
+        self::assertSame(['k'], $restored->getTable('shop', 't')->implicitIndexes);
+        $restored->apply('shop', 'ALTER TABLE t ADD KEY ab(a,b)');
+        self::assertSame(['ab'], array_keys($restored->getTable('shop', 't')->indexes()));
     }
 
     public function testDuplicateInitializationPreservesFirstSnapshot(): void

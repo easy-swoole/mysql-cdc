@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -162,7 +163,46 @@ final class XaTest extends MySqlTestCase
         self::assertCount($pending, $this->savedIds());
     }
 
-    /** 子进程确认普通事务后保持读取，父进程观察 SQLite 的真实提交再发送 SIGKILL。 */
+    public function testRejectedRefreshPreservesIndexOriginAndPendingXa(): void
+    {
+        $this->runXa(function (): void {
+            $table = $this->table . '_child';
+            $this->config->setGtidMode($this->sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] === 'ON');
+            $this->cdc->initialize();
+            $this->sql->query("CREATE TABLE {$table} (id INT PRIMARY KEY, a INT, b INT,
+                CONSTRAINT {$table} FOREIGN KEY(a) REFERENCES {$table}(id))");
+            try {
+                $this->nextTransaction();
+                $this->prepare($this->a, 1);
+                $this->sql->query("INSERT INTO {$this->table} VALUES (2, NULL)");
+                $this->nextTransaction();
+                $before = $this->cdc->getCheckpoint();
+                $pending = $this->cdc->getPendingXaTransactions();
+                self::assertCount(1, $pending);
+                try {
+                    $this->cdc->syncSchema();
+                    self::fail('刷新将丢失从建表 DDL 获得的隐式来源');
+                } catch (BootstrapException $e) {
+                    self::assertStringContainsString('setDetectImplicitIndexes(true)', $e->getMessage());
+                }
+                self::assertEquals($before, $this->cdc->getCheckpoint());
+                self::assertSame($pending, $this->cdc->getPendingXaTransactions());
+                $this->sql->query("ALTER TABLE {$table} ADD KEY ab(a,b)");
+                $this->sql->query("ALTER TABLE {$table} ADD KEY {$table}(b)");
+                $this->cdc = new MysqlCdc($this->config);
+                $this->nextTransaction();
+                $this->nextTransaction();
+                $schema = SchemaRepository::fromCheckpoint($this->cdc->getCheckpoint());
+                self::assertSame(['b'], $schema->getTable('cdc_test', $table)->indexes()[$table]->columns);
+                $this->resolve($this->a, true);
+                self::assertSame(1, $this->nextTransaction()->getEvents()[0]->getAfter()['id']);
+                self::assertSame([], $this->cdc->getPendingXaTransactions());
+            } finally {
+                $this->sql->query("DROP TABLE {$table}");
+            }
+        });
+    }
+
     public function testImplicitIndexProbePermissionFailurePreservesPreparedXa(): void
     {
         $user = getenv('CDC_SUBSCRIBER_USER');
@@ -199,6 +239,7 @@ final class XaTest extends MySqlTestCase
         });
     }
 
+    /** 子进程确认普通事务后保持读取，父进程观察 SQLite 的真实提交再发送 SIGKILL。 */
     public function testKillAfterLaterTransactionThenCommitAcrossRotation(): void
     {
         $this->runXa(function (): void {

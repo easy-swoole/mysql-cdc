@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Runtime\ImplicitIndexDetector;
+use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -20,6 +22,34 @@ final class ImplicitIndexDetectorTest extends TestCase
             'Index_type' => 'BTREE', 'Sub_part' => null];
     }
 
+    private static function snapshot(array $tables): Checkpoint
+    {
+        return new Checkpoint('source', 'test', 'bin.000001', 4, [], ['tables' => $tables], 0);
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testRefreshChecksWholeDatabase(bool $known, bool $detected): void
+    {
+        $old = self::snapshot([
+            'first' => ['indexes' => []],
+            'previous' => ['indexes' => ['fk' => self::KEY], 'implicitIndexes' => $known ? ['fk'] : []],
+        ]);
+        $fresh = self::snapshot([
+            'other' => ['indexes' => ['uq' => ['unique' => true] + self::KEY]],
+            'renamed' => ['indexes' => ['k' => self::KEY]],
+        ]);
+        if ($known && !$detected) {
+            $this->expectException(BootstrapException::class);
+            $this->expectExceptionMessage('renamed.k');
+        } else {
+            $this->expectNotToPerformAssertions();
+        }
+        SchemaVerifier::verifyRefresh($old, $fresh, $detected);
+    }
+
     public function testNoCandidatesNeedsNoPrivilege(): void
     {
         $indexes = [
@@ -32,6 +62,9 @@ final class ImplicitIndexDetectorTest extends TestCase
             'geo' => ['type' => 'SPATIAL'] + self::KEY,
         ];
         self::assertSame([], ImplicitIndexDetector::detect(static fn() => self::fail(), 't', $indexes));
+        $old = self::snapshot(['t' => ['indexes' => ['k' => self::KEY], 'implicitIndexes' => ['k']]]);
+        SchemaVerifier::verifyRefresh($old, self::snapshot(['t' => ['indexes' => $indexes]]), false);
+        SchemaVerifier::verifyRefresh($old, self::snapshot([]), false);
     }
 
     public function testDuplicateDefinitionsShareProbeAndKeepOriginalNames(): void

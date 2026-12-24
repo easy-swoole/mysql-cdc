@@ -63,6 +63,7 @@ final class Bootstrap
                 SourceInspector::resume($client, $db, $source, $old, false);
                 return SnapshotBuilder::capture($db, $source, $client, schemaOnly: true);
             });
+        SchemaVerifier::verifyRefresh($old->checkpoint, $fresh, $config->isDetectImplicitIndexes());
         return $store->refreshSchema($old->checkpoint, $fresh)->checkpoint;
     }
 }

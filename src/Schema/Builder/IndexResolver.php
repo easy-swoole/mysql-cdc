@@ -148,8 +148,9 @@ final class IndexResolver
         foreach ($previous as $key => $index) {
             $bound = IndexBinder::bind($index, $targets, $replaced);
             if ($bound !== null) {
-                $name = $this->indexNames[IdentifierCase::lower((string) $key)] ?? (string) $key;
-                $this->install($name, $bound, $index->implicit);
+                // RENAME INDEX 即使指定原名，也会使 MySQL 保留该键，不再由覆盖索引淘汰。
+                $renamed = $this->indexNames[IdentifierCase::lower((string) $key)] ?? null;
+                $this->install($renamed ?? (string) $key, $bound, $renamed === null && $index->implicit);
             }
         }
         foreach ($this->additions as [$name, $index]) {

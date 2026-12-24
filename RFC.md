@@ -94,7 +94,7 @@ $cdc->setOnTransaction($consume)
 
 订阅通过 `setOnMissingXa()` 注册决策，跳转只使用本次方法的 `onMissingXa` 参数。两者均可省略，授权彼此独立。传入的 Transaction 只有结束段信息，事件列表为空、准备 GTID 为 null。未提供或返回 false 时抛 `XA_NOT_FOUND`，回调异常原样上抛。只有严格返回布尔 true 才跳过该段。订阅立即确认，跳转只更新候选状态，整次成功后才发布。跳过可能永久放弃该分支的行，不能据此推断它只涉及外库。业务回调仍忽略返回值。损坏的准备记录不允许走此路径。
 
-`syncSchema()` 供调用方已确认当前源结构适用于旧断点的场景使用。例如暂停写入并追平后，人工修正未写入日志的列名，再刷新结构。它不消费积压，也不越过一条待处理的 DDL。若旧位点后还有依赖旧列名的行，继续按历史结构续读。刷新只验证采集窗口，调用方负责确认旧断点到采集窗口之间的结构适用性。开启 `setCheckCascadingForeignKeys(true)` 后，检查覆盖快照采集和新增约束的 DDL。无来源的新表省略 ENGINE 约定为 InnoDB，其他引擎须显式声明。
+`syncSchema()` 供调用方已确认当前源结构适用于旧断点的场景使用。例如暂停写入并追平后，人工修正未写入日志的列名，再刷新结构。它不消费积压，也不越过一条待处理的 DDL。若旧位点后还有依赖旧列名的行，继续按历史结构续读。刷新校验采集窗口和[隐式索引来源](#index-lifecycle)，调用方负责确认旧断点到采集窗口之间的结构适用性。开启 `setCheckCascadingForeignKeys(true)` 后，检查覆盖快照采集和新增约束的 DDL。无来源的新表省略 ENGINE 约定为 InnoDB，其他引擎须显式声明。
 
 #### 第二阶段　让下游直接识别 DDL 操作
 
@@ -759,6 +759,7 @@ flowchart LR
 | [S121 至 S130](#disconnect-cases) | 单元测试与双版本 Docker 恢复通过，见[断线验证](#disconnect-results) | 跨机房网络故障和 TLS 连接中断仍需专项复测 |
 | [S131 至 S144](#runtime-cases) | 离线验证与双版本实测范围见[运行边界验证](#runtime-results) | 错误码组合与极端内存压力仍需单独实测 |
 | [S145 至 S158](#buffer-cases) | [缓存与分块验证](#buffer-results)覆盖单元、双版本实机和本地回放 | 实际满盘、宽表峰值和高并发临时盘压力仍需专项验证 |
+| [S322 至 S329](#index-lifecycle) | [索引演进与分权验证](#index-lifecycle-results) | [索引来源与分权](design.md#index-lifecycle) |
 | [S317 至 S321](#probe-privileges) | [压缩表验证](#compressed-probe-results) | [压缩表探测](design.md#compressed-probe) |
 | [S310 至 S316](#index-probe-cases) | [临时表探测验证](#index-probe-results) | [采集阶段探测](design.md#index-probe) |
 | [S302 至 S309](#member-cases) | [成员、结构与 SQL 验证](#member-results) | [结构复用与索引来源限制](design.md#member-and-layout) |
@@ -2282,7 +2283,8 @@ $checkpoint = $cdc->initialize();
 
 | 使用场景 | 权限与范围 | 用途 |
 |---|---|---|
-| 基础订阅 | 订阅库 `SELECT`，全局 `REPLICATION CLIENT` 和 `REPLICATION SLAVE` | 采集字典、查看日志文件和位点、读取复制流。GTID、主备切换和 XA 无需 BACKUP_ADMIN 或 XA_RECOVER_ADMIN |
+| 仅用 RESUME 续读 | 全局 `REPLICATION CLIENT` 和 `REPLICATION SLAVE` | 复用已有断点，读取位置和复制流，无需业务库 SELECT。复制流可包含其他库的数据，表过滤不限制账号读取 binlog 的范围 |
+| 采集并订阅 | 订阅库 `SELECT`，全局 `REPLICATION CLIENT` 和 `REPLICATION SLAVE` | 采集字典、查看日志文件和位点、读取复制流。GTID、主备切换和 XA 无需 BACKUP_ADMIN 或 XA_RECOVER_ADMIN |
 | 开启探测且有候选 | 另需订阅库 `CREATE TEMPORARY TABLES` | 当前会话创建、修改和清理临时副本。无需业务表的 CREATE、ALTER、DROP 或写入权限 |
 | 严格模式下创建压缩副本返回 3500 | 另需全局 `SESSION_VARIABLES_ADMIN` 或已有的等效权限 | 只修改当前采集连接的 innodb_strict_mode。该权限允许修改其他受限会话变量，不能按库限定。无需授予 SUPER 或 SYSTEM_VARIABLES_ADMIN |
 
@@ -2296,9 +2298,59 @@ $checkpoint = $cdc->initialize();
 | S320 权限不足 | 仅有基础和临时表权限的账号可以探测普通表。严格模式下遇到压缩候选表，设置会话变量失败时报告表名和 1227 驱动原因。首次失败无断点，已有断点重采集失败不覆盖旧状态。 |
 | S321 失败清理 | 重建失败仍尝试恢复会话。恢复失败时停止，不执行探测 ALTER。成功创建的临时表总会尝试删除。多个阶段失败时保留首个未解决的异常，采集连接关闭，快照不发布。 |
 
+<a id="index-lifecycle"></a>
+
+### S322 至 S329　隐式索引演进、结构刷新与账号分离
+
+以 InnoDB 子表 `child(a INT,b INT,CONSTRAINT k FOREIGN KEY(a) REFERENCES p(id))` 为例。初始 k(a) 由 MySQL 自动创建。下表的 ab 均为 `ADD KEY ab(a,b)`，如列改名则使用新列名。
+
+| 场景 | 输入与验收 |
+|---|---|
+| S322 索引改名 | 分别执行 RENAME INDEX k TO k2、RENAME KEY k TO K 和 RENAME INDEX k TO k。改名后 implicitIndexes 为空。重开 SQLite 再加 ab，保留改名后的键和 ab，随后 DROP 已改名的键成功。 |
+| S323 同一 ALTER | 改名为 k2 与新增 ab 放在同一条 ALTER，交换两子句顺序均保留 k2 和 ab。改名后再改回 k 也保留 k。仅改表名、列名或切换可见性则保留原来源，加 ab 后只剩 ab。 |
+| S324 来源丢失 | 旧结构仍有隐式 k，关闭探测调用 syncSchema。新快照任一表存在未探测的完整普通 BTREE 候选时抛 BootstrapException，提示开启探测。位点、GTID 集合、结构及待决 XA 保持原样。 |
+| S325 全库判断 | 旧表改名，或旧表删除但另一张表有普通候选，仍按 S324 拒绝。即使旧索引已被同名显式键替换，SHOW CREATE 也可能相同，不能自动继承。开启探测重新采集后以探测结果为准。 |
+| S326 允许刷新 | 旧结构没有已知隐式键，或新库没有候选，或已成功探测，允许发布。仅主键、唯一、前缀、表达式、HASH、FULLTEXT、SPATIAL 不算候选。无此保护的首次建点和 reset 仍按本次配置采集。 |
+| S327 拒绝后恢复 | 关闭探测的刷新被拒后，正常 RESUME，收到新增 ab 后只剩 ab，随后 ADD KEY k(b) 成功。待决 XA 仍可按原准备段提交。 |
+| S328 独立账号 | 初始化账号开启探测并建点。仅有两项复制权限的消费账号以 RESUME 打开同一 SQLite，消费已有压缩表的覆盖索引、新建压缩表的外键 DDL 和 INSERT，列名和索引集合与 MySQL 一致。文件和 GTID 模式分别验证。 |
+| S329 缺失与重连 | 无断点的 RESUME 报 NOT_FOUND，不采集、不建点。已有断点时中断复制连接，返回 RETRY 后复用已确认结构和位点，后续事务正常交付，消费账号无需采集权限。 |
+
+`syncSchema()` 的保护范围是订阅库的当前快照，XA 准备段的历史表结构不参与判断。该规则可能拒绝只剩无关显式普通键的刷新。它不能补全首次关闭探测时未知的索引来源。遇到拒绝时，在确认结构仍适用于旧断点后用有权限的账号开启探测重新刷新，不用 reset 绕过检查。
+
+**独立进程示例**　两份 Config 使用同一订阅库、SQLite 路径、GTID 模式和对应源。消费进程独立配置有效的 serverId。两个进程先后运行，不能同时持有订阅锁。
+
+```php
+// 采集进程，首次建点后退出。已有断点时 initialize() 只做恢复。
+$initialConfig->setDetectImplicitIndexes(true);
+(new MysqlCdc($initialConfig))->initialize();
+```
+
+```php
+// 消费进程，只配置复制账号。断点缺失时停止。
+(new MysqlCdc($readerConfig))
+    ->setOnTransaction($callback)
+    ->subscribe(StartupMode::RESUME);
+```
+
 <a id="baseline"></a>
 
 ## 4. 验证记录
+
+<a id="index-lifecycle-results"></a>
+
+### 索引演进与分权验证
+
+基于 ef20397 的工作区，PHP 8.5.11、PHPUnit 10.5.67。未加载 ext-zstd 时通过 3,165 项单元测试、18,816 个断言。加载 ext-zstd 0.19.1 后在两套独立的 Docker GTID 主备执行单元、集成及兼容性套件，包含 gh-ost 和 pt-online-schema-change，均无跳过。
+
+| MySQL | binlog_row_metadata | 测试数 | 断言 | 结果 |
+|---|---|---:|---:|---|
+| 8.0.46 | MINIMAL | 4,879 | 68,999 | 通过 |
+| 8.4.13 | FULL | 4,879 | 69,002 | 通过 |
+
+- S322、S323。[IndexResolverTest](tests/Unit/Schema/IndexResolverTest.php) 和 [BootstrapTest](tests/Integration/BootstrapTest.php) 对比改名、同名、只改大小写及同条 ALTER 两种子句顺序。重开 SQLite 后对照 SHOW INDEX，并执行 DROP KEY 验证被改名的键仍可删除。
+- S324 至 S327。两版都验证了同名重建前后 SHOW CREATE 相同，重新探测后索引来源改变。原表更名和无关表候选均按全库规则处理。[XaTest](tests/Integration/XaTest.php) 验证拒绝刷新后断点与待决 XA 保持不变，恢复后可以复用已淘汰的索引名并交付原 XA。
+- S328、S329。独立消费账号仅授两项复制权限。文件和 GTID 模式下分别中断此账号的复制连接，重连后交付列名 parent_id 和 b，值为 1 和 9。已有压缩表及新建压缩表均只保留 ab。外键列重命名与新增覆盖键分别执行，两版源库在本用例中均拒绝合并为单条 ALTER。
+- 另运行 [RecoveryTest::testLiveReconnect](tests/Docker/RecoveryTest.php)，两版共 2 项、154 个断言通过，覆盖中断、批量位点重放、断线期间改列名和带待决 XA 的实例重启。
 
 <a id="compressed-probe-results"></a>
 
