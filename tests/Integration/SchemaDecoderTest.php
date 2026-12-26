@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
+use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -26,6 +27,39 @@ final class SchemaDecoderTest extends MySqlTestCase
     protected function tearDown(): void
     {
         $this->removeCheckpoint();
+    }
+
+    #[TestWith([16383, 'varchar(16383)'])]
+    #[TestWith([16384, 'mediumtext'])]
+    public function testResumeUsesConvertedVarcharCapacity(int $length, string $expected): void
+    {
+        $this->runInCoroutine(function () use ($length, $expected): void {
+            $sql = new Connection($this->config);
+            $sql->connect();
+            $name = 'capacity_' . bin2hex(random_bytes(5));
+            try {
+                $sql->query("SET SESSION sql_mode='NO_ENGINE_SUBSTITUTION'");
+                $sql->query("CREATE TABLE {$name} (v VARCHAR({$length})) CHARSET latin1");
+                $cdc = new MysqlCdc($this->config);
+                $cdc->initialize();
+                $sql->query("ALTER TABLE {$name} CONVERT TO CHARACTER SET utf8mb4");
+                $sql->query("INSERT INTO {$name} VALUES (REPEAT(_utf8mb4 0xF09F9880, {$length}))");
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc): void {
+                    self::assertTrue($tx->isDdl());
+                    $cdc->stop();
+                })->subscribe(StartupMode::RESUME);
+
+                $resumed = new MysqlCdc($this->config);
+                $column = $resumed->getCheckpoint()->tables[$name][0];
+                self::assertSame($expected, $column['COLUMN_TYPE']);
+                self::assertSame('utf8mb4', $column['CHARACTER_SET_NAME']);
+                $row = $resumed->rows(StartupMode::RESUME)->current();
+                self::assertSame(['v' => str_repeat("\u{1F600}", $length)], $row->after);
+            } finally {
+                $sql->query("DROP TABLE IF EXISTS {$name}");
+                $sql->close();
+            }
+        });
     }
 
     public function testResumeReplaysHistoricalNamesAcrossAlterRotateAndRecreate(): void

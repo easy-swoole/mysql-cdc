@@ -31,7 +31,7 @@ final class SeekWorkspace
             ->fetchColumn();
     }
 
-    /** 首条相关 DDL 与复制在同一事务内，失败时连建表一起撤回。 */
+    /** 首条需要写结构的 DDL 与复制在同一事务内，失败时连建表一起撤回。 */
     public function ensureSchema(): void
     {
         if ($this->hasSchema()) {

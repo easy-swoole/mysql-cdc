@@ -55,14 +55,15 @@ final class TransactionAssembler
         $this->limits?->checkEvents($file, $this->start, $this->gtid, $this->eventCount);
     }
 
-    public function startPosition(): ?int
+    /** 组头先由边界检查声明长度。其他物理事件必须在行解码或载荷展开前检查。 */
+    public function checkPhysical(Event $event, string $file): void
     {
-        return $this->start;
-    }
-
-    public function gtid(): ?string
-    {
-        return $this->gtid;
+        if ($event->type->isHeartbeat() || $event->type->isGroupHeader()) {
+            return;
+        }
+        if ($this->start !== null || $event->type === EventType::QUERY) {
+            $this->limits?->checkBytes($file, $this->start ?? $event->startPosition(), $this->gtid, $event->nextPosition);
+        }
     }
 
     public function add(
@@ -86,6 +87,9 @@ final class TransactionAssembler
             $this->start = self::position($event);
             $this->group = $event->data;
             $this->gtid = $event->type->isNamedGtid() ? $this->group->identifier() : null;
+            $declaredEnd = $this->boundary->declaredEnd();
+            $this->limits?->checkBytes($file, $this->start, $this->gtid,
+                $declaredEnd ?? $event->nextPosition, declared: $declaredEnd !== null);
         } elseif ($event->type === EventType::QUERY) {
             $this->start ??= self::position($event);
             if ($query instanceof ChangeEvent) {

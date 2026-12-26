@@ -120,7 +120,7 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         self::assertSame(12, $first->getLastTransactionTime());
         self::assertSame(10_000_000, $first->getLastCommitTimestamp());
         self::assertSame(2_345_678, $first->getLastTransactionLag());
-        $monitor->received(true);
+        $monitor->receivedHeartbeat();
         self::assertSame(2_345_678, $monitor->snapshot()->getLastTransactionLag());
         $monitor->processed($tx, 9_999_950);
         self::assertSame(-50, $monitor->snapshot()->getLastTransactionLag());

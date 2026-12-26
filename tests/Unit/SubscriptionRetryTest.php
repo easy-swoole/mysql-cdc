@@ -70,6 +70,32 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             $state->getReceivedBytes());
     }
 
+    /** S362。模拟轮转本身不记入物理计量，后续文件头是首个真实事件。 */
+    public function testNewFileFormatUpdatesBytesCountAndEventTimeTogether(): void
+    {
+        $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
+        $decoder = new EventDecoder(Checksum::CRC32);
+        $format = $decoder->decode(hex2bin($lines[13]));
+        $events = [$decoder->decode(hex2bin($lines[0])), $decoder->decode(hex2bin($lines[1])),
+            self::event(EventType::ROTATE, pack('P', 4) . 'log.2', $this->position, 0x20), $format,
+            self::event(EventType::HEARTBEAT, 'log.2', $format->nextPosition)];
+        foreach ($this->retry->watch($events) as $i => $event) {
+            $state = $this->monitor->snapshot();
+            if ($i === 2) {
+                self::assertNull($state->getLastEventTime());
+                self::assertSame(0, $state->getReceivedEvents());
+            } elseif ($i === 3) {
+                $time = $state->getLastEventTime();
+                self::assertNotNull($time);
+                self::assertNull($state->getLastHeartbeatTime());
+            }
+        }
+        self::assertNotNull($state->getLastHeartbeatTime());
+        self::assertSame($time, $state->getLastEventTime());
+        self::assertSame(1, $state->getReceivedEvents());
+        self::assertSame(strlen($format->raw), $state->getReceivedBytes());
+    }
+
     private function retry(Throwable $error, callable $callback): bool
     {
         $action = $this->retry->decide($error, $this->session->isStopping(...), $callback);
@@ -109,7 +135,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             $state = $this->monitor->snapshot();
             self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
             self::assertSame(count($seen), $state->getReconnectCount());
-            self::assertSame($event->getAttempts(), $state->getReconnectAttempts());
+            self::assertSame($event->getAttempts(), $this->retry->attempts());
             $seen[] = [$event->getAttempts(), $event->getPhase()];
             return true;
         };
@@ -153,6 +179,44 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }));
         $fault = $this->interrupt(new TimeoutException('read'));
         self::assertFalse($this->retry($fault, static fn() => self::fail()));
+    }
+
+    /** S363。读包时停止与源端 EOF 同时到达，已处理的批次不能在异常路径补写。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testStopDuringFailedReadLeavesPendingBatchUnconfirmed(bool $registered): void
+    {
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $base = $this->store->load();
+        $session = new SubscriptionSession(batchSize: 3, intervalMs: 60000, monitor: $this->monitor);
+        $source = (function () use ($session) {
+            yield $this->query('BEGIN');
+            yield from $this->insert('t', 1);
+            yield $this->query('COMMIT');
+            self::assertSame(1, $this->monitor->snapshot()->getPendingTransactionCount());
+            $session->stop();
+            throw new ReplicationEndedException();
+        })();
+        $calls = 0;
+        try {
+            $session->subscribe($base, $this->retry->watch($source), $this->store, static function () use (&$calls): void {
+                ++$calls;
+            });
+            self::fail('源端 EOF 必须交给重连决策');
+        } catch (ReplicationEndedException $error) {
+            $policy = $registered ? static fn() => self::fail('停止后不应调用断线回调') : null;
+            self::assertNull($this->retry->decide($error, $session->isStopping(...), $policy));
+        }
+        self::assertSame(1, $calls);
+        self::assertSame([$base->position], $this->writes());
+        self::assertEquals($base, $this->store->load());
+    }
+
+    public function testStopCannotSuppressAnUnrelatedError(): void
+    {
+        $this->interrupt(new TimeoutException('read'));
+        $this->session->stop();
+        $this->assertUnrecognized(new TimeoutException('read'));
     }
 
     public function testDecisionErrorWinsEvenAfterStop(): void
@@ -256,7 +320,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             $state = $this->monitor->snapshot();
             self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
             self::assertSame(count($seen), $state->getReconnectCount());
-            self::assertSame($event->getAttempts(), $state->getReconnectAttempts());
+            self::assertSame($event->getAttempts(), $this->retry->attempts());
             $seen[] = $event->getPhase();
             return true;
         };
@@ -447,6 +511,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             $cdc->setOnTransaction(static fn() => self::fail())
                 ->setOnDisconnect(static function () use ($cdc, &$calls): bool {
                     self::assertSame(SubscriptionStatus::RECONNECTING, $cdc->getState()->getStatus());
+                    self::assertSame(1, $cdc->getState()->getReconnectAttempts());
                     self::assertSame(1, ++$calls);
                     Timer::after(2, $cdc->stop(...));
                     Coroutine::sleep(0.02);

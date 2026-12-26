@@ -16,11 +16,24 @@ use EasySwoole\MysqlCdc\Transaction;
 use PHPUnit\Framework\Attributes\TestWith;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
+use Swoole\Timer;
 use Throwable;
 
 final class SubscriptionRunnerTest extends ReplicaTestCase
 {
     private const SID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+
+    /** S363。只监听不发握手包，停止后等待建连超时，覆盖未设置断线回调的真实入口。 */
+    public function testStopDuringHandshakeWithoutDisconnectCallback(): void
+    {
+        $this->withSource([], function (Config $config): void {
+            $config->setMaxConnectTime(0.1);
+            $cdc = new MysqlCdc($config);
+            Timer::after(2, $cdc->stop(...));
+            $cdc->setOnTransaction(static fn() => self::fail())->subscribe();
+            self::assertSame(self::START, $cdc->getCheckpoint()->position);
+        });
+    }
 
     /** A 拒绝连接，B 检查期间允许另一个协程停止订阅，C 只在授权且未停止时拉流。 */
     #[TestWith([true, true])]

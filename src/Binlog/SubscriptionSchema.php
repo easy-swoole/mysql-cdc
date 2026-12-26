@@ -70,14 +70,10 @@ final class SubscriptionSchema
         if ($statement === null) {
             return QueryKind::FILTERED;
         }
-        if ($this->checkCascades && ($statement instanceof CreateTable || $statement instanceof AlterTable)) {
-            foreach ($statement->operations as $operation) {
-                if ($operation->type === AlterOperationType::ADD_FOREIGN_KEY && $operation->subject->cascading) {
-                    throw new SchemaException("级联外键可能缺少行事件：{$statement->table->name}");
-                }
-            }
-        }
         $db = $this->context->normalize($this->context->database);
+        if ($this->checkCascades && ($statement instanceof CreateTable || $statement instanceof AlterTable)) {
+            $this->checkForeignKeys($db, $statement);
+        }
         if ($statement instanceof AlterTable && $statement->exchange !== null) {
             // 交换不改列定义，但订阅必须能提供双方在当前位点的历史结构。
             $this->repository->getTable($db, $statement->exchange->table->name);
@@ -90,5 +86,19 @@ final class SubscriptionSchema
         $changes = $this->repository->applyStatement($query->database, $statement, $defaults);
         return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes,
             $this->repository->databaseCollation($db), $singleTable, DdlOperations::from($statement, $this->context));
+    }
+
+    private function checkForeignKeys(string $db, CreateTable|AlterTable $statement): void
+    {
+        // 已有表的可选建表仍交付 DDL，但没有新增任何约束。
+        if ($statement instanceof CreateTable && $statement->optional
+            && $this->repository->hasTable($db, $statement->table->name)) {
+            return;
+        }
+        foreach ($statement->operations as $operation) {
+            if ($operation->type === AlterOperationType::ADD_FOREIGN_KEY && $operation->subject->cascading) {
+                throw new SchemaException("级联外键可能缺少行事件：{$statement->table->name}");
+            }
+        }
     }
 }

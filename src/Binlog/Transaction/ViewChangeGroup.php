@@ -4,38 +4,40 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Binlog\Transaction;
 
-use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\QueryKind;
-use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Exception\ViewChangeException;
 
 /** @internal 只接受独立的 GTID → BEGIN → VIEW_CHANGE → COMMIT，不放宽其他事件的检查。 */
-final class ViewChangeGroup
+enum ViewChangeGroup
 {
-    private bool $gtid = false;
-    private bool $begun = false;
-    private bool $waitingCommit = false;
+    case NONE;
+    case GTID;
+    case BEGUN;
+    case WAITING_COMMIT;
 
-    /** 调用方已排除心跳。返回 true 仅表示本条是允许出现的 VIEW_CHANGE。 */
-    public function accept(Event $event, ?QueryKind $control): bool
+    /** 心跳已排除。普通事务在 BEGIN 后出现其他事件即结束候选状态。 */
+    public function accept(EventType $type, ?QueryKind $control): self
     {
-        $type = $event->type;
-        if ($this->waitingCommit && $control !== QueryKind::COMMIT) {
-            throw new BootstrapException('VIEW_CHANGE 后缺少独立的 COMMIT');
+        if ($this === self::WAITING_COMMIT && $control !== QueryKind::COMMIT) {
+            throw new ViewChangeException('VIEW_CHANGE 后缺少独立的 COMMIT');
         }
-        $this->waitingCommit = $type === EventType::VIEW_CHANGE;
-        if ($this->waitingCommit && !$this->begun) {
-            throw new BootstrapException('VIEW_CHANGE 缺少独立的 GTID 和 BEGIN');
+        if ($type === EventType::VIEW_CHANGE) {
+            if ($this !== self::BEGUN) {
+                throw new ViewChangeException('VIEW_CHANGE 缺少独立的 GTID 和 BEGIN');
+            }
+            return self::WAITING_COMMIT;
         }
-        $this->begun = $this->gtid && $control === QueryKind::BEGIN;
-        $this->gtid = $type->isNamedGtid();
-        return $this->waitingCommit;
+        if ($this === self::GTID && $control === QueryKind::BEGIN) {
+            return self::BEGUN;
+        }
+        return self::NONE;
     }
 
     public function finish(): void
     {
-        if ($this->waitingCommit) {
-            throw new BootstrapException('采集边界截断了视图变更事务');
+        if ($this === self::WAITING_COMMIT) {
+            throw new ViewChangeException('VIEW_CHANGE 后尚未收到 COMMIT');
         }
     }
 }

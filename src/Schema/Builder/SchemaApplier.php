@@ -85,7 +85,7 @@ final class SchemaApplier
                 return [$tables, $collations, [new SchemaChange(null, null, null, $db, $name, null)]];
             }
             $source = $this->lookup($tables, [$db, $name]);
-            if ($statement->operations) {
+            if ($statement->requiresDefinitionUpdate()) {
                 $editor = new TableEditor($collations[$db] ?? $context->defaultCollation, $this->defaults, $source);
                 $tables[$db][$name] = $editor->build($statement->operations);
             }

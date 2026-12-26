@@ -27,6 +27,13 @@ final class Event
     ) {
     }
 
+    /** 心跳、模拟轮转和载荷内层事件没有独立物理位置。起始文件头另由消费流识别。 */
+    public function hasPhysicalPosition(): bool
+    {
+        return $this->nextPosition > 0 && $this->payloadLast === null && !$this->type->isHeartbeat()
+            && !($this->type === EventType::ROTATE && ($this->flags & 0x20));
+    }
+
     /** 仅用于文件中的物理事件，心跳和模拟轮转不占文件位置。 */
     public function startPosition(): int
     {

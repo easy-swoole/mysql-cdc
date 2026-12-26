@@ -55,6 +55,15 @@ final class SchemaCases
         yield '本地/枚举转义' => [[
             "CREATE TABLE t (a ENUM('a\\nb','a\\\\nb','a''b','a\\rb'), b SET('foo', 'bar'))",
         ]];
+        yield '本地/非严格模式变长列容量' => [[
+            'CREATE TABLE a (c VARCHAR(16383)) CHARSET latin1',
+            'CREATE TABLE b (c VARCHAR(16384)) CHARSET latin1',
+            'ALTER TABLE a CONVERT TO CHARACTER SET utf8mb4',
+            'ALTER TABLE b CONVERT TO CHARACTER SET utf8mb4',
+            'CREATE TABLE t (v VARCHAR(16384), b VARBINARY(65536)) CHARSET utf8mb4',
+            'ALTER TABLE t ADD x VARCHAR(65536) CHARSET binary',
+            'ALTER TABLE t MODIFY v VARCHAR(4194304), CHANGE b data VARBINARY(16777216)',
+        ], 'NO_ENGINE_SUBSTITUTION'];
         yield '本地/源会话模式' => [[
             'CREATE TABLE "t" ("id" INT, "a""b" REAL, "v" ENUM(\'a\\nb\',\'c\'))',
             'ALTER TABLE "t" ADD "q" REAL FIRST',

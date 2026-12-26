@@ -29,13 +29,13 @@ final class PrimaryKeyResolver
         $subject = $operation->subject;
         switch ($operation->type) {
             case Op::ADD_INDEX:
-                if ($subject->name === 'PRIMARY') {
+                if ($operation->altersPrimaryKey()) {
                     $this->add($subject->parts);
                 }
                 return;
             case Op::DROP_INDEX:
             case Op::DROP_CONSTRAINT:
-                if (strcasecmp($subject, 'PRIMARY') === 0) {
+                if ($operation->altersPrimaryKey()) {
                     $this->original = [];
                 }
                 return;

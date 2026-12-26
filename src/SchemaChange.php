@@ -20,4 +20,12 @@ final class SchemaChange
         public readonly ?string $partition = null,
     ) {
     }
+
+    /** 同一不可变定义可用于改名或 LIKE，名称和定义都要比较。 */
+    public function hasStructureChange(): bool
+    {
+        return $this->beforeDatabase !== $this->afterDatabase
+            || $this->beforeTable !== $this->afterTable
+            || $this->beforeSchema !== $this->afterSchema;
+    }
 }

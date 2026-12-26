@@ -16,6 +16,7 @@ use EasySwoole\MysqlCdc\Runtime\Bootstrap;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
+use EasySwoole\MysqlCdc\Storage\XaStore;
 use EasySwoole\MysqlCdc\Tests\Support\FileProgress;
 use EasySwoole\MysqlCdc\Tests\Support\OrdersSchema;
 use EasySwoole\MysqlCdc\Transaction;
@@ -224,6 +225,8 @@ final class CheckpointStoreTest extends TestCase
         unlink($this->path);
         $cdc = new MysqlCdc(new Config(['sqlitePath' => $this->path, 'database' => 'shop']));
         self::assertNull($cdc->getCheckpoint());
+        self::assertSame([], $cdc->getPendingXaTransactions());
+        self::assertFileDoesNotExist($this->path);
         self::assertFileDoesNotExist($this->path . '.lock');
         try {
             $cdc->initialize(StartupMode::RESUME);
@@ -248,14 +251,36 @@ final class CheckpointStoreTest extends TestCase
         }
     }
 
-    public function testResetWriteFailurePreservesEntireCheckpoint(): void
+    public function testPendingXaReadSnapshotSurvivesConcurrentClear(): void
     {
-        $snapshot = $this->saveOrders();
-        $store = new CheckpointStore($this->path);
+        $this->saveOrders();
+        $reader = new CheckpointStore($this->path);
+        $writer = new CheckpointStore($this->path);
+        $this->prepareBranch($writer);
+        $expected = $reader->pendingXa();
+        self::assertCount(1, $expected);
+
+        // 在存在性检查和读取摘要之间精确插入另一个连接的清空操作。
+        $snapshot = (new \ReflectionMethod($reader, 'openReadSnapshot'))->invoke($reader, 'cdc_xa_transaction');
+        $writer->clear();
+        self::assertSame($expected, XaStore::pending($snapshot));
+        $snapshot->commit();
+        self::assertSame([], $reader->pendingXa());
+    }
+
+    private function prepareBranch(CheckpointStore $store): void
+    {
         $prepare = new Transaction(new TransactionMetadata(null, null, 1, 'source', 'binlog.000031', 550, 600, 123), [], [],
             XaPhase::PREPARE, "X'61',X'',1");
         $store->advance(new BinlogPosition('binlog.000031', 550, $prepare->getServerUuid()),
             FileProgress::fromTransaction($prepare), $prepare);
+    }
+
+    public function testResetWriteFailurePreservesEntireCheckpoint(): void
+    {
+        $snapshot = $this->saveOrders();
+        $store = new CheckpointStore($this->path);
+        $this->prepareBranch($store);
         $before = $store->load();
         $pending = $store->pendingXa();
         self::assertCount(1, $pending);

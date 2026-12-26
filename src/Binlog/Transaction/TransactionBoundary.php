@@ -17,9 +17,16 @@ use EasySwoole\MysqlCdc\TransactionStatus;
 final class TransactionBoundary
 {
     private TransactionPhase $phase = TransactionPhase::IDLE;
+    private ViewChangeGroup $view = ViewChangeGroup::NONE;
     private ?string $xaId = null;
     private ?int $expectedEnd = null;
     private bool $hasDdl = false;
+
+    /** 已通过物理位置范围和组头跨度检查的声明末尾。 */
+    public function declaredEnd(): ?int
+    {
+        return $this->expectedEnd;
+    }
 
     public function inXa(): bool
     {
@@ -28,6 +35,7 @@ final class TransactionBoundary
 
     public function finish(): void
     {
+        $this->view->finish();
         if ($this->phase !== TransactionPhase::IDLE) {
             $phase = $this->phase === TransactionPhase::ACTIVE ? 'BEGIN' : $this->phase->name;
             throw new BinlogException("事务尚未结束，阶段 {$phase}，无法确认消费位点");
@@ -41,10 +49,14 @@ final class TransactionBoundary
         if ($type->isHeartbeat()) {
             return null;
         }
+        $kind = $control instanceof QueryKind ? $control : null;
         if ($type->isGroupHeader()) {
             $this->finish();
             $this->phase = TransactionPhase::GROUP;
             $this->expectedEnd = GroupLength::declaredEnd($event, $file);
+            $this->view = $type->isNamedGtid() ? ViewChangeGroup::GTID : ViewChangeGroup::NONE;
+        } elseif ($this->view !== ViewChangeGroup::NONE || $type === EventType::VIEW_CHANGE) {
+            $this->view = $this->view->accept($type, $kind);
         }
         if ($control instanceof ChangeEvent) {
             // 只记录已应用到本订阅的结构变化，不持有事件或历史表。
@@ -59,7 +71,7 @@ final class TransactionBoundary
         }
         // 载荷的外层物理跨度已在展开前检查，内部事件只判定事务语义。
         if ($event->payloadLast === null && $this->expectedEnd !== null) {
-            GroupLength::check($event, $file, $this->expectedEnd, $closed, $control instanceof QueryKind ? $control : null);
+            GroupLength::check($event, $file, $this->expectedEnd, $closed, $kind);
         }
         if ($closed) {
             if ($end === TransactionStatus::ROLLED_BACK && $this->hasDdl) {

@@ -44,7 +44,7 @@ final class SubscriptionRunner
 
     public function state(): SubscriptionState
     {
-        return $this->monitor->snapshot($this->session->isStopping());
+        return $this->monitor->snapshot($this->session->isStopping(), $this->retry->attempts());
     }
 
     public function run(): void
@@ -59,9 +59,6 @@ final class SubscriptionRunner
                 }
                 return;
             } catch (Throwable $error) {
-                if ($this->options->onDisconnect === null) {
-                    throw $error;
-                }
                 $action = $this->retry->decide($error, $this->session->isStopping(...), $this->options->onDisconnect);
                 if ($action === null) {
                     return;

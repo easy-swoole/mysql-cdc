@@ -39,6 +39,40 @@ final class CheckpointBatchTest extends SubscriptionTestCase
         return [$this->query('BEGIN'), ...$this->insert('t', $id), $this->query($end)];
     }
 
+    public function testDdlWithoutStructureWritesStillFlushesTheWholeBatch(): void
+    {
+        $db = new PDO('sqlite:' . $this->store->path);
+        foreach (['INSERT', 'UPDATE', 'DELETE'] as $verb) {
+            $db->exec("CREATE TRIGGER reject_{$verb} BEFORE {$verb} ON cdc_schema
+                BEGIN SELECT RAISE(ABORT, '不应改写表定义'); END");
+        }
+        $db->exec("CREATE TRIGGER reject_header BEFORE UPDATE OF schema_json ON cdc_checkpoint
+            BEGIN SELECT RAISE(ABORT, '不应改写结构头'); END");
+        $statements = ['ALTER TABLE t ADD KEY k(id)', 'ALTER TABLE t RENAME INDEX k TO k2',
+            'ALTER TABLE t DROP INDEX k2', 'TRUNCATE TABLE t', 'CREATE TABLE IF NOT EXISTS t (n INT)'];
+        $events = $this->row(1);
+        $expected = [$this->start->position];
+        foreach ($statements as $sql) {
+            $events[] = $this->query($sql);
+            $expected[] = $this->position;
+        }
+        $delivered = [];
+        (new SubscriptionSession(batchSize: 100, intervalMs: 60000))->subscribe(
+            $this->start, $events, $this->store, static function (Transaction $tx) use (&$delivered): void {
+                if ($tx->isDdl()) {
+                    $event = $tx->getDdlEvents()[0];
+                    $change = $event->getSchemaChanges()[0];
+                    self::assertSame($change->beforeSchema, $change->afterSchema);
+                    $delivered[] = $event->getSql();
+                }
+            });
+        self::assertSame($statements, $delivered);
+        self::assertSame($expected, $this->writes());
+        $this->store->close();
+        self::assertSame($this->start->tables, $this->store->load()->tables);
+        self::assertSame($this->position, $this->store->loadPosition()->position);
+    }
+
     public function testStateShowsOnlyFinishedGroupsAndDoesNotFlush(): void
     {
         $monitor = new SubscriptionMonitor();

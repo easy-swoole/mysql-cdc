@@ -115,12 +115,14 @@ final class CheckpointStore
 
     public function pendingXa(): array
     {
-        if (!is_file($this->path)) {
-            return [];
-        }
         try {
-            $db = $this->open(true);
-            return self::hasTable($db, 'cdc_xa_transaction') ? XaStore::pending($db) : [];
+            $db = $this->openReadSnapshot('cdc_xa_transaction');
+            if ($db === null) {
+                return [];
+            }
+            $pending = XaStore::pending($db);
+            $db->commit();
+            return $pending;
         } catch (PDOException $error) {
             throw $this->storageError($error);
         }
@@ -131,21 +133,21 @@ final class CheckpointStore
         return $this->loadSnapshot()?->checkpoint;
     }
 
-    /** 存在性检查、位点和可选的表结构读取必须属于同一个读快照。 */
-    private function openCheckpoint(): ?PDO
+    /** 表存在性检查和后续查询共享一个读快照，避免并发清空时读到两种状态。 */
+    private function openReadSnapshot(string $table): ?PDO
     {
         if (!is_file($this->path)) {
             return null;
         }
         $db = $this->open(true);
         $db->beginTransaction();
-        return self::hasTable($db, 'cdc_checkpoint') ? $db : null;
+        return self::hasTable($db, $table) ? $db : null;
     }
 
     public function loadPosition(): ?BinlogPosition
     {
         try {
-            $db = $this->openCheckpoint();
+            $db = $this->openReadSnapshot('cdc_checkpoint');
             if ($db === null) {
                 return null;
             }
@@ -165,7 +167,7 @@ final class CheckpointStore
     public function loadSnapshot(): ?StartupSnapshot
     {
         try {
-            $db = $this->openCheckpoint();
+            $db = $this->openReadSnapshot('cdc_checkpoint');
             if ($db === null) {
                 return null;
             }
@@ -328,10 +330,12 @@ final class CheckpointStore
             } elseif ($transaction->xaPhase?->usesPreparedBranch()) {
                 XaStore::forget($db, $transaction->getXaId(), $this->workspace);
             }
-            if ($transaction->isDdl()) {
+            $ddl = $transaction->getDdlEvents();
+            $metadata = null;
+            if (SchemaStore::requiresWrite($ddl)) {
                 $this->workspace?->ensureSchema();
+                $metadata = SchemaStore::apply($db, $ddl, $caseMode);
             }
-            $metadata = SchemaStore::apply($db, $transaction->getDdlEvents(), $caseMode);
             $this->updatePosition($db, $previous, $next, $metadata);
         });
     }

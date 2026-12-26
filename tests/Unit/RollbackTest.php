@@ -250,6 +250,33 @@ final class RollbackTest extends SubscriptionTestCase
         $this->store->forgetPendingXa(self::XA);
     }
 
+    public function testOptionalCreateChecksOnlyEffectiveConstraints(): void
+    {
+        $ddl = 'CREATE TABLE IF NOT EXISTS test.%s (id INT, FOREIGN KEY(id) REFERENCES m(id) ON DELETE CASCADE)';
+        $sql = sprintf($ddl, 't');
+        $create = $this->nextEvent(EventType::QUERY, pack('VVCvv', 1, 0, 5, 0, 0) . "other\0" . $sql);
+        $seen = [];
+        (new SubscriptionSession(checkCascades: true))->subscribe($this->initial, [$create], $this->store,
+            static function (Transaction $tx) use (&$seen): void {
+                $event = $tx->getDdlEvents()[0];
+                $seen[] = $event->getSql();
+                $change = $event->getSchemaChanges()[0];
+                self::assertSame($change->beforeSchema, $change->afterSchema);
+            });
+        self::assertSame([$sql], $seen);
+        $saved = $this->store->load();
+        self::assertSame($create->nextPosition, $saved->position);
+        self::assertSame($this->initial->tables, $saved->tables);
+        try {
+            (new SubscriptionSession(checkCascades: true))->subscribe($saved, [$this->query(sprintf($ddl, 'child'))],
+                $this->store, static fn() => self::fail());
+            self::fail('新表的级联外键应在交付前拒绝');
+        } catch (BinlogException $error) {
+            self::assertStringContainsString('级联外键', $error->getMessage());
+        }
+        self::assertEquals($saved, $this->store->load());
+    }
+
     #[TestWith(['CASCADE'])]
     #[TestWith(['SET NULL'])]
     public function testCascadeRejectedBeforeAlter(string $action): void

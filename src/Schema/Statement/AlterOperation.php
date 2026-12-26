@@ -17,4 +17,14 @@ final class AlterOperation
         public readonly ?bool $flag = null,
     ) {
     }
+
+    /** 主键声明由解析器规范为 PRIMARY，删除操作保留原始标识符。 */
+    public function altersPrimaryKey(): bool
+    {
+        return match ($this->type) {
+            AlterOperationType::ADD_INDEX => $this->subject->name === 'PRIMARY',
+            AlterOperationType::DROP_INDEX, AlterOperationType::DROP_CONSTRAINT => strcasecmp($this->subject, 'PRIMARY') === 0,
+            default => false,
+        };
+    }
 }

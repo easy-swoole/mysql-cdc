@@ -63,6 +63,24 @@ final class SchemaStore
         return self::header($checkpoint->lowerCaseTableNames, count($checkpoint->tables), $metadata);
     }
 
+    /** @param list<Event> $events 交付和确认 DDL 不一定需要写结构。 */
+    public static function requiresWrite(array $events): bool
+    {
+        foreach ($events as $event) {
+            $changes = $event->getSchemaChanges();
+            // 库级 DDL 可能只改变默认排序规则或删除空库，仍须发布结构头。
+            if (!$changes) {
+                return true;
+            }
+            foreach ($changes as $change) {
+                if ($change->hasStructureChange()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** @param list<Event> $events 按日志顺序只写受影响的表。 */
     public static function apply(PDO $db, array $events, int $caseMode): ?string
     {
@@ -95,11 +113,14 @@ final class SchemaStore
     private static function applyDdl(PDO $db, Event $event): void
     {
         foreach ($event->getSchemaChanges() as $change) {
+            if (!$change->hasStructureChange()) {
+                continue;
+            }
             if ($change->beforeTable !== null && $change->beforeTable !== $change->afterTable) {
                 $db->prepare('DELETE FROM cdc_schema WHERE table_name = ?')->execute([$change->beforeTable]);
             }
             $table = $change->afterSchema;
-            if ($table !== null && ($change->beforeSchema !== $table || $change->beforeTable !== $change->afterTable)) {
+            if ($table !== null) {
                 self::saveTable($db, $change->afterTable, ...SnapshotCodec::encodeTable($table));
             }
         }

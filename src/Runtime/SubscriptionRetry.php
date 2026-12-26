@@ -17,6 +17,7 @@ use Throwable;
 final class SubscriptionRetry
 {
     private DisconnectPhase $phase;
+    private int $attempts = 0;
     private ?DisconnectEvent $failure = null;
 
     public function __construct(
@@ -33,9 +34,14 @@ final class SubscriptionRetry
         $this->monitor->subscribing();
     }
 
+    public function attempts(): int
+    {
+        return $this->attempts;
+    }
+
     public function progress(): void
     {
-        $this->monitor->resetAttempts();
+        $this->attempts = 0;
         $this->sources->progress();
     }
 
@@ -54,19 +60,17 @@ final class SubscriptionRetry
                         $this->subscribed();
                     }
                 } else {
-                    $heartbeat = $type->isHeartbeat();
-                    $physical = $started && !$heartbeat && $event->nextPosition > 0
-                        && !($type === EventType::ROTATE && ($event->flags & 0x20));
+                    $physical = $started && $event->hasPhysicalPosition();
+                    $heartbeat = !$physical && $type->isHeartbeat();
                     if ($physical) {
                         $this->monitor->receivedPhysical(strlen($event->raw));
+                    } elseif ($heartbeat) {
+                        $this->monitor->receivedHeartbeat();
                     }
-                    if ($heartbeat || ($physical && $type !== EventType::FORMAT_DESCRIPTION)) {
-                        $this->monitor->received($heartbeat);
-                        // 同源首次活动即可恢复。换源进展由首个处理完成的组报告。
-                        if ($started && $awaitProgress) {
-                            $this->progress();
-                            $awaitProgress = false;
-                        }
+                    // 同源首次活动即可恢复。换源进展由首个处理完成的组报告。
+                    if ($started && $awaitProgress && ($heartbeat || $physical)) {
+                        $this->progress();
+                        $awaitProgress = false;
                     }
                 }
                 yield $event;
@@ -82,12 +86,12 @@ final class SubscriptionRetry
     {
         $phase = $this->transport->classify($error, $phase);
         if ($phase !== null) {
-            $this->failure = new DisconnectEvent($error, $this->monitor->failedAttempt(), $phase);
+            $this->failure = new DisconnectEvent($error, ++$this->attempts, $phase);
         }
         throw $error;
     }
 
-    public function decide(Throwable $error, callable $stopping, callable $onDisconnect): ?ReconnectAction
+    public function decide(Throwable $error, callable $stopping, ?callable $onDisconnect): ?ReconnectAction
     {
         $event = $this->failure;
         $this->failure = null;
@@ -96,6 +100,9 @@ final class SubscriptionRetry
         }
         if ($stopping()) {
             return null;
+        }
+        if ($onDisconnect === null) {
+            throw $error;
         }
         $this->monitor->disconnected();
         $answer = $onDisconnect($event);

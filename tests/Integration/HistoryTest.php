@@ -651,6 +651,76 @@ final class HistoryTest extends MySqlTestCase
         });
     }
 
+    public function testDeclaredLimitAppliesToConsumptionButNotSeekTarget(): void
+    {
+        $this->config->setMaxTransactionBytes(1024);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $cdc->initialize();
+            $sql->query("INSERT INTO {$t} VALUES (1, 'small')");
+            $logs = $sql->query('SHOW BINARY LOGS');
+            $target = end($logs);
+            $sql->query("INSERT INTO {$t} VALUES (2, REPEAT('x', 8192))");
+            $saved = $cdc->seekToPosition($target['Log_name'], (int) $target['File_size']);
+            try {
+                self::next($cdc);
+                self::fail('正式消费应在组头拒绝大事务');
+            } catch (TransactionLimitException $error) {
+                self::assertTrue($error->declared);
+                self::assertSame($saved->position, $error->startPosition);
+                self::assertGreaterThan(8192, $error->actual);
+                self::assertEquals($saved, $cdc->getCheckpoint());
+            }
+            $this->config->setMaxTransactionBytes($error->actual);
+            $tx = self::next(new MysqlCdc($this->config));
+            self::assertSame($error->actual, $tx->getBinlogBytes());
+            self::assertSame(['id' => 2, 'v' => str_repeat('x', 8192)], $tx->getEvents()[0]->getAfter());
+        }, 'id INT PRIMARY KEY, v TEXT');
+    }
+
+    public function testSecondaryIndexesOnlyMovePositionUntilMixedAlter(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $old = $cdc->initialize();
+            $db = new PDO('sqlite:' . $this->config->getSqlitePath());
+            $db->exec("CREATE TRIGGER reject_header BEFORE UPDATE OF schema_json ON cdc_checkpoint
+                BEGIN SELECT RAISE(ABORT,'纯索引变更不应写入结构'); END");
+            $sql->query("ALTER TABLE {$t} ADD INDEX k(n)");
+            $event = self::next($cdc)->getDdlEvents()[0];
+            self::assertFalse($event->getSchemaChanges()[0]->hasStructureChange());
+            self::assertCount(1, $event->getDdlOperations());
+
+            $sql->query("ALTER TABLE {$t} RENAME INDEX k TO k2");
+            $logs = $sql->query('SHOW BINARY LOGS');
+            $target = end($logs);
+            $sql->query("ALTER TABLE {$t} DROP INDEX k2, ADD COLUMN amount INT FIRST");
+            $sql->query("INSERT INTO {$t} VALUES (12, 1, 9)");
+            $saved = $cdc->seekToPosition($target['Log_name'], (int) $target['File_size']);
+            self::assertSame($old->tables, $saved->tables);
+            self::assertSame((int) $target['File_size'], $saved->position);
+            $db->exec('DROP TRIGGER reject_header');
+            self::assertTrue(self::next($cdc)->getDdlEvents()[0]->getSchemaChanges()[0]->hasStructureChange());
+            $row = self::next(new MysqlCdc($this->config))->getEvents()[0];
+            self::assertSame(['amount' => 12, 'id' => 1, 'n' => 9], $row->getAfter());
+        }, 'id INT PRIMARY KEY, n INT');
+    }
+
+    public function testOptionalCreateWithCascadeDoesNotChangeExistingTable(): void
+    {
+        $this->config->setCheckCascadingForeignKeys(true);
+        $this->withTable(static function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $initial = $cdc->initialize();
+            $sql->query("CREATE TABLE IF NOT EXISTS {$t} (id INT PRIMARY KEY, parent INT,
+                FOREIGN KEY(parent) REFERENCES {$t}(id) ON DELETE CASCADE)");
+            $sql->query("INSERT INTO {$t} VALUES (1)");
+            $ddl = self::next($cdc);
+            self::assertTrue($ddl->isDdl());
+            self::assertStringContainsString('ON DELETE CASCADE', $ddl->getDdlEvents()[0]->getSql());
+            self::assertSame($initial->tables, $cdc->getCheckpoint()->tables);
+            self::assertSame($ddl->getEndPosition(), $cdc->getCheckpoint()->position);
+            self::assertSame(['id' => 1], self::next($cdc)->getEvents()[0]->getAfter());
+        }, 'id INT PRIMARY KEY');
+    }
+
     public function testCascadingForeignKeyCheckDoesNotReplaceOldCheckpoint(): void
     {
         $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {

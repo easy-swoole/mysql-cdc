@@ -18,7 +18,6 @@ final class SubscriptionMonitor
     private ?int $eventTime = null;
     private ?int $transactionTime = null;
     private int $reconnects = 0;
-    private int $attempts = 0;
     private ?CheckpointTracker $tracker = null;
     private ?BinlogPosition $durable = null;
     private ?int $lastSourceTimestamp = null;
@@ -89,25 +88,12 @@ final class SubscriptionMonitor
     {
         ++$this->receivedEvents;
         $this->receivedBytes += $bytes;
+        $this->eventTime = time();
     }
 
-    public function failedAttempt(): int
+    public function receivedHeartbeat(): void
     {
-        return ++$this->attempts;
-    }
-
-    public function received(bool $heartbeat): void
-    {
-        if ($heartbeat) {
-            $this->heartbeatTime = time();
-        } else {
-            $this->eventTime = time();
-        }
-    }
-
-    public function resetAttempts(): void
-    {
-        $this->attempts = 0;
+        $this->heartbeatTime = time();
     }
 
     public function retrying(): void
@@ -124,14 +110,14 @@ final class SubscriptionMonitor
         $this->tracker = null;
     }
 
-    public function snapshot(bool $stopping = false): SubscriptionState
+    public function snapshot(bool $stopping = false, int $attempts = 0): SubscriptionState
     {
         $durable = $this->tracker?->durablePosition() ?? $this->durable;
         return new SubscriptionState(
             $stopping ? SubscriptionStatus::STOPPING : $this->status,
             $this->heartbeatTime, $this->eventTime, $this->transactionTime,
             $this->tracker?->processedPosition() ?? $durable, $durable, $this->tracker?->pendingCount() ?? 0,
-            $this->reconnects, $this->attempts,
+            $this->reconnects, $attempts,
             lastSourceTimestamp: $this->lastSourceTimestamp,
             lastCommitTimestamp: $this->lastCommitTimestamp,
             lastTransactionLag: $this->lastTransactionLag,

@@ -31,6 +31,40 @@ final class TableEvolutionTest extends TestCase
         self::assertSame('latin1', $next['shop']['t']->columns()[2]->charset);
     }
 
+    public function testSecondaryIndexOperationsReuseTableAndStillDescribeBothEnds(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('db', 'CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT)');
+        $original = $schema->getTable('db', 't');
+        foreach ([
+            'CREATE INDEX ix ON t(a)',
+            'ALTER TABLE t RENAME INDEX ix TO renamed',
+            'ALTER TABLE t DROP INDEX renamed, ADD UNIQUE INDEX uk(a,b), ADD INDEX fx ((b+1))',
+            'DROP INDEX uk ON t',
+        ] as $sql) {
+            $changes = $schema->applyStatement('db', DdlParser::parse($sql));
+            self::assertCount(1, $changes, $sql);
+            self::assertSame($original, $changes[0]->beforeSchema, $sql);
+            self::assertSame($original, $changes[0]->afterSchema, $sql);
+            self::assertSame($original, $schema->getTable('db', 't'), $sql);
+        }
+    }
+
+    public function testSecondaryIndexesCannotHideDefinitionOrPrimaryKeyChanges(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('db', 'CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL)');
+        $schema->apply('db', 'ALTER TABLE t ADD INDEX ix(a), ADD COLUMN b INT, ENGINE=MyISAM');
+        self::assertSame(['id', 'a', 'b'], $schema->getTable('db', 't')->getColumnNames());
+        self::assertSame('MYISAM', $schema->getTable('db', 't')->engine);
+        $schema->apply('db', 'ALTER TABLE t DROP INDEX ix, DROP INDEX `Primary`, ADD PRIMARY KEY(a)');
+        self::assertSame(['a'], $schema->getTable('db', 't')->getPrimaryKey());
+        $schema->apply('db', 'ALTER TABLE t ADD KEY k(b), DROP CONSTRAINT `primary`');
+        self::assertSame([], $schema->getTable('db', 't')->getPrimaryKey());
+        $schema->apply('db', 'ALTER TABLE t ADD UNIQUE KEY uk(b), ADD PRIMARY KEY(id)');
+        self::assertSame(['id'], $schema->getTable('db', 't')->getPrimaryKey());
+    }
+
     public function testConditionalActionsHaveNoSideEffects(): void
     {
         $r = new SchemaRepository();

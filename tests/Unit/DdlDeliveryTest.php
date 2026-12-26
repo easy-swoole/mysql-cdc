@@ -19,6 +19,7 @@ final class DdlDeliveryTest extends SubscriptionTestCase
     #[TestWith(['ALTER TABLE test.orders ADD INDEX ix (id)', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders RENAME INDEX k TO k2', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders DROP INDEX k', ['orders', 'staging']])]
+    #[TestWith(['CREATE TABLE IF NOT EXISTS test.orders (other INT)', ['orders', 'staging']])]
     #[TestWith(['TRUNCATE TABLE test.orders', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders TRUNCATE PARTITION p0', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders DROP PARTITION p0', ['orders', 'staging']])]
@@ -57,6 +58,9 @@ final class DdlDeliveryTest extends SubscriptionTestCase
                 self::assertCount(1, $ddl->getDdlOperations());
                 $action = $ddl->getDdlOperations()[0];
                 self::assertSame('test', $action->database);
+                foreach ($ddl->getSchemaChanges() as $change) {
+                    self::assertSame(str_starts_with($sql, 'DROP '), $change->hasStructureChange());
+                }
                 if (str_contains($sql, 'EXCHANGE')) {
                     self::assertSame('EXCHANGE_PARTITION', $action->type->name);
                     self::assertSame('orders', $action->table);

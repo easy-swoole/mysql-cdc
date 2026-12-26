@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Tests\Unit;
 
 use EasySwoole\MysqlCdc\Binlog\Checksum;
+use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidBoundary;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\Gtid\PreviousGtids;
+use EasySwoole\MysqlCdc\Binlog\SeekTarget;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -75,6 +78,8 @@ final class SeekTest extends SubscriptionTestCase
     private function rejectSchemaWrites(): void
     {
         $db = new PDO('sqlite:' . $this->store->path);
+        $db->exec("CREATE TRIGGER reject_header BEFORE UPDATE OF schema_json ON cdc_checkpoint
+            BEGIN SELECT RAISE(ABORT,'不应改写正式结构头'); END");
         foreach (['INSERT', 'DELETE', 'UPDATE'] as $action) {
             $db->exec("CREATE TRIGGER reject_{$action} BEFORE {$action} ON cdc_schema
                 BEGIN SELECT RAISE(ABORT,'不应改写正式表结构'); END");
@@ -122,6 +127,92 @@ final class SeekTest extends SubscriptionTestCase
             self::assertSame($this->position, $next->position);
         } finally {
             unset($db);
+            $stage->close();
+            $lock->release();
+        }
+    }
+
+    /** S366。目标组的 DROP 只复核边界。纯索引前缀不建结构表，混合 ALTER 才触发复制。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    #[TestWith([true, true])]
+    public function testIndexPrefixBeforeTarget(bool $mixed, bool $truncated = false): void
+    {
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $base = $this->store->load();
+        if (!$mixed) {
+            $this->rejectSchemaWrites();
+        }
+        $lock = new SubscriptionLock($this->store->path);
+        $stage = new CheckpointStore($lock->createWorkFile());
+        try {
+            $stage->stage($this->store->path);
+            $db = new PDO('sqlite:' . $stage->path);
+            $prefix = $this->query('ALTER TABLE t ADD INDEX ix(id)');
+            $change = $mixed ? $this->query('ALTER TABLE t DROP INDEX ix, ADD COLUMN amount INT') : null;
+            $start = $this->position;
+            // 无校验和的 GTID 头含一字节长度，QUERY 固定部分含库名共 37 字节。
+            $sql = 'DROP TABLE t';
+            $body = "\0" . str_repeat("\xaa", 16) . pack('PCPP', 3, 2, 0, 1) . str_repeat("\0", 7);
+            $length = Event::HEADER_LENGTH + strlen($body) + 1 + 37 + strlen($sql);
+            $head = $this->nextEvent(EventType::GTID, $body . chr($length));
+            $last = $this->query($sql);
+            $target = SeekTarget::located(new GtidBoundary(self::FILE, $start, $this->position,
+                GtidIdentifier::fromGtid($head->data)));
+            $events = (static function () use ($prefix, $change, $head, $last, $truncated, $db) {
+                yield $prefix;
+                self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema'")->fetchColumn());
+                if ($change !== null) {
+                    yield $change;
+                    self::assertSame(1, $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn());
+                }
+                yield $head;
+                if (!$truncated) {
+                    yield $last;
+                }
+            })();
+            try {
+                $tracker = $this->session->seek($base, $events, $stage, target: $target);
+                self::assertFalse($truncated);
+            } catch (CheckpointException $error) {
+                if (!$truncated) {
+                    throw $error;
+                }
+                self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
+                self::assertEquals($base, $this->store->load());
+                return;
+            }
+            $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $start));
+            $stage->close();
+            $this->store->publish($base, $next, $stage->path);
+            $saved = $this->store->load();
+            self::assertSame($start, $saved->position);
+            self::assertSame($mixed ? ['id', 'amount'] : ['id'], array_column($saved->tables['t'], 'COLUMN_NAME'));
+        } finally {
+            unset($events, $db);
+            $stage->close();
+            $lock->release();
+        }
+    }
+
+    /** S365。没有表变化记录的库级 DDL 仍须发布结构头。 */
+    #[TestWith(['ALTER DATABASE test COLLATE utf8mb4_bin', ['collation' => 'utf8mb4_bin']])]
+    #[TestWith(['DROP DATABASE test', ['dropped' => true]])]
+    public function testPublishEmptyDatabaseMetadata(string $sql, array $metadata): void
+    {
+        $lock = new SubscriptionLock($this->store->path);
+        $stage = new CheckpointStore($lock->createWorkFile());
+        try {
+            $stage->stage($this->store->path);
+            $tracker = $this->session->seek($this->initial, [$this->query($sql)], $stage);
+            $next = $stage->stagedCheckpoint($this->initial, $tracker->freeze(self::FILE, $this->position));
+            $stage->close();
+            $this->store->publish($this->initial, $next, $stage->path);
+            $saved = $this->store->load();
+            self::assertSame($this->position, $saved->position);
+            self::assertSame([], $saved->tables);
+            self::assertSame($metadata + ['tables' => []], $saved->schemaMetadata);
+        } finally {
             $stage->close();
             $lock->release();
         }

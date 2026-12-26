@@ -100,6 +100,7 @@ final class TransactionLimitTest extends SubscriptionTestCase
         foreach ([$gtid, $events[3], $events[5]] as $event) {
             $actual = $event->nextPosition - $this->start->position;
             $error = $this->rejected(self::limited(bytes: $actual - 1), $events);
+            self::assertFalse($error->declared);
             self::assertSame('maxTransactionBytes', $error->limitName);
             self::assertSame($actual, $error->actual);
             self::assertSame($actual - 1, $error->limit);

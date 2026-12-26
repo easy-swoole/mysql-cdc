@@ -113,6 +113,49 @@ final class TransactionPayloadTest extends SubscriptionTestCase
         SchemaVerifier::verifySchema($this->initial, [], self::FILE, $p0, $events);
     }
 
+    private static function declaredHeader(EventType $type, int $length): string
+    {
+        if ($type === EventType::GTID_TAGGED) {
+            $fields = "\0\0\2" . str_repeat("\xa9\2", 16) . "\4\x1c\6\x08Blue"
+                . "\x08\0\x0a\0\x0c\0\x10" . pack('v', ($length << 2) | 1) . "\x12\0";
+            return "\2" . chr((strlen($fields) + 3) * 2) . "\0" . $fields;
+        }
+        return "\0" . str_repeat("\xaa", 16) . pack('PCPP', $type->isNamedGtid() ? 7 : 0, 2, 0, 1)
+            . str_repeat("\0", 7) . "\xfc" . pack('v', $length);
+    }
+
+    #[TestWith([EventType::GTID])]
+    #[TestWith([EventType::ANONYMOUS_GTID])]
+    #[TestWith([EventType::GTID_TAGGED])]
+    public function testDeclaredBudgetStopsAtHeaderBeforeRequestingPayload(EventType $type): void
+    {
+        $payload = substr($this->group($this->plain())[1]->raw, 19);
+        $bytes = 38 + strlen(self::declaredHeader($type, 0)) + strlen($payload);
+        $this->position = $this->initial->position;
+        $header = $this->nextEvent($type, self::declaredHeader($type, $bytes));
+        $config = new Config(['maxTransactionBytes' => $bytes - 1]);
+        foreach (['subscribe', 'seek'] as $entry) {
+            $stream = (static function () use ($header) {
+                yield $header;
+                self::fail('组头已超限，不应继续读取载荷');
+            })();
+            $session = SubscriptionSession::fromConfig($config);
+            try {
+                $session->{$entry}($this->initial, $stream, $this->store, null);
+                self::fail('声明超限应停止组装');
+            } catch (TransactionLimitException $error) {
+                self::assertTrue($error->declared);
+                self::assertSame($bytes, $error->actual);
+                self::assertSame($type->isNamedGtid() ? $header->data->identifier() : null, $error->gtid);
+                self::assertSame([], $this->writes());
+            }
+        }
+        $config->setMaxTransactionBytes($bytes);
+        $this->session = SubscriptionSession::fromConfig($config);
+        $this->consume([$header, $this->nextEvent(EventType::TRANSACTION_PAYLOAD, $payload)]);
+        self::assertSame([$this->position], $this->writes());
+    }
+
     #[TestWith([EventType::GTID])]
     #[TestWith([EventType::ANONYMOUS_GTID])]
     #[TestWith([EventType::GTID_TAGGED])]
@@ -120,19 +163,10 @@ final class TransactionPayloadTest extends SubscriptionTestCase
     {
         $plain = $this->plain();
         $payload = substr($this->group($plain)[1]->raw, 19);
-        $head = static function (int $length) use ($type): string {
-            if ($type === EventType::GTID_TAGGED) {
-                $fields = "\0\0\2" . str_repeat("\xa9\2", 16) . "\4\x1c\6\x08Blue"
-                    . "\x08\0\x0a\0\x0c\0\x10" . pack('v', ($length << 2) | 1) . "\x12\0";
-                return "\2" . chr((strlen($fields) + 3) * 2) . "\0" . $fields;
-            }
-            return "\0" . str_repeat("\xaa", 16) . pack('PCPP', $type->isNamedGtid() ? 7 : 0, 2, 0, 1)
-                . str_repeat("\0", 7) . "\xfc" . pack('v', $length);
-        };
-        $actual = 38 + strlen($head(0)) + strlen($payload);
+        $actual = 38 + strlen(self::declaredHeader($type, 0)) + strlen($payload);
         foreach ([0, -1, 1] as $delta) {
             $this->position = $this->initial->position;
-            $group = [$this->nextEvent($type, $head($actual + $delta)),
+            $group = [$this->nextEvent($type, self::declaredHeader($type, $actual + $delta)),
                 $this->nextEvent(EventType::TRANSACTION_PAYLOAD, $payload)];
             $runs = [fn() => $this->verify($group, $this->initial->position),
                 fn() => $this->verify($group, $this->position),

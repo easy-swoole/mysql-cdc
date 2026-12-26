@@ -27,6 +27,7 @@ use EasySwoole\MysqlCdc\TransactionLimits;
 final class SubscriptionSession
 {
     private bool $stopping = false;
+    private CheckpointStore $store;
 
     public readonly BinlogHistory $history;
 
@@ -74,11 +75,9 @@ final class SubscriptionSession
         ?callable $callback, ?callable $onMissingXa = null, ?StreamStart $start = null, ?callable $onFirstGroup = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
-        // 换源首组完成前，读取位置属于候选节点，已确认位置仍属于原节点。
-        $tracker = new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs,
-            ConsumptionMode::SUBSCRIBE, $start?->snapshot->checkpoint, $start?->address);
+        $tracker = $this->begin($snapshot, $store, ConsumptionMode::SUBSCRIBE, $start);
         $stream = $this->history->verified($snapshot->checkpoint, $events);
-        return $this->consumeStream($snapshot, $stream, $store, $tracker, $onMissingXa, $callback, $onFirstGroup);
+        return $this->consumeStream($snapshot, $stream, $tracker, $onMissingXa, $callback, $onFirstGroup);
     }
 
     /**
@@ -90,15 +89,25 @@ final class SubscriptionSession
         ?callable $onMissingXa = null, ?SeekTarget $target = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
-        $tracker = new CheckpointTracker($snapshot, $stage, $this->batchSize, $this->intervalMs, ConsumptionMode::SEEK);
+        $tracker = $this->begin($snapshot, $stage, ConsumptionMode::SEEK);
         $stream = $target === null
             ? $this->history->verified($snapshot->checkpoint, $events)
             : $target->before($this->history, $snapshot->checkpoint, $events);
-        return $this->consumeStream($snapshot, $stream, $stage, $tracker, $onMissingXa);
+        return $this->consumeStream($snapshot, $stream, $tracker, $onMissingXa);
+    }
+
+    /** XA 恢复与确认使用本轮同一个正式库或跳转工作库。 */
+    private function begin(
+        StartupSnapshot $snapshot, CheckpointStore $store, ConsumptionMode $mode, ?StreamStart $start = null,
+    ): CheckpointTracker {
+        $this->store = $store;
+        // 换源首组完成前，读取位置属于候选节点，已确认位置仍属于原节点。
+        return new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs,
+            $mode, $start?->snapshot->checkpoint, $start?->address);
     }
 
     private function consumeStream(
-        StartupSnapshot $snapshot, iterable $stream, CheckpointStore $store, CheckpointTracker $tracker,
+        StartupSnapshot $snapshot, iterable $stream, CheckpointTracker $tracker,
         ?callable $onMissingXa, ?callable $callback = null, ?callable $onFirstGroup = null,
     ): CheckpointTracker {
         if ($this->stopping) {
@@ -114,8 +123,9 @@ final class SubscriptionSession
             if ($this->stopping) {
                 break;
             }
-            $this->limits?->checkPhysical($physical, $boundary?->file ?? $tracker->file(),
-                $assembler->startPosition(), $assembler->gtid());
+            if ($this->limits !== null) {
+                $assembler->checkPhysical($physical, $boundary?->file ?? $tracker->file());
+            }
             $tracker->observe($physical);
             if ($boundary !== null) {
                 $tracker->rotate($boundary->file, $boundary->position);
@@ -143,7 +153,7 @@ final class SubscriptionSession
                 $tracker->flushIfDue();
                 continue;
             }
-            $this->consume($tx, $tracker, $store, $callback, $onMissingXa);
+            $this->consume($tx, $tracker, $callback, $onMissingXa);
             unset($tx);
             if ($onFirstGroup !== null) {
                 $onFirstGroup();
@@ -162,11 +172,11 @@ final class SubscriptionSession
     }
 
     private function consume(
-        Transaction $tx, CheckpointTracker $tracker, CheckpointStore $store, ?callable $callback, ?callable $onMissingXa,
+        Transaction $tx, CheckpointTracker $tracker, ?callable $callback, ?callable $onMissingXa,
     ): void {
         $tracker->observe($tx);
         $this->monitor?->processing();
-        $resolved = $tx->xaPhase?->usesPreparedBranch() ? $this->restoreXa($tx, $store, $onMissingXa, $tracker->mode) : $tx;
+        $resolved = $tx->xaPhase?->usesPreparedBranch() ? $this->restoreXa($tx, $onMissingXa, $tracker->mode) : $tx;
         if ($resolved === null) {
             $tracker->skipMissingXa($tx);
         } else {
@@ -179,11 +189,11 @@ final class SubscriptionSession
 
     /** 只在调用方明确授权跳过缺失分支时返回 null。 */
     private function restoreXa(
-        Transaction $tx, CheckpointStore $store, ?callable $onMissingXa, ConsumptionMode $mode,
+        Transaction $tx, ?callable $onMissingXa, ConsumptionMode $mode,
     ): ?Transaction {
         try {
             $events = $mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
-            return $store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
+            return $this->store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
         } catch (CheckpointException $error) {
             if ($error->reason === CheckpointError::XA_NOT_FOUND && $onMissingXa !== null && $onMissingXa($tx) === true) {
                 return null;

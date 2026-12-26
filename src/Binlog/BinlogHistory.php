@@ -38,7 +38,7 @@ final class BinlogHistory
         Event $event, string $file, int $read, ?string $expected, bool $stopped = false, bool $prefix = false,
     ): bool {
         $target = $event->data->file;
-        $real = $event->nextPosition !== 0 && !($event->flags & 0x20);
+        $real = $event->hasPhysicalPosition();
         if ($target === '' || $target === $file || $event->data->position !== 4
             || ($expected !== null && $expected !== $target)) {
             throw self::mismatch($target, 4);

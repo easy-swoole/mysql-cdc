@@ -25,7 +25,11 @@ final class ColumnResolver
                 $collation = Charset::fromCollation($collation) . '_bin';
             }
         }
-        $resolved = self::type($type, Charset::fromCollation($collation ?? 'binary'));
+        $charset = Charset::fromCollation($collation ?? 'binary');
+        $resolved = self::type($type, $charset);
+        if ($resolved->base === Base::VARCHAR || $resolved->base === Base::VARBINARY) {
+            $resolved = self::variableStorage($resolved, Charset::width($charset));
+        }
         if ($collation === 'binary' && !$resolved->members) {
             $resolved = self::binary($resolved);
             $collation = null;
@@ -40,6 +44,7 @@ final class ColumnResolver
             return $column;
         }
         $type = $column->columnType;
+        $width = Charset::width(Charset::fromCollation($collation));
         if ($collation === 'binary' && $type->members) {
             $members = [];
             foreach ($type->members as $text) {
@@ -50,8 +55,9 @@ final class ColumnResolver
         } elseif ($collation === 'binary') {
             $type = self::binary($type);
             $collation = null;
-        } elseif (Charset::width(Charset::fromCollation($collation)) > Charset::width($column->charset)) {
+        } elseif ($width > Charset::width($column->charset)) {
             $type = match ($type->base) {
+                Base::VARCHAR => self::variableStorage($type, $width),
                 Base::TINYTEXT => new ColumnType(Base::TEXT),
                 Base::TEXT => new ColumnType(Base::MEDIUMTEXT),
                 Base::MEDIUMTEXT => new ColumnType(Base::LONGTEXT),
@@ -59,6 +65,24 @@ final class ColumnResolver
             };
         }
         return new Column($column->name, $type, $column->nullable, $collation, $column->attributes);
+    }
+
+    /** 仅对已生效的 DDL 推导超长变长列的存储类型。快照直接采用字典记录的类型。 */
+    private static function variableStorage(ColumnType $type, int $width): ColumnType
+    {
+        $bytes = $type->length * $width;
+        if ($bytes <= 65535) {
+            return $type;
+        }
+        return new ColumnType(self::textOrBlob($type->base === Base::VARBINARY ? Base::BLOB : Base::TEXT, $bytes));
+    }
+
+    private static function textOrBlob(Base $base, int $bytes): Base
+    {
+        $prefix = match (true) {
+            $bytes <= 255 => 'tiny', $bytes <= 65535 => '', $bytes <= 16777215 => 'medium', default => 'long',
+        };
+        return Base::from($prefix . $base->value);
     }
 
     private static function binary(ColumnType $type): ColumnType
@@ -105,11 +129,7 @@ final class ColumnResolver
                 $width = null;
             }
         } elseif (($base === Base::TEXT || $base === Base::BLOB) && $width !== null) {
-            $bytes = $width * Charset::width($charset);
-            $prefix = match (true) {
-                $bytes <= 255 => 'tiny', $bytes <= 65535 => '', $bytes <= 16777215 => 'medium', default => 'long',
-            };
-            $base = Base::from($prefix . $type);
+            $base = self::textOrBlob($base, $width * Charset::width($charset));
             $width = null;
         } elseif (in_array($base, [Base::CHAR, Base::BINARY, Base::BIT], true)) {
             $width ??= 1;

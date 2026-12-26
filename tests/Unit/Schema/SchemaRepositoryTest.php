@@ -41,6 +41,42 @@ final class SchemaRepositoryTest extends TestCase
         }
     }
 
+    #[TestWith([16383, 'varchar(16383)'])]
+    #[TestWith([16384, 'mediumtext'])]
+    #[TestWith([20000, 'mediumtext'])]
+    public function testVarcharCapacityUsesEffectiveColumnCharset(int $length, string $expected): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('db', "CREATE TABLE t (v VARCHAR({$length})) CHARSET latin1");
+        $repo->apply('db', 'ALTER TABLE t DEFAULT CHARACTER SET utf8mb4');
+        $column = $repo->getTable('db', 't')->getColumns()[0];
+        self::assertSame('latin1', $column['CHARACTER_SET_NAME']);
+        self::assertSame("varchar({$length})", $column['COLUMN_TYPE']);
+
+        $repo->apply('db', 'ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4');
+        $column = $repo->getTable('db', 't')->getColumns()[0];
+        self::assertSame('utf8mb4', $column['CHARACTER_SET_NAME']);
+        self::assertSame($expected, $column['COLUMN_TYPE']);
+    }
+
+    public function testOversizedVariableDefinitionsUseTextOrBlobCapacity(): void
+    {
+        $repo = new SchemaRepository();
+        $repo->apply('db', 'CREATE TABLE t (v VARCHAR(16384), b VARBINARY(65536)) CHARSET utf8mb4');
+        $repo->apply('db', 'ALTER TABLE t ADD x VARCHAR(65536) CHARSET binary');
+        $columns = $repo->getTable('db', 't')->getColumns();
+        self::assertSame(['mediumtext', 'mediumblob', 'mediumblob'], array_column($columns, 'COLUMN_TYPE'));
+        self::assertSame(['utf8mb4', null, null], array_column($columns, 'CHARACTER_SET_NAME'));
+
+        $repo->apply('db', 'ALTER TABLE t MODIFY v VARCHAR(4194304), CHANGE b data VARBINARY(16777216)');
+        $snapshot = $repo->snapshot('db');
+        self::assertSame(['longtext', 'longblob', 'mediumblob'], array_column($snapshot['tables']['t'], 'COLUMN_TYPE'));
+        // 恢复路径只解释已记录的定义，不再执行一次 DDL 的容量推导。
+        $snapshot['tables']['t'][0]['COLUMN_TYPE'] = 'varchar(16384)';
+        $repo->load('db', $snapshot['tables'], $snapshot['metadata']);
+        self::assertSame($snapshot, $repo->snapshot('db'));
+    }
+
     public function testUtf8AliasSurvivesSnapshotAndCharsetConversion(): void
     {
         $expected = null;

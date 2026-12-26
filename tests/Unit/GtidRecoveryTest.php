@@ -30,6 +30,7 @@ use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
 use EasySwoole\MysqlCdc\StartupSnapshot;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use PDO;
@@ -74,7 +75,9 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             self::assertSame(0xffffffff, $this->store->loadPosition()->position);
             return;
         }
-        foreach ([$scan, fn() => $this->session->subscribe($start, [$head], $this->store, null)] as $operation) {
+        $limited = SubscriptionSession::fromConfig(new Config(['maxTransactionBytes' => 1]));
+        foreach ([$scan, fn() => $this->session->subscribe($start, [$head], $this->store, null),
+            fn() => $limited->subscribe($start, [$head], $this->store, null)] as $operation) {
             try {
                 $operation();
                 self::fail('已知超限长度应在组头停止');
@@ -323,8 +326,15 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $sources->select($config, $old);
         $monitor = new SubscriptionMonitor();
         $retry = new SubscriptionRetry($monitor, new TransportFailure($monitor->connecting(...)), $sources);
-        $monitor->failedAttempt();
-        $monitor->failedAttempt();
+        $monitor->restored($old);
+        for ($i = 0; $i < 2; ++$i) {
+            try {
+                $retry->failed(new ReplicationEndedException());
+            } catch (ReplicationEndedException $error) {
+                $retry->decide($error, static fn() => false, static fn() => true);
+                $monitor->retrying();
+            }
+        }
         $this->position = 4;
         $rotate = self::event(EventType::ROTATE, pack('P', 4) . 'log.2', 0, 32);
         $raw = hex2bin(trim(file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex')[13]));
@@ -346,14 +356,25 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $sources->select($config, $old);
             self::assertSame($uuid, $config->getHost());
             $session = new SubscriptionSession(batchSize: 3, monitor: $monitor);
-            $input = (static function () use ($events) {
+            $before = $retry->attempts();
+            $input = (static function () use ($events, $stage, $retry, $monitor, $before, $uuid) {
                 yield from $events;
+                // S367。首个空组已处理即可重置失败次数，批量落盘前仍保留旧源。
+                self::assertSame($stage === 'complete' ? 0 : $before, $retry->attempts());
+                $state = $monitor->snapshot();
+                self::assertSame('a', $state->getDurablePosition()->serverUuid);
+                if ($stage === 'complete') {
+                    self::assertSame($uuid, $state->getProcessedPosition()->serverUuid);
+                    self::assertSame(1, $state->getPendingTransactionCount());
+                }
                 throw new ReplicationEndedException();
             })();
             try {
                 [$position, $stream] = GtidHandoff::open($uuid, GtidSet::parse($old->gtidSet),
                     $retry->watch($input, handoff: true), $session->history, $session->isStopping(...));
                 $retry->subscribed();
+                self::assertSame(SubscriptionStatus::SUBSCRIBING, $monitor->snapshot()->getStatus());
+                self::assertSame($before, $retry->attempts());
                 $snapshot = StartupSnapshot::from($old)->withPosition($position, $config->address());
                 $session->subscribe($snapshot, $stream, $this->store, static fn() => self::fail(),
                     start: new StreamStart(StartupSnapshot::from($old), $uuid, $config->address()),
@@ -427,6 +448,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 start: new StreamStart(StartupSnapshot::from($old), 'b', $address));
             // 自动定位已读取首个 GTID，交还连续流时不能二次计量。
             $state = $monitor->snapshot();
+            self::assertSame('b', $state->getDurablePosition()->serverUuid);
             self::assertSame(1 + count($body), $state->getReceivedEvents());
             self::assertSame(strlen($previous->raw) + array_sum(array_map(static fn(Event $e) => strlen($e->raw), $body)),
                 $state->getReceivedBytes());

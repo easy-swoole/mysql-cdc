@@ -20,6 +20,30 @@
 
 现有文件模式的恢复状态由下一读取位置、该位置的结构、仍在等待终态的 XA 三部分组成。`Checkpoint` 对象描述前两部分，待决记录由同一个 SQLite 文件保存。仅复制 `Checkpoint` 对象无法恢复跨起点的准备段。所有阶段沿用现有订阅锁及 SQLite 事务，不引入常驻辅助连接。完整的操作矩阵见 [RFC 三阶段实现](RFC.md#roadmap)。
 
+<a id="evolution"></a>
+
+### 结构演进与订阅边界
+
+验收见 [S359 至 S369](RFC.md#evolution-cases)。保持单库单连接串行消费。每轮 SubscriptionSession 负责按序组装、恢复 XA、交付并登记进度。CheckpointTracker 统一判断刷新时机，CheckpointStore 在同一事务提交位点、必要的结构更新与 XA 变化。
+
+**第一批　正确性。** ColumnResolver 在新定义及转换旧列时，按最终字符集最大字节宽度计算容量。成功写入日志的超长 VARCHAR 或 VARBINARY 使用对应 TEXT 或 BLOB 容量等级。字典和快照按已确定的类型恢复。SubscriptionSchema 只对实际新增的约束执行级联检查，独立仓库不依赖订阅开关。读取断点、位置或待决 XA 时，存在性判断和本次查询共享 SQLite 读事务。停止只优先于已识别的源端断线。真实事件一次登记数量、字节和时间。
+
+**第二批　区分操作与持久化。** 解析结果提供完整操作列表。只有能证明全是二级索引变更时才在创建 TableEditor 前复用原表，主键识别与 PrimaryKeyResolver 共用。混合 ALTER 仍执行全部子句。表名、库名或不可变表引用改变均需要写入。无表变化记录的库级 DDL 继续更新结构头，跳转沿用工作库结构表的存在性作为发布标记。逐条按顺序处理事务内 DDL，不将多表改名压成一个最终名称。
+
+```mermaid
+flowchart TD
+    A["订阅范围内的 DDL"] --> B{"实际新增受限约束且开启检查？"}
+    B -->|是| X["停止并保留旧断点"]
+    B -->|否| C["按历史结构演进，保留原文与操作"]
+    C --> D{"订阅回调成功或跳转前缀处理完成？"}
+    D -->|否| X
+    D -->|是| E{"有表定义、名称变化或库级 DDL？"}
+    E -->|是| F["跳转按需复制结构，保存变更与进度"]
+    E -->|否| G["只提交进度及必要的 XA 状态"]
+```
+
+**第三批　运行时与协议。** 每次尝试固定本轮 Store，订阅和跳转共用消费循环。保留物理事件与压缩内部事件之间的停止和到期刷新机会。SubscriptionMonitor 记录观测值。SubscriptionRetry 维护连续失败次数，区分同源首次实际活动与换源首个完整组处理成功。SubscriptionRunner 读取状态时合并两者，首次落盘才更新持久化的源地址。物理轮转判据由历史校验和计量共用。TransactionBoundary 负责完整流的独立视图组语法，SchemaVerifier 保留采集专用白名单及异常转换。组装器复用边界已核准的声明末尾与起点之差，超限即停止取流。无声明和未超限组继续逐事件检查，物理跨度、解压总量与内部单事件限制互相独立。
+
 ## 1. 从复制流到业务回调
 
 ```mermaid
@@ -242,7 +266,8 @@ flowchart TD
     E -->|正常停止| F["刷新已处理进度"]
     E -->|源端传输中断| G["丢弃未确认状态并关闭连接"]
     C -->|源端传输中断| G
-    G --> H{"持锁调用 onDisconnect"}
+    G -->|已停止| J
+    G -->|未停止| H{"持锁调用 onDisconnect"}
     H -->|true 或 RETRY 且未停止| B
     H -->|已请求停止| J["释放订阅锁"]
     H -->|未设置、拒绝或抛异常| I["向外抛出异常"]
@@ -251,7 +276,7 @@ flowchart TD
     I --> J
 ```
 
-- 一次 subscribe 占用一次实例标记和文件锁。每次尝试独立创建复制连接、SubscriptionSession、历史跟踪、结构映射、事务组装和 CheckpointTracker。断线时先关闭本轮连接及 SQLite 句柄，回调等待期间继续持锁。stop 在决策前后检查，不强行打断协程等待。没有后台重连任务。
+- 一次 subscribe 占用一次实例标记和文件锁。每次尝试独立创建复制连接、SubscriptionSession、历史跟踪、结构映射、事务组装和 CheckpointTracker。断线时先关闭本轮连接及 SQLite 句柄，回调等待期间继续持锁。先核对登记的源端异常身份，再检查 stop。已停止时即使未设置决策也正常退出，故障路径不补写。决策正常返回后再次检查 stop，不强行打断协程等待。没有后台重连任务。
 - [TransportFailure](src/Protocol/TransportFailure.php) 负责驱动异常分类。[SubscriptionRetry](src/Runtime/SubscriptionRetry.php) 只在启动访问源库及复制流取包范围内登记可重试故障。启动包装保留 BootstrapException 和 mysqli 前因。底层通用异常只识别已知传输错误和明确的服务端断连。mysqli 的 PacketStream 可能用通用异常和错误码 0 表示连接关闭，因此按驱动生成的 I/O 操作前缀识别，升级驱动时需复测。对端发送合法 EOF 时，常驻复制流抛出 `ReplicationEndedException`，有限扫描允许在目标处正常结束，未到目标即结束按历史不连续处理。未知响应直接报错。认证、证书、协议、解码、历史、存储和用户回调失败不重试。网络中断不执行尾部刷新。
 - CONNECT 对应连接和握手。INITIALIZE 包括字典查询、源和位点检查与正式复制会话建立。起始格式描述交还订阅层后进入 SUBSCRIBE。同源失败次数只在随后首次收到物理进展或正常心跳时清零。换源时按[首组处理规则](#handoff-payload)清零。起始控制包和仅建立 TCP 都不表示恢复成功。
 - 读取到已有快照时立即固定后续模式为 RESUME，首次 AUTO 发布快照后也固定为 RESUME。每轮重新读取 SQLite，保持原 serverId，同源时核对位点后从持久化的 C 重新请求。GTID 模式按[切换准入](#gtid-handoff)处理不同 UUID。若断点丢失按 NOT_FOUND 停止。未完成首次建点时仍使用原启动模式。`events()` 和 `rows()` 不参加重连。
@@ -285,7 +310,7 @@ flowchart TD
 ```
 
 - `cdc_checkpoint.last_gtid` 随位置、时间原子更新，记录最后完整组的 GTID 或 null。跳转工作库跳过普通事务更新时保留内存中的最后标识，验证通过后随目标前边界统一发布。恢复仅依据原有源身份、文件、位置、结构和待决状态。开发期不迁移旧格式。
-- 在事务组装器内按业务事件入列前计数。物理跨度在 SchemaDecoder 分派前由组起点和事件末尾计算，控制包、心跳与文件头不单独建组。两阶段 XA 分开检查，准备段额外保存起始位置，启用限制时先查短头及起止位置，再逐块读取。异常离开订阅或跳转，沿用不补写、不重连规则。单包接收、解码膨胀、序列化副本仍可能占用较大内存。
+- 在事务组装器内按业务事件入列前计数。组头通过 TransactionBoundary 校验后，TransactionAssembler 按声明末尾或已读的组头末尾检查字节上限。其余物理事件在行解码或载荷展开前按组起点与事件末尾检查。控制包、心跳与文件头不单独建组。两阶段 XA 分开检查，准备段额外保存起始位置，启用限制时先查短头及起止位置，再逐块读取。异常离开订阅或跳转，沿用不补写、不重连规则。单包接收、解码膨胀、序列化副本仍可能占用较大内存。
 - 表级过滤和事务分块见[事务缓存](#buffers)。临时文件和 XA 块都按原编码存储。
 
 ### 实时连续性
@@ -336,7 +361,7 @@ flowchart TD
 
 调用者负责确认 C 之后第一条待解码的行已适用本次采集的结构，并且积压期间无尚需从旧结构演进的变更。采集窗口只能说明 P0 到 P1 之间的稳定性。该入口不遍历积压、不补发 DDL、不修复无法通过校验的断点。若消费停在无法解析的 DDL，刷新不会越过它。例如旧分支准备时使用 `price`，刷新后列名变为 `amount`。旧事件的 `toSql()` 仍写 `price`，需要应用核对目标表或映射列名。参见 [S64、S65](RFC.md#phase1-cases) 和 [S83](RFC.md#review-xa)。
 
-**级联外键。** `IndexParser::references()` 保留真正外键约束上的 ON UPDATE 和 ON DELETE 动作，供 CREATE 定义和 ALTER ADD 共用。在 `SubscriptionSchema` 确定子表属于订阅库后、应用整条语句前，按 `setCheckCascadingForeignKeys(true)` 拒绝 CASCADE 或 SET NULL。一次性检查语句的所有子句。结构仓库不读取订阅配置，独立 DDL 解析仍可表达合法约束。快照侧沿用字典检查。无须构建外键依赖图、查询当前表或合成级联行。
+**级联外键。** `IndexParser::references()` 保留真正外键约束上的 ON UPDATE 和 ON DELETE 动作，供 CREATE 定义和 ALTER ADD 共用。在 `SubscriptionSchema` 确定子表属于订阅库后、应用整条语句前，按 `setCheckCascadingForeignKeys(true)` 拒绝 CASCADE 或 SET NULL。CREATE TABLE IF NOT EXISTS 在订阅库历史字典中已命中时，只跳过新增约束检查。其余情况一次性检查语句的所有子句。结构仓库不读取订阅配置，独立 DDL 解析仍可表达合法约束。快照侧沿用字典检查。无须构建外键依赖图、查询当前表或合成级联行。
 
 **引擎。** 快照取实际引擎，DDL 优先使用显式 ENGINE，LIKE 继承来源表，普通 ALTER 保留原值。只有无来源且省略 ENGINE 的新表按约定取 InnoDB。该值随历史表结构持久化，用于判断回滚事件的表引擎。无需用采集连接的会话默认值猜测写入连接的历史配置。参见 [S66 至 S68](RFC.md#phase1-cases)。
 
@@ -1230,7 +1255,7 @@ flowchart TD
 
 ### 11.2 第二批 · 工作库按需写入
 
-工作库继承正式库的起点，独立记录 XA 增量与删除标记。没有相关 DDL 时复用原结构，不读取工作库的全量结构，不改写正式表定义。首次相关 DDL 在自身写事务内从原库复制有序定义，再应用变更。后续 DDL 复用这份结构。以工作库是否已经建立结构表区分未变化与清空全部表。发布仍先核对旧 UUID、文件、位置，按需替换结构，并在同一个正式库事务中合并 XA 和进度。
+工作库继承正式库的起点，独立记录 XA 增量与删除标记。没有需要持久化的结构变更时复用原结构，不读取工作库的全量结构，不改写正式表定义。首次需要持久化结构的 DDL 在自身写事务内从原库复制有序定义，再应用变更。后续 DDL 复用这份结构。以工作库是否已经建立结构表区分未变化与清空全部表。发布仍先核对旧 UUID、文件、位置，按需替换结构，并在同一个正式库事务中合并 XA 和进度。
 
 跳转和订阅共用 XA 分支来源选择、限额、块解码、计数、摘要和镜像验证。仅正式交付需要恢复事件集合。跳转遇到终态只保留结束段，验证后按 XID 清理。准备段仍按原缓存策略保留，缺失授权和零事件准备段分别处理。
 
@@ -1452,7 +1477,7 @@ Runner 持有连接、换源和重试决策，传入 StreamStart 的原断点与
 
 ### 16.3 校验分层（S278、S279）
 
-EventDecoder 在模式分流前校验 XID 固定长度，扣除实际校验尾。未展开的载荷保持物理扫描。HEADER、GTID 不解析 QUERY 文本，GtidBoundary 保留物理边界职责。SCHEMA 与 FULL 共用 [TransactionBoundary](src/Binlog/Transaction/TransactionBoundary.php) 核对普通事务和 XA 分支。结构扫描额外检查视图变更和采集窗口，订阅及跳转由 TransactionAssembler 组装业务事务。
+EventDecoder 在模式分流前校验 XID 固定长度，扣除实际校验尾。未展开的载荷保持物理扫描。HEADER、GTID 不解析 QUERY 文本，GtidBoundary 保留物理边界职责。SCHEMA 与 FULL 共用 [TransactionBoundary](src/Binlog/Transaction/TransactionBoundary.php) 核对普通事务、XA 分支和独立视图变更组。结构扫描额外检查采集窗口，订阅及跳转由 TransactionAssembler 组装业务事务。
 
 <a id="boundary-design"></a>
 
@@ -1479,7 +1504,7 @@ flowchart TD
 
 每条完整流只维护一个事务阶段。IDLE 接受组头或无组头的独立语句，GROUP 等待独立语句、BEGIN 或 XA START。ACTIVE 内允许事务内 DDL、保存点和行事件，XID、COMMIT 或 ROLLBACK 闭合。XA_ACTIVE 经匹配的 XA END 转为 XA_ENDED，只能由匹配的 PREPARE（含单阶段）或直接回滚闭合。独立 XA 终态仍由存储层取回准备段。物理组结束和业务事务可交付分开判断。
 
-对有声明长度的组按物理位置核对。载荷内所有事件共享外层位置，使用 payloadLast 判断是否恰在最后闭合。P0、自然读完的 P1、下一组头和轮转不能切断活动组。用户主动停止不强制扫描剩余流。SchemaVerifier 复用状态转换，另行约束采集期间的事件和视图变更。GTID 集合的重复、匿名及缺口检查仍由 GtidProgress 负责。原始事件和纯物理定位保持轻量，独立字段片段不要求完整组。
+对有声明长度的组按物理位置核对。载荷内所有事件共享外层位置，使用 payloadLast 判断是否恰在最后闭合。P0、自然读完的 P1、下一组头和轮转不能切断活动组。用户主动停止不强制扫描剩余流。SchemaVerifier 复用状态转换，另行约束采集期间的事件白名单。GTID 集合的重复、匿名及缺口检查仍由 GtidProgress 负责。原始事件和纯物理定位保持轻量，独立字段片段不要求完整组。
 
 ### 17.3 资源和配置
 
