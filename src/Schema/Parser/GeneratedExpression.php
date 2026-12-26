@@ -60,6 +60,9 @@ final class GeneratedExpression
         if ($s->take('NULL')) {
             return 'NULL';
         }
+        if ($s->isWord('TRUE', 'FALSE')) {
+            return strtolower($s->next());
+        }
         $offset = $s->sqlOffset();
         $name = $s->identifier();
         if ($s->peek() !== '(') {

@@ -248,9 +248,15 @@ final class GtidFailoverTest extends MySqlTestCase
                         return ReconnectAction::NEXT;
                     });
                     $rows = $states = $order = [];
-                    $reader->setOnSourceChanged(static function (SourceChangedEvent $event) use ($reader, $a, $b, &$order): bool {
+                    $confirmed = null;
+                    $reader->setOnSourceChanged(static function (SourceChangedEvent $event) use (
+                        $reader, $a, $b, &$order, &$confirmed,
+                    ): bool {
                         self::assertChange($reader, $event, $a, $b);
                         $order[] = $event->getType();
+                        if ($event->getType() === SourceChangeType::DURABLE) {
+                            $confirmed = $reader->getState();
+                        }
                         return false;
                     });
                     $timer = Timer::after(10000, $reader->stop(...));
@@ -277,6 +283,16 @@ final class GtidFailoverTest extends MySqlTestCase
                     }
                     self::assertSame([['id' => 1, 'n' => 10], 'ddl', ['id' => 3, 'amount' => 30]], $rows);
                     self::assertSame([SourceChangeType::ACTIVE, 'xa', SourceChangeType::DURABLE, 'ddl', 'dml'], $order);
+                    // S401。首组为 XA 终态，确认通知前已完成统计并清除连续失败，下一笔不能重复采样。
+                    self::assertNotNull($confirmed);
+                    self::assertSame(1, $states[0]->getReconnectAttempts());
+                    self::assertSame(0, $confirmed->getReconnectAttempts());
+                    self::assertSame(1, $confirmed->getProcessedTransactions());
+                    self::assertSame(1, $confirmed->getDeliveredTransactions());
+                    self::assertSame(1, $confirmed->getDeliveredRows());
+                    self::assertEquals($confirmed->getProcessedPosition(), $confirmed->getDurablePosition());
+                    self::assertNotNull($confirmed->getLastTransactionTime());
+                    self::assertSame($confirmed->getLastTransactionLag(), $states[1]->getLastTransactionLag());
                     // 首笔 XA 终态确认后才切换。退出后重读三份历史快照，DDL 再次提交不能重复计次。
                     self::assertSources($states[0], $b, $a, 1, 0);
                     self::assertSources($states[1], $b, $b, 1, 1);

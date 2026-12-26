@@ -15,6 +15,7 @@ use EasySwoole\MysqlCdc\Binlog\SeekTarget;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
@@ -72,7 +73,7 @@ final class SeekTest extends SubscriptionTestCase
     {
         $xid = "X'" . bin2hex($name) . "',X'',1";
         return [$this->query("XA START {$xid}"), ...$this->insert('t', $id), $this->query("XA END {$xid}"),
-            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . $name)];
+            $this->xaPrepare($name)];
     }
 
     private function rejectSchemaWrites(): void
@@ -89,7 +90,7 @@ final class SeekTest extends SubscriptionTestCase
     /** S213。没有 DDL 时既不创建工作结构表，又能独立发布最后完整进度。 */
     public function testPublishDmlWithoutCopyingSchema(): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $table = $this->store->load();
         $uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
         $base = new Checkpoint('source', 'test', self::FILE, $table->position, $table->tables, $table->schemaMetadata,
@@ -138,7 +139,7 @@ final class SeekTest extends SubscriptionTestCase
     #[TestWith([true, true])]
     public function testIndexPrefixBeforeTarget(bool $mixed, bool $truncated = false): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $base = $this->store->load();
         if (!$mixed) {
             $this->rejectSchemaWrites();
@@ -223,7 +224,7 @@ final class SeekTest extends SubscriptionTestCase
     #[TestWith([true])]
     public function testMaterializeOnlyOnFirstDdl(bool $drop): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $base = $this->store->load();
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
@@ -266,7 +267,7 @@ final class SeekTest extends SubscriptionTestCase
 
     public function testWorkFileSkipsOrdinaryProgressButKeepsLastTimestamp(): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $base = $this->store->load();
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
@@ -312,11 +313,11 @@ final class SeekTest extends SubscriptionTestCase
     public function testRefreshKeepsPreparedColumnNamesAndSql(): void
     {
         // 先取得 amount 的快照，模拟从源端单独采集的结构。
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (amount INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (amount INT)')], $this->store);
         $fresh = $this->store->load();
         (new SubscriptionSession())->subscribe($fresh, [
             $this->query('ALTER TABLE t RENAME COLUMN amount TO price'), ...$this->prepare('a', 11),
-        ], $this->store, null);
+        ], $this->store);
         $old = $this->store->load();
         $pending = $this->store->pendingXa();
         $updated = $this->store->refreshSchema($old, $fresh)->checkpoint;
@@ -329,10 +330,11 @@ final class SeekTest extends SubscriptionTestCase
         (new SubscriptionSession())->subscribe($updated, [
             $this->query("XA COMMIT X'61',X'',1"), $this->query('BEGIN'),
             ...$this->insert('t', 22), $this->query('COMMIT'),
-        ], $this->store, static function (Transaction $tx) use (&$rows): void {
-            $row = $tx->getEvents()[0];
-            $rows[] = [$row->getAfter(), $row->toSql()->toPlainText()];
-        });
+        ], $this->store,
+            new SubscriptionOptions(static function (Transaction $tx) use (&$rows): void {
+                $row = $tx->getEvents()[0];
+                $rows[] = [$row->getAfter(), $row->toSql()->toPlainText()];
+            }));
         self::assertSame([
             [['price' => 11], 'INSERT INTO `test`.`t` (`price`) VALUES (11)'],
             [['amount' => 22], 'INSERT INTO `test`.`t` (`amount`) VALUES (22)'],
@@ -342,18 +344,18 @@ final class SeekTest extends SubscriptionTestCase
 
     public function testSubscribeDeliversRowsAndDdlBeforeXaDecision(): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (old_id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (old_id INT)')], $this->store);
         $events = [$this->query('BEGIN'), ...$this->insert('t', 1), $this->query('COMMIT'),
             $this->query('ALTER TABLE t RENAME COLUMN old_id TO id'), ...$this->prepare('a', 2)];
         $seen = [];
         $accept = static function (Transaction $tx) use (&$seen): void {
             $seen[] = $tx->isDdl() ? 'DDL' : $tx->getEvents()[0]->getAfter();
         };
-        $this->session->subscribe($this->store->load(), $events, $this->store, $accept);
+        $this->session->subscribe($this->store->load(), $events, $this->store, new SubscriptionOptions($accept));
         self::assertSame([['old_id' => 1], 'DDL'], $seen);
         $this->store->close();
         (new SubscriptionSession())->subscribe($this->store->load(), [$this->query("XA COMMIT X'61',X'',1")],
-            $this->store, $accept);
+            $this->store, new SubscriptionOptions($accept));
         self::assertSame([['old_id' => 1], 'DDL', ['id' => 2]], $seen);
     }
 
@@ -363,7 +365,7 @@ final class SeekTest extends SubscriptionTestCase
     public function testSeekReusesXidAfterRename(bool $finish): void
     {
         $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (old_id INT)'),
-            ...$this->prepare('a', 1)], $this->store, null);
+            ...$this->prepare('a', 1)], $this->store);
         $base = $this->store->load();
         $lock = new SubscriptionLock($this->store->path);
         $stage = new CheckpointStore($lock->createWorkFile());
@@ -384,9 +386,10 @@ final class SeekTest extends SubscriptionTestCase
             if (!$finish) {
                 $rows = [];
                 $this->session->subscribe($this->store->load(), [$this->query("XA COMMIT X'61',X'',1")],
-                    $this->store, static function (Transaction $tx) use (&$rows): void {
+                    $this->store,
+                    new SubscriptionOptions(static function (Transaction $tx) use (&$rows): void {
                         $rows[] = $tx->getEvents()[0]->getAfter();
-                    });
+                    }));
                 self::assertSame([['id' => 2]], $rows);
                 self::assertSame([], $this->store->pendingXa());
             }
@@ -400,7 +403,7 @@ final class SeekTest extends SubscriptionTestCase
     {
         $base = $this->initial;
         (new SubscriptionSession())->subscribe($base, [$this->query('CREATE TABLE t (id INT)'),
-            ...$this->prepare('a', 1), ...$this->prepare('b', 2)], $this->store, null);
+            ...$this->prepare('a', 1), ...$this->prepare('b', 2)], $this->store);
         $base = $this->store->load();
         $pending = $this->store->pendingXa();
         $lock = new SubscriptionLock($this->store->path);
@@ -444,9 +447,10 @@ final class SeekTest extends SubscriptionTestCase
             $seen = [];
             (new SubscriptionSession())->subscribe($this->store->load(), [
                 $this->query("XA COMMIT X'61',X'',1"), $this->query("XA COMMIT X'62',X'',1"),
-            ], $this->store, static function (Transaction $tx) use (&$seen): void {
-                $seen[] = $tx->getEvents()[0]->getAfter()['id'];
-            });
+            ], $this->store,
+                new SubscriptionOptions(static function (Transaction $tx) use (&$seen): void {
+                    $seen[] = $tx->getEvents()[0]->getAfter()['id'];
+                }));
             self::assertSame([4, 2], $seen);
         } finally {
             $stage->close();

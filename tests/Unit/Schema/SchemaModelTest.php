@@ -64,6 +64,35 @@ final class SchemaModelTest extends TestCase
         self::assertSame($table->getColumns(), array_map(static fn($column) => $column->toArray(), $columns));
     }
 
+    /** S408。约束名和执行选项不占列位置，后续的列属性和 AFTER 仍然有效。 */
+    public function testNamedChecksKeepColumnAttributesAndOrder(): void
+    {
+        $schema = $this->replayWithReload([
+            'CREATE TABLE t (id INT PRIMARY KEY, qty INT CONSTRAINT ck_qty CHECK (qty >= 0) NOT NULL,
+                CONSTRAINT ck_id CHECK (id > 0) ENFORCED)',
+            'ALTER TABLE t ADD price INT CONSTRAINT `CHECK` CHECK (price >= 0) NOT ENFORCED AFTER id',
+            'ALTER TABLE t ADD total INT CONSTRAINT CHECK (total >= 0) ENFORCED',
+        ]);
+        $table = $schema->getTable('test', 't');
+        self::assertSame(['id', 'price', 'qty', 'total'], $table->getColumnNames());
+        self::assertSame(['id'], $table->getPrimaryKey());
+        self::assertFalse($table->columns()[2]->nullable);
+    }
+
+    /** S409。布尔常量按字典格式保存，复杂表达式连同原文标志恢复。 */
+    public function testBooleanLiteralsAreDistinctFromQuotedColumnNames(): void
+    {
+        $schema = $this->replayWithReload([
+            'CREATE TABLE t (n INT, `TRUE` INT, g INT AS (n + TRUE) STORED, f INT AS (n + FaLsE),
+                ref_n INT AS (`TRUE` + n), flag INT AS (IF(n > 0, TRUE, FALSE)))',
+        ]);
+        $table = $schema->getTable('test', 't');
+        self::assertSame(['', '', '(`n` + true)', '(`n` + false)', '(`TRUE` + `n`)', 'IF(n > 0, TRUE, FALSE)'],
+            array_column($table->getColumns(), 'GENERATION_EXPRESSION'));
+        self::assertSame(['flag'], $schema->snapshot('test')['metadata']['tables']['t']['rawExpressions']);
+        self::assertFalse($table->columns()[5]->attributes->expressionNormalized);
+    }
+
     public function testColumnDictionaryRoundTrip(): void
     {
         $schema = new SchemaRepository();

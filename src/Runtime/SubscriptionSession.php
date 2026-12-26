@@ -19,8 +19,6 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
-use EasySwoole\MysqlCdc\SourceChangedEvent;
-use EasySwoole\MysqlCdc\SourceChangeType;
 use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -30,7 +28,6 @@ use EasySwoole\MysqlCdc\TransactionLimits;
 /** @internal 一次串行订阅。顺序交付完成后，交由 CheckpointTracker 决定何时提交。 */
 final class SubscriptionSession
 {
-    private bool $stopping = false;
     private CheckpointStore $store;
 
     public readonly BinlogHistory $history;
@@ -44,12 +41,13 @@ final class SubscriptionSession
         private readonly ?TransactionLimits $limits = null,
         private readonly TableFilter $filter = new TableFilter(),
         private readonly BufferOptions $buffer = new BufferOptions(),
+        private readonly ?Closure $stopping = null,
     ) {
         $this->history = new BinlogHistory();
     }
 
     public static function fromConfig(
-        Config $config, ?SubscriptionMonitor $monitor = null,
+        Config $config, ?SubscriptionMonitor $monitor = null, ?Closure $stopping = null,
     ): self {
         return new self(
             allowPartialRowImages: $config->isAllowPartialRowImages(),
@@ -60,37 +58,25 @@ final class SubscriptionSession
             limits: TransactionLimits::fromConfig($config),
             filter: TableFilter::fromConfig($config),
             buffer: BufferOptions::fromConfig($config),
+            stopping: $stopping,
         );
     }
 
     public function isStopping(): bool
     {
-        return $this->stopping;
-    }
-
-    public function stop(): void
-    {
-        $this->stopping = true;
+        return $this->stopping !== null && ($this->stopping)();
     }
 
     /** @param iterable<Event> $events */
     public function subscribe(
         Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store,
-        ?callable $callback, ?callable $onMissingXa = null, ?StreamStart $start = null, ?callable $onFirstGroup = null,
-        ?Closure $onSourceChanged = null,
+        SubscriptionOptions $options = new SubscriptionOptions(), ?StreamStart $start = null,
+        ?callable $onFirstGroup = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
-        $onFirstCommit = null;
-        if ($onSourceChanged !== null && $start?->changesSource()) {
-            $old = $start->snapshot->checkpoint;
-            $previous = SourceInfo::fromAddress($old->sourceAddress, $old->serverUuid);
-            $onFirstCommit = static function (SourceInfo $current) use ($previous, $onSourceChanged): void {
-                $onSourceChanged(new SourceChangedEvent(SourceChangeType::DURABLE, $previous, $current));
-            };
-        }
-        $tracker = $this->begin($snapshot, $store, ConsumptionMode::SUBSCRIBE, $start, $onFirstCommit);
+        $tracker = $this->begin($snapshot, $store, ConsumptionMode::SUBSCRIBE, $start);
         $stream = $this->history->verified($snapshot->checkpoint, $events);
-        return $this->consumeStream($snapshot, $stream, $tracker, $onMissingXa, $callback, $onFirstGroup);
+        return $this->consumeStream($snapshot, $stream, $tracker, $options, $onFirstGroup);
     }
 
     /**
@@ -106,25 +92,25 @@ final class SubscriptionSession
         $stream = $target === null
             ? $this->history->verified($snapshot->checkpoint, $events)
             : $target->before($this->history, $snapshot->checkpoint, $events);
-        return $this->consumeStream($snapshot, $stream, $tracker, $onMissingXa);
+        $options = new SubscriptionOptions(onMissingXa: $onMissingXa === null ? null : Closure::fromCallable($onMissingXa));
+        return $this->consumeStream($snapshot, $stream, $tracker, $options);
     }
 
     /** XA 恢复与确认使用本轮同一个正式库或跳转工作库。 */
     private function begin(
         StartupSnapshot $snapshot, CheckpointStore $store, ConsumptionMode $mode, ?StreamStart $start = null,
-        ?Closure $onFirstCommit = null,
     ): CheckpointTracker {
         $this->store = $store;
         // 换源首组完成前，读取位置属于候选节点，已确认位置仍属于原节点。
         return new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs,
-            $mode, $start?->snapshot->checkpoint, $start?->address, $onFirstCommit);
+            $mode, $start?->snapshot->checkpoint, $start?->address);
     }
 
     private function consumeStream(
         StartupSnapshot $snapshot, iterable $stream, CheckpointTracker $tracker,
-        ?callable $onMissingXa, ?callable $callback = null, ?callable $onFirstGroup = null,
+        SubscriptionOptions $options, ?callable $onFirstGroup = null,
     ): CheckpointTracker {
-        if ($this->stopping) {
+        if ($this->isStopping()) {
             return $tracker;
         }
         $this->monitor?->track($tracker);
@@ -134,7 +120,7 @@ final class SubscriptionSession
             $tracker->mode === ConsumptionMode::SUBSCRIBE);
         $payload = new TransactionPayload($checkpoint->file, $this->limits);
         foreach ($stream as $boundary => $physical) {
-            if ($this->stopping) {
+            if ($this->isStopping()) {
                 break;
             }
             if ($this->limits !== null) {
@@ -142,8 +128,8 @@ final class SubscriptionSession
             }
             $tracker->observe($physical);
             if ($boundary !== null) {
-                $tracker->rotate($boundary->file, $boundary->position);
-                if ($this->stopping) {
+                $this->confirmed($tracker->rotate($boundary->file, $boundary->position), $options);
+                if ($this->isStopping()) {
                     break;
                 }
             }
@@ -152,74 +138,99 @@ final class SubscriptionSession
                 $tx = $decoder->accept($physical, $assembler, $this->allowPartialRowImages);
             } else {
                 foreach ($inner as $event) {
-                    if ($this->stopping) {
+                    if ($this->isStopping()) {
                         break 2;
                     }
                     $tx = $decoder->accept($event, $assembler, $this->allowPartialRowImages);
-                    if ($tx === null) {
-                        $tracker->flushIfDue();
+                    if ($tx === null && !$this->continueAfterFlush($tracker, $options)) {
+                        break 2;
                     }
                 }
                 unset($event);
             }
             unset($physical, $inner);
-            if ($this->stopping) {
+            if ($this->isStopping()) {
                 break;
             }
             if ($tx === null) {
-                $tracker->flushIfDue();
-                if ($this->stopping) {
+                if (!$this->continueAfterFlush($tracker, $options)) {
                     break;
                 }
                 continue;
             }
-            $this->consume($tx, $tracker, $callback, $onMissingXa);
-            unset($tx);
-            if ($onFirstGroup !== null) {
-                $onFirstGroup();
-                $onFirstGroup = null;
+            if (!$this->consume($tx, $tracker, $options, $onFirstGroup)) {
+                break;
             }
-            if ($this->stopping) {
+            unset($tx);
+            $onFirstGroup = null;
+            if ($this->isStopping()) {
                 break;
             }
         }
-        if (!$this->stopping) {
+        if (!$this->isStopping()) {
             $assembler->finish();
         }
         // 仅正常结束或停止时刷新。异常必须保留原断点，不能在 finally 中补写。
-        $tracker->flush();
+        $this->confirmed($tracker->flush(), $options);
         return $tracker;
     }
 
-    private function consume(
-        Transaction $tx, CheckpointTracker $tracker, ?callable $callback, ?callable $onMissingXa,
-    ): void {
-        $tracker->observe($tx);
-        $this->monitor?->processing();
-        $resolved = $tx->xaPhase?->usesPreparedBranch() ? $this->restoreXa($tx, $onMissingXa, $tracker->mode) : $tx;
-        if ($resolved === null) {
-            $tracker->skipMissingXa($tx);
-        } else {
-            // 回调正常返回后即可登记本笔，批量限制仅作用于 SQLite 提交。
-            $this->dispatch($resolved, $callback);
-            $tracker->record($resolved);
-        }
-        $this->monitor?->processed($resolved ?? $tx, (int) round(microtime(true) * 1_000_000));
+    /** 刷新可能同步触发换源通知，必须在推进生成器之前观察停止。 */
+    private function continueAfterFlush(CheckpointTracker $tracker, SubscriptionOptions $options): bool
+    {
+        $this->confirmed($tracker->flushIfDue(), $options);
+        return !$this->isStopping();
     }
 
-    /** 只在调用方明确授权跳过缺失分支时返回 null。 */
-    private function restoreXa(
-        Transaction $tx, ?callable $onMissingXa, ConsumptionMode $mode,
-    ): ?Transaction {
-        try {
-            $events = $mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
-            return $this->store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
-        } catch (CheckpointException $error) {
-            if ($error->reason === CheckpointError::XA_NOT_FOUND && $onMissingXa !== null && $onMissingXa($tx) === true) {
-                return null;
-            }
-            throw $error;
+    private function confirmed(?SourceInfo $source, SubscriptionOptions $options): void
+    {
+        if ($source !== null) {
+            $options->notify($this->monitor?->confirmed($source));
         }
+    }
+
+    /** 只有交付前取消才返回 false。回调已正常返回的组仍需登记。 */
+    private function consume(
+        Transaction $tx, CheckpointTracker $tracker, SubscriptionOptions $options, ?callable $onFirstGroup,
+    ): bool {
+        $tracker->observe($tx);
+        $this->monitor?->processing();
+        $resolved = $tx;
+        if ($tx->xaPhase?->usesPreparedBranch()) {
+            $events = $tracker->mode === ConsumptionMode::SUBSCRIBE ? new EventBuffer($this->buffer) : null;
+            try {
+                $resolved = $this->store->restoreXa($tx, $events, $this->limits, $this->allowPartialRowImages);
+            } catch (CheckpointException $error) {
+                if ($error->reason !== CheckpointError::XA_NOT_FOUND || $options->onMissingXa === null) {
+                    throw $error;
+                }
+                if ($this->isStopping()) {
+                    return false;
+                }
+                if (($options->onMissingXa)($tx) !== true) {
+                    throw $error;
+                }
+                $resolved = null;
+            }
+        }
+
+        if ($resolved === null) {
+            $source = $tracker->skipMissingXa($tx);
+        } else {
+            // XA 恢复可能在写临时文件时让出协程，尚未交付就不能清理分支。
+            if ($this->isStopping()) {
+                return false;
+            }
+            $this->dispatch($resolved, $options->onTransaction);
+            $source = $tracker->record($resolved);
+        }
+        // 首组处理成功就重置重试，即使尚未到批量提交阈值。换源通知不计入本组延迟。
+        $this->monitor?->processed($resolved ?? $tx, (int) round(microtime(true) * 1_000_000));
+        if ($onFirstGroup !== null) {
+            $onFirstGroup();
+        }
+        $this->confirmed($source, $options);
+        return true;
     }
 
     private function dispatch(Transaction $tx, ?callable $callback): void

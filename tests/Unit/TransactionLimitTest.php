@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
@@ -23,7 +24,7 @@ final class TransactionLimitTest extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $this->start = $this->store->load();
     }
 
@@ -51,7 +52,8 @@ final class TransactionLimitTest extends SubscriptionTestCase
         $before = $this->store->load();
         $pending = $this->store->pendingXa();
         try {
-            $session->subscribe($before, $events, $this->store, static fn() => self::fail('不得交付超限事务'));
+            $session->subscribe($before, $events, $this->store,
+                new SubscriptionOptions(static fn() => self::fail('不得交付超限事务')));
             self::fail('应拒绝超限事务');
         } catch (TransactionLimitException $error) {
             self::assertSame(self::FILE, $error->binlogFile);
@@ -73,13 +75,13 @@ final class TransactionLimitTest extends SubscriptionTestCase
         $record = static function (Transaction $tx) use (&$counts): void {
             $counts[] = count($tx->getEvents());
         };
-        self::limited(3)->subscribe($this->start, $events, $this->store, $record);
+        self::limited(3)->subscribe($this->start, $events, $this->store, new SubscriptionOptions($record));
         $events = [];
         for ($i = 0; $i < 2; ++$i) {
             array_push($events, $this->query('BEGIN'), ...$this->rows(2));
             $events[] = $this->query('COMMIT');
         }
-        self::limited(2)->subscribe($this->store->load(), $events, $this->store, $record);
+        self::limited(2)->subscribe($this->store->load(), $events, $this->store, new SubscriptionOptions($record));
         self::assertSame([3, 2, 2], $counts);
     }
 
@@ -106,7 +108,7 @@ final class TransactionLimitTest extends SubscriptionTestCase
             self::assertSame($actual - 1, $error->limit);
             self::assertSame($gtid->data->identifier(), $error->gtid);
         }
-        self::limited(bytes: $bytes)->subscribe($this->start, $events, $this->store, null);
+        self::limited(bytes: $bytes)->subscribe($this->start, $events, $this->store);
         self::assertSame($this->position, $this->store->load()->position);
     }
 
@@ -117,7 +119,8 @@ final class TransactionLimitTest extends SubscriptionTestCase
         $error = $this->rejected(self::limited(bytes: $size - 1), $events);
         self::assertNull($error->gtid);
         self::assertSame($size, $error->actual);
-        self::limited(bytes: $size)->subscribe($this->start, $events, $this->store, static fn() => self::fail());
+        self::limited(bytes: $size)->subscribe($this->start, $events, $this->store,
+            new SubscriptionOptions(static fn() => self::fail()));
         self::assertSame($this->position, $this->store->load()->position);
     }
 
@@ -126,8 +129,8 @@ final class TransactionLimitTest extends SubscriptionTestCase
         $xa = "X'61',X'',1";
         $this->session->subscribe($this->start, [
             $this->query("XA START {$xa}"), ...$this->rows(3), $this->query("XA END {$xa}"),
-            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a'),
-        ], $this->store, null);
+            $this->xaPrepare('a'),
+        ], $this->store);
         $base = $this->store->load();
         $pending = $this->store->pendingXa();
         $lock = new SubscriptionLock($this->store->path);
@@ -156,20 +159,20 @@ final class TransactionLimitTest extends SubscriptionTestCase
     {
         $xa = "X'61',X'',1";
         $prepare = [$this->query("XA START {$xa}"), ...$this->rows(3), $this->query("XA END {$xa}"),
-            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
+            $this->xaPrepare('a')];
         $bytes = $this->position - $this->start->position;
         $this->rejected(self::limited(2), $prepare);
         self::assertSame([], $this->store->pendingXa());
-        $this->session->subscribe($this->start, $prepare, $this->store, null);
+        $this->session->subscribe($this->start, $prepare, $this->store);
         $this->store->close();
         $end = [$this->query("XA {$decision} {$xa}")];
         self::assertSame(3, $this->rejected(self::limited(2), $end)->actual);
         self::assertSame($bytes, $this->rejected(self::limited(bytes: $bytes - 1), $end)->actual);
         self::assertCount(1, $this->store->pendingXa());
         self::limited(3, $bytes)->subscribe($this->store->load(), $end, $this->store,
-            static function (Transaction $tx) use (&$restored): void {
+            new SubscriptionOptions(static function (Transaction $tx) use (&$restored): void {
                 $restored = $tx;
-            });
+            }));
         self::assertCount(3, $restored->getEvents());
         self::assertSame($decision === 'ROLLBACK', $restored->isRolledBack());
         self::assertSame([], $this->store->pendingXa());

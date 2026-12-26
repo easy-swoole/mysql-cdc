@@ -15,7 +15,8 @@ use EasySwoole\MysqlCdc\Schema\Statement\IndexDefinition;
 /** @internal 识别索引和外键子句。只有主键成员进入历史结构。 */
 final class IndexParser
 {
-    public static function definition(TokenStream $s): ?AlterOperation
+    /** @return array{?string,bool} 约束名及 IF NOT EXISTS 标志。 */
+    private static function constraintPrefix(TokenStream $s): array
     {
         $constraint = null;
         $optional = false;
@@ -25,7 +26,13 @@ final class IndexParser
                 $constraint = $s->identifier();
             }
         }
-        if ($s->take('CHECK')) {
+        return [$constraint, $optional];
+    }
+
+    public static function definition(TokenStream $s): ?AlterOperation
+    {
+        [$constraint, $optional] = self::constraintPrefix($s);
+        if ($s->isWord('CHECK')) {
             self::check($s);
             return null;
         }
@@ -61,14 +68,21 @@ final class IndexParser
         );
     }
 
-    public static function check(TokenStream $s): void
+    public static function columnCheck(TokenStream $s): void
     {
+        self::constraintPrefix($s);
+        self::check($s);
+    }
+
+    private static function check(TokenStream $s): void
+    {
+        $s->expect('CHECK');
         $s->skipGroup();
-        if ($s->take('NOT')) {
-            $s->expect('ENFORCED');
-        } else {
-            $s->take('ENFORCED');
+        // 后续 NOT NULL 属于列属性。
+        if ($s->starts('NOT', 'ENFORCED')) {
+            $s->next();
         }
+        $s->take('ENFORCED');
     }
 
     public static function references(TokenStream $s): bool

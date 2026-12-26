@@ -13,6 +13,7 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\EventCollection;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\TransactionBufferException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -25,7 +26,7 @@ final class StatementContextTest extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')], $this->store);
         $this->base = $this->store->load();
     }
 
@@ -48,10 +49,11 @@ final class StatementContextTest extends SubscriptionTestCase
     {
         $session = new SubscriptionSession(filter: new TableFilter(['t']), buffer: new BufferOptions($budget));
         $result = null;
-        $session->subscribe($this->base, $input, $this->store, static function (Transaction $tx) use (&$result) {
-            self::assertNull($result);
-            $result = $tx->getEvents();
-        });
+        $session->subscribe($this->base, $input, $this->store,
+            new SubscriptionOptions(static function (Transaction $tx) use (&$result) {
+                self::assertNull($result);
+                $result = $tx->getEvents();
+            }));
         return $result;
     }
 
@@ -142,8 +144,8 @@ final class StatementContextTest extends SubscriptionTestCase
         $sql = str_repeat('x', 307200);
         $xid = "X'61',X'',1";
         $events = [$this->query("XA START {$xid}"), ...$this->statement($sql, 100),
-            $this->query("XA END {$xid}"), $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
-        (new SubscriptionSession(buffer: new BufferOptions(1)))->subscribe($this->base, $events, $this->store, null);
+            $this->query("XA END {$xid}"), $this->xaPrepare('a')];
+        (new SubscriptionSession(buffer: new BufferOptions(1)))->subscribe($this->base, $events, $this->store);
         $this->store->close();
         $info = $this->store->pendingXa()[0];
         self::assertSame(100, (new \PDO('sqlite:' . $this->store->path))
@@ -171,6 +173,6 @@ final class StatementContextTest extends SubscriptionTestCase
         self::assertSame('BBBBBAAAA', implode('', $reverse));
         $blocks = iterator_to_array($rows->blocks(), false);
         $this->expectException(\UnexpectedValueException::class);
-        EventCodec::decode($blocks[1]);
+        (new EventCodec())->decode($blocks[1]);
     }
 }

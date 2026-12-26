@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\EventDecoder;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use PDO;
@@ -23,10 +24,11 @@ abstract class SubscriptionTestCase extends TestCase
     protected CheckpointStore $store;
     protected Checkpoint $initial;
     protected SubscriptionSession $session;
+    protected bool $stopping = false;
 
     protected function setUp(): void
     {
-        $this->session = new SubscriptionSession();
+        $this->session = new SubscriptionSession(stopping: fn() => $this->stopping);
         $this->store = new CheckpointStore(tempnam(sys_get_temp_dir(), 'cdc-session-'));
         $this->initial = new Checkpoint('source', static::DATABASE, static::FILE, $this->position, [],
             ['collation' => 'utf8mb4_0900_ai_ci', 'tables' => []], 0);
@@ -78,6 +80,12 @@ abstract class SubscriptionTestCase extends TestCase
         return $this->nextEvent(EventType::QUERY, pack('VVCvv', 1, 0, 4, 0, 0) . "test\0" . $sql);
     }
 
+    protected function xaPrepare(string $gtrid, string $bqual = '', int $formatId = 1): Event
+    {
+        return $this->nextEvent(EventType::XA_PREPARE,
+            pack('CVVV', 0, $formatId, strlen($gtrid), strlen($bqual)) . $gtrid . $bqual);
+    }
+
     protected function insert(string $table, int $id, string $database = 'test'): array
     {
         $map = pack('Vvv', 1, 0, 1) . chr(strlen($database)) . $database . "\0"
@@ -88,8 +96,9 @@ abstract class SubscriptionTestCase extends TestCase
 
     protected function consume(iterable $events): void
     {
-        $this->session->subscribe($this->initial, $events, $this->store, static function (): void {
-            self::fail('空事务、心跳和轮转不能交付');
-        });
+        $this->session->subscribe($this->initial, $events, $this->store,
+            new SubscriptionOptions(static function (): void {
+                self::fail('空事务、心跳和轮转不能交付');
+            }));
     }
 }

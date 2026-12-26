@@ -97,13 +97,39 @@ Schema 不依赖复制连接、SQLite 或业务回调。存储层消费结构变
 
 | 状态 | 谁维护 | 有效期与重建方式 |
 |---|---|---|
-| 配置、回调、停止请求和锁 | MysqlCdc 固定本次参数，SubscriptionRunner 调度本次尝试 | 一次显式订阅。重连不释放锁、不重取注册 |
+| 配置、回调、停止请求和锁 | MysqlCdc 固定本次参数，SubscriptionRunner 持有停止状态并调度各次尝试 | 一次显式订阅。重连不释放锁、不重取注册 |
 | 物理边界 R、文件头与轮转证据 | BinlogHistory | 一条复制流。重开流时从断点和源文件清单重建 |
 | 语句表映射、结构与事务阶段 | StatementContext、SchemaRepository、TransactionBoundary | 映射限本语句。结构从 S 顺序演进，未完成组随尝试丢弃 |
 | 事务事件与准备段 | TransactionAssembler、EventBuffer，落盘后由 XaStore 保存 X | 普通事务只为本次处理缓存。准备段必须跨重启，按 XID 恢复 |
 | P、C 的内存视图及尚未提交的 GTID | CheckpointTracker、GtidProgress | 本次尝试。故障不把 P 写回，重连从已提交状态重建 |
 | C、D、S、X 的正式值 | CheckpointStore | 同一 SQLite 事务发布。跳转工作库和匿名缓存文件均不能独立续读 |
 | 运行指标和连续失败次数 | SubscriptionMonitor、SubscriptionRetry | 一次显式订阅，按各自时点更新。不能用于推断恢复位置 |
+
+<a id="session-boundaries"></a>
+
+### 订阅的停止与交付边界
+
+[验收 S396 至 S404](RFC.md#session-cases)。`MysqlCdc` 在通过实例互斥检查后同步登记 Runner，再解析 SQLite 路径并打开文件锁。占用失败不能释放别人的登记。退出时即使尚未拿到文件锁也须解除本次登记。Runner 统一持有停止标记，每次尝试创建独立 Session，通过同一个停止判定处理拉流、重试和事务交付。seek 只使用本次传入的缺失决策。
+
+`SubscriptionSession` 以布尔值区分完整处理和交付前取消，异常仍直接向上传播。普通事件与压缩内部事件在刷新后立即观察停止状态，避免生成器在检查前先执行下一步。缺失决策已经返回 true 时按授权跳过，不得将其当作恢复期间取消。
+
+```mermaid
+flowchart TD
+    A[组装完成] --> B[按需恢复 XA 并校验]
+    B --> C{已请求停止且尚未开始交付或决策}
+    C -->|是| D[仅尾刷此前完整组]
+    C -->|否| E[交付或完成缺失决策]
+    E -->|异常或未授权| F[传播错误且不补写]
+    E -->|正常返回或无需交付| G[登记进度并按策略提交]
+    G -->|写入失败| F
+    G -->|成功或等待批量| H[完成组统计和首组进展]
+    H --> I[若首次提交则更新确认源并按需通知]
+    I --> J{是否停止}
+    J -->|是| D
+    J -->|否| K[读取下一事件]
+```
+
+停止不打断已进入的业务回调。轮转、到期和正常尾刷在写入成功后使用相同的确认通知出口，无需虚构处理组。TLS 握手的网络重置由 TransportFailure 限定在驱动的 CONNECT 阶段和明确网络错误码，证书失败及未识别错误不进入决策。
 
 ### 状态跨层传递
 
@@ -736,7 +762,7 @@ enum TransactionStatus: string
 
 **实例注册。** [MysqlCdc](src/MysqlCdc.php) 分别保存事务处理、缺失 XA 决策、断线决策和换源通知。各 setter 接收 callable，内部使用 `Closure::fromCallable()` 统一保存，返回 `$this`，声明返回类型 `static`。每种回调只有一个位置，后一次设置覆盖前一次。`setOnMissingXa(null)`、`setOnDisconnect(null)` 和 `setOnSourceChanged(null)` 清除对应注册。回调不进入 Config 或 SQLite，不引入监听器列表或事件分发器。
 
-**一次订阅。** `subscribe(StartupMode $mode = StartupMode::AUTO): void` 进入时先检查 `setOnTransaction()` 是否已注册。缺失则抛 `LogicException`，不取锁、不打开存储或连接、不进入重连决策。随后在首次可能让出协程前复制配置，并把回调引用和配置保存在本次订阅的 [SubscriptionOptions](src/Runtime/SubscriptionOptions.php) 中。固定的是回调选择，闭包引用的业务对象仍可自行更新状态。
+**一次订阅。** `subscribe(StartupMode $mode = StartupMode::AUTO): void` 进入时先检查 `setOnTransaction()` 是否已注册。缺失则抛 `LogicException`，不取锁、不打开存储或连接、不进入重连决策。随后在首次可能让出协程前复制配置，由 Runner 持有本次配置和 serverId，回调引用统一保存在 [SubscriptionOptions](src/Runtime/SubscriptionOptions.php) 中。固定的是回调选择，闭包引用的业务对象仍可自行更新状态。
 
 | 调用位置 | 使用的回调 | 生命周期 |
 |---|---|---|
@@ -1200,8 +1226,8 @@ flowchart TD
 
 1. `SubscriptionRunner` 每次选址后登记尝试地址，包括 NEXT 授权后跳过落后节点。`SubscriptionRetry::watch()` 只观察常驻复制流。由 Runner 在首个有效事件到达时发布活动源。此时复制连接已独立核对 UUID。启动时的元数据连接及扫描均不能激活源。
 2. 复制流开始、收到首个未覆盖 GTID、首组处理成功、首次落盘是四个不同的时点。换源可在 INITIALIZING 空闲等待，活动源已可见。原有状态枚举、重试计数和 `GtidHandoff` 的交接条件不变。
-3. 每个 `CheckpointTracker` 只处理一个来源。`savePosition()` 在 `advance()` 成功后才记录本轮已提交源，覆盖批量、心跳到期、DDL、XA、轮转和正常尾刷。`SubscriptionMonitor` 以恢复时的确认源为基准，每轮最多计一次 UUID 变化。文件模式没有持久化地址，已确认源为空。
-4. 断线决策前保存本轮的落盘位置、确认源与两项累计次数，再释放跟踪器并清空对外的连接信息。状态采样不改变计数。重连加载已有断点时不重复计次。订阅退出后释放本次监控，已返回的快照不随之变化。
+3. 每个 `CheckpointTracker` 只处理一个来源。`savePosition()` 在 `advance()` 首次成功后返回本轮的确认源，覆盖批量、心跳到期、DDL、XA、轮转和正常尾刷。`SubscriptionMonitor` 以恢复时的确认源为基准，每轮最多计一次 UUID 变化。文件模式没有持久化地址，已确认源为空。
+4. 断线决策前取出本轮的落盘位置及写入耗时，再释放跟踪器并清空对外的连接信息。确认源和两项计数保留在 Monitor 中。状态采样不改变计数。重连加载已有断点时不重复计次。订阅退出后释放本次监控，已返回的快照不随之变化。
 
 <a id="source-notification"></a>
 
@@ -1229,12 +1255,13 @@ sequenceDiagram
     R->>U: 交付 C 的事务
     R->>S: 原子确认 C 的位置及恢复状态
     S-->>R: 提交成功
+    R->>M: 采样处理完成时间，首组成功重置重试进度
     R->>M: 更新确认源和 DURABLE 次数
     R->>U: DURABLE A → C
 ```
 
 - **活动变化。** 显式订阅首次恢复时以已确认源为比较基准。之后在同一订阅内保留上一活动源，重试加载旧断点不能覆盖它。同 UUID 改地址只更新基准。`SubscriptionRunner` 让受监控的常驻流停在首个响应，先更新活动源及计数，再在传输异常捕获范围外调用处理器，最后把含首事件的同一生成器交给原消费路径。不得额外读包或重复计量。
-- **确认变化。** 每轮至多首次提交可能换源。`SubscriptionSession` 在有跨源通知时登记一次性提交后处理。`CheckpointTracker` 仅在正式库写入成功并更新已确认位置、来源、耗时及批次后触发，停止尾刷同样适用。已确认次数始终按实际提交计算，不依赖通知是否注册、是否返回或是否采样。SQLite 存储层不调用用户代码。
+- **确认变化。** 每轮至多首次提交可能换源。`CheckpointTracker` 不执行用户代码。登记、跳过、轮转和刷新均在本轮 GTID 订阅首次提交成功时返回 SourceInfo，其余返回 null。提交结果与组是否处理完成分开传递。`SubscriptionMonitor::confirmed()` 与 `streaming()` 分别维护两个比较基准、更新地址、按 UUID 计数并生成事件。Session 在组处理统计及首组重试重置后同步派发。读取快照与断线时不推算或补加次数。已确认次数始终按实际提交计算，不依赖通知是否注册、是否返回或是否采样。SQLite 存储层不调用用户代码。
 - **停止与失败。** 通知同步执行，仍持有订阅锁。ACTIVE 中停止时不交付首组，DURABLE 中停止时不预读下一包。业务回调已请求停止时，成功确认仍会通知。任一通知抛错均传播原异常，不进入传输重试路径。提交后的异常不撤销进度。退出后不保留通知进度。
 
 <a id="reconnect"></a>
@@ -1380,6 +1407,16 @@ flowchart LR
 ```
 
 同一语句共用一个只读来源对象，两个文本相同的语句仍是独立对象。内存估算按语句计一次原文，块目标按行开销和新增来源估算，续块不重复计费。只保存命中行需要的来源。块内 SQL 按序编号，跨块只允许延续上一块末行的来源。XA v7 按序读取时只保留最后一个来源，逐块校验，恢复至文件时沿用原始块。匿名文件额外保存可直接定位来源的偏移，支持冷启动倒序及下标访问，避免全事务字典和逐块回溯。事件集合持有文件，用户保留集合时不提前关闭。SQLite 断点格式为 v11，开发期不迁移旧 XA 载荷。
+
+<a id="block-reuse"></a>
+
+### 事件块历史结构复用
+
+[验收 S405 至 S409](RFC.md#session-cases)。XA 单分支恢复和匿名文件读取共用解码侧的局部缓存，最多保存 8 个结构。块内仍按编号复用。跨块先按编号查找，再严格比较有序列和完整元数据，完全相同才复用不可变 Table。编号复用、同名结构变化及淘汰均允许重建。各次读取不向全局或下一事务发布缓存。保留原有校验、SQL 来源引用、按事件估算和溢出路径，不能用编码长度当作 PHP 内存硬限制。
+
+列级和表级 CHECK 共用约束前缀识别和 CHECK 尾部消费，历史仓库不保存约束表达式。布尔常量按未引用关键字识别，不能保真规范化时通过已有原文标记往返快照。继续先解析再裁剪订阅范围。
+
+**待决**　SQL 视图改名、INSERT SQL 模板缓存、Runtime 目录细分、Buffer 与 RowsQuery 解耦，见 [RFC 支持边界](RFC.md#open)。
 
 ### 事件集合的按块读取
 

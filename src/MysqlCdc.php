@@ -127,8 +127,7 @@ class MysqlCdc
     private function manage(callable $operation): mixed
     {
         $config = clone $this->config;
-        $store = new CheckpointStore($config->getSqlitePath());
-        $lock = $this->acquire($store);
+        [$store, $lock] = $this->acquire($config);
         try {
             return $operation($store, $config, $lock);
         } finally {
@@ -195,15 +194,12 @@ class MysqlCdc
     {
         $callback = $this->onTransaction ?? throw new \LogicException('订阅前必须通过 setOnTransaction() 注册事务回调');
         $config = clone $this->config;
-        $options = new SubscriptionOptions($config, self::serverId($config), $callback,
-            $this->onMissingXa, $this->onDisconnect, $this->onSourceChanged);
-        $store = new CheckpointStore($config->getSqlitePath());
-        $lock = $this->acquire($store);
+        $options = new SubscriptionOptions($callback, $this->onMissingXa, $this->onDisconnect, $this->onSourceChanged);
+        $runner = new SubscriptionRunner($config, self::serverId($config), $options, $mode);
+        [$store, $lock] = $this->acquire($config, $runner);
         try {
-            $this->subscription = new SubscriptionRunner($options, $store, $mode);
-            $this->subscription->run();
+            $runner->run($store);
         } finally {
-            $this->subscription = null;
             $this->release($lock);
         }
     }
@@ -227,8 +223,7 @@ class MysqlCdc
     private function session(StartupMode $mode, Config $config): \Generator
     {
         $serverId = self::serverId($config);
-        $store = new CheckpointStore($config->getSqlitePath());
-        $lock = $this->acquire($store);
+        [$store, $lock] = $this->acquire($config);
         $connection = null;
         try {
             $start = Bootstrap::initialize($config, $store, $mode);
@@ -250,16 +245,20 @@ class MysqlCdc
         }
     }
 
-    private function acquire(CheckpointStore $store): SubscriptionLock
+    /** @return array{CheckpointStore,SubscriptionLock} */
+    private function acquire(Config $config, ?SubscriptionRunner $runner = null): array
     {
         if ($this->running) {
             throw new SubscriptionLockedException('当前实例已在使用中');
         }
-        // 打开锁文件时可能切换协程，须先占用当前实例。
+        // 路径检查和打开锁都可能切换协程。先通过互斥检查，再登记本次停止入口。
         $this->running = true;
+        $this->subscription = $runner;
         try {
-            return new SubscriptionLock($store->path);
+            $store = new CheckpointStore($config->getSqlitePath());
+            return [$store, new SubscriptionLock($store->path)];
         } catch (\Throwable $error) {
+            $this->subscription = null;
             $this->running = false;
             throw $error;
         }
@@ -270,6 +269,7 @@ class MysqlCdc
         try {
             $lock->release();
         } finally {
+            $this->subscription = null;
             $this->running = false;
         }
     }

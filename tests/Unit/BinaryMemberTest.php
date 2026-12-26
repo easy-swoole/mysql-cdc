@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Schema\SnapshotCodec;
@@ -33,9 +34,10 @@ final class BinaryMemberTest extends SubscriptionTestCase
     private function createAndRestart(): void
     {
         $sql = "CREATE TABLE t (e ENUM(X'61',X'E9') CHARACTER SET binary, s SET(X'00',X'FF') CHARACTER SET binary, PRIMARY KEY(s,e)) COLLATE utf8mb4_bin";
-        $this->session->subscribe($this->initial, [$this->query($sql)], $this->store, static function (Transaction $tx): void {
-            self::assertMembers($tx->getEvents()[0]->getSchema());
-        });
+        $this->session->subscribe($this->initial, [$this->query($sql)], $this->store,
+            new SubscriptionOptions(static function (Transaction $tx): void {
+                self::assertMembers($tx->getEvents()[0]->getSchema());
+            }));
         $this->store->close();
         $this->initial = $this->store->load();
         $this->session = new SubscriptionSession();
@@ -62,7 +64,7 @@ final class BinaryMemberTest extends SubscriptionTestCase
         $this->createAndRestart();
         $this->consume([$this->query('XA START ' . self::XA), ...$this->rows($full ? "\xe9" : null),
             $this->query('XA END ' . self::XA),
-            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')]);
+            $this->xaPrepare('a')]);
         $this->store->close();
         self::assertCount(1, $this->store->pendingXa());
         self::assertSame([$this->initial->position, $this->position], $this->writes());
@@ -70,7 +72,8 @@ final class BinaryMemberTest extends SubscriptionTestCase
         $expected = [$this->initial->tables['t'], $this->initial->schemaMetadata['tables']['t']];
         $seen = [];
         (new SubscriptionSession())->subscribe($this->store->load(), [$this->query('XA COMMIT ' . self::XA)],
-            $this->store, function (Transaction $tx) use (&$seen, $expected): void {
+            $this->store,
+            new SubscriptionOptions(function (Transaction $tx) use (&$seen, $expected): void {
                 self::assertTrue($tx->isCommitted());
                 self::assertCount(1, $tx->getEvents());
                 $event = $tx->getEvents()[0];
@@ -81,7 +84,7 @@ final class BinaryMemberTest extends SubscriptionTestCase
                 self::assertSame($expected, SnapshotCodec::encodeTable($event->getSchema()));
                 self::assertCount(1, $this->store->pendingXa());
                 $seen[] = array_map('bin2hex', $event->getAfter());
-            });
+            }));
         self::assertSame([['e' => 'e9', 's' => '002cff']], $seen);
         self::assertSame([], $this->store->pendingXa());
         self::assertSame([$this->initial->position, $prepared, $this->position], $this->writes());
@@ -112,7 +115,7 @@ final class BinaryMemberTest extends SubscriptionTestCase
     {
         $this->session->subscribe($this->initial, [$this->query("CREATE TABLE t (
             e ENUM(X'e9') CHARACTER SET latin1, s SET(X'93fa') CHARACTER SET cp932)")],
-            $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+            $this->store, new SubscriptionOptions(static fn(Transaction $tx) => self::assertTrue($tx->isDdl())));
         $this->initial = $this->store->load();
         $this->session = new SubscriptionSession();
         try {

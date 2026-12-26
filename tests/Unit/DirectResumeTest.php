@@ -251,9 +251,9 @@ final class DirectResumeTest extends ReplicaTestCase
         $sid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:';
         $xid = "X'61',X'',1";
         $saved = [$gtid(100), $this->query("XA START {$xid}"), ...$this->insert('t', 100),
-            $this->query("XA END {$xid}"), $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a'),
+            $this->query("XA END {$xid}"), $this->xaPrepare('a'),
             $gtid(101), $this->query('BEGIN'), ...$this->insert('t', 101), $this->query('COMMIT')];
-        $this->session->subscribe($this->store->load(), $saved, $this->store, null);
+        $this->session->subscribe($this->store->load(), $saved, $this->store);
         $this->store->close();
         $checkpoint = $this->store->load();
         self::assertSame($sid . '101', $checkpoint->lastGtid);

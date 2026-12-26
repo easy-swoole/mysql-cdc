@@ -326,6 +326,43 @@ final class XaTest extends MySqlTestCase
         });
     }
 
+    /** S405。准备时一行一块，重建订阅后只保留一份历史 ENUM 定义。 */
+    public function testPreparedEnumBlocksShareSchemaAfterRestart(): void
+    {
+        $this->runXa(function (): void {
+            $ids = range(1, 512);
+            $members = implode(',', array_map(static fn(int $n) => "'category_{$n}'", $ids));
+            $values = implode(',', array_map(static fn(int $n) => "({$n},'category_{$n}')", $ids));
+            $this->sql->query("ALTER TABLE {$this->table} MODIFY v ENUM({$members})");
+            $this->config->setTransactionBufferBytes(1);
+            $this->cdc->initialize();
+            $this->sql->query("XA START {$this->a}");
+            $insert = "INSERT INTO {$this->table} VALUES {$values}";
+            $this->sql->query($insert);
+            $this->sql->query("XA END {$this->a}");
+            $this->sql->query("XA PREPARE {$this->a}");
+            $this->pending[$this->a] = true;
+            $this->sql->query("INSERT INTO {$this->table} VALUES (513, NULL)");
+            self::assertFalse($this->nextTransaction()->isXa());
+            self::assertSame(512, $this->local()->query('SELECT COUNT(*) FROM cdc_xa_chunk')->fetchColumn());
+
+            $this->config->setTransactionBufferBytes(8 * 1024 * 1024);
+            $this->cdc = new MysqlCdc($this->config);
+            $this->resolve($this->a, true);
+            $events = $this->nextTransaction()->getEvents();
+            self::assertCount(512, $events);
+            self::assertFalse($events->isFileBacked());
+            $schema = $events[0]->getSchema();
+            foreach ($events as $index => $event) {
+                $id = $index + 1;
+                self::assertSame($schema, $event->getSchema());
+                self::assertSame(['id' => $id, 'v' => "category_{$id}"], $event->getAfter());
+                self::assertSame($insert, $event->getSql());
+            }
+            self::assertSame([], $this->savedIds());
+        });
+    }
+
     public function testPreparedMultiStatementRowsKeepSqlTypesAndOrder(): void
     {
         $this->runXa(function (): void {

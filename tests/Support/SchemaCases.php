@@ -28,6 +28,12 @@ final class SchemaCases
             'CREATE TABLE t (a INT,b VARCHAR(16),c INT,KEY ix(a,b(5) DESC,c ASC), KEY fx ((c+1) DESC))',
             'ALTER TABLE t DROP a, RENAME COLUMN b TO code',
         ]];
+        yield '本地/列级检查约束和布尔常量' => [[
+            'CREATE TABLE t (id INT PRIMARY KEY, qty INT CONSTRAINT ck_qty CHECK (qty >= 0) NOT NULL,
+                n INT, `TRUE` INT, g INT AS (n + TRUE) STORED, f INT AS (n + false), ref_n INT AS (`TRUE` + n))',
+            'ALTER TABLE t ADD price INT CONSTRAINT `CHECK` CHECK (price >= 0) NOT ENFORCED AFTER qty,
+                ADD CONSTRAINT ck_id CHECK (id > 0) ENFORCED',
+        ]];
         yield '本地/版本注释和词法边界' => [[
             "CREATE TABLE t (a INT /*!80000 COMMENT 'a;b' */, b INT /*!80023INVISIBLE*/)",
             '/* note */ /*!90000 ALTER TABLE t DROP a */',

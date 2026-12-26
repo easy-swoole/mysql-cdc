@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Tests\Workload;
 
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -43,7 +44,7 @@ final class RowStreamTest extends SubscriptionTestCase
     public function testRowStream(int $transactions, int $parts): void
     {
         $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')],
-            $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+            $this->store, new SubscriptionOptions(static fn(Transaction $tx) => self::assertTrue($tx->isDdl())));
         $start = $this->store->load();
         $strict = $this->measure($start, $transactions, $parts, 1);
         if ($transactions === self::ROWS) {
@@ -67,14 +68,14 @@ final class RowStreamTest extends SubscriptionTestCase
         $begin = hrtime(true);
         $session = new SubscriptionSession(batchSize: $batch, intervalMs: 60000);
         $session->subscribe($start, $this->input($transactions, $parts), $this->store,
-            static function (Transaction $tx) use (&$calls, &$id): void {
+            new SubscriptionOptions(static function (Transaction $tx) use (&$calls, &$id): void {
                 ++$calls;
                 foreach ($tx->getEvents() as $event) {
                     if ($event->getAfter()['id'] !== ++$id) {
                         self::fail("主键顺序错误，预期 {$id}");
                     }
                 }
-            });
+            }));
         $seconds = (hrtime(true) - $begin) / 1e9;
         $peak = memory_get_peak_usage() / 1048576;
         $writes = count($this->writes()) - $before;

@@ -137,30 +137,26 @@ final class SubscriptionMonitor
         $this->status = SubscriptionStatus::RECONNECTING;
         $this->connectingAddress = null;
         $this->activeSource = null;
-        [$this->durableSource, $this->durableSourceChanges] = $this->confirmedSource();
         $this->durable = $this->tracker?->durablePosition() ?? $this->durable;
         $this->checkpointDuration = $this->tracker?->checkpointDuration() ?? $this->checkpointDuration;
         $this->tracker = null;
     }
 
-    /**
-     * 一轮复制只可能确认一个源。采样只读，断线释放跟踪器时才合入累计次数。
-     * @return array{?SourceInfo, int}
-     */
-    private function confirmedSource(): array
+    /** 只在正式断点提交后调用，读取状态和断线都不再推算确认次数。 */
+    public function confirmed(SourceInfo $source): ?SourceChangedEvent
     {
-        $source = $this->tracker?->committedSource();
-        if ($source === null) {
-            return [$this->durableSource, $this->durableSourceChanges];
+        $previous = $this->durableSource;
+        $this->durableSource = $source;
+        if ($previous === null || $previous->serverUuid === $source->serverUuid) {
+            return null;
         }
-        $changed = $this->durableSource !== null && $source->serverUuid !== $this->durableSource->serverUuid;
-        return [$source, $this->durableSourceChanges + (int) $changed];
+        ++$this->durableSourceChanges;
+        return new SourceChangedEvent(SourceChangeType::DURABLE, $previous, $source);
     }
 
     public function snapshot(bool $stopping = false, int $attempts = 0): SubscriptionState
     {
         $durable = $this->tracker?->durablePosition() ?? $this->durable;
-        [$source, $changes] = $this->confirmedSource();
         return new SubscriptionState(
             $stopping ? SubscriptionStatus::STOPPING : $this->status,
             $this->heartbeatTime, $this->eventTime, $this->transactionTime,
@@ -179,9 +175,9 @@ final class SubscriptionMonitor
             spilledTransactions: $this->spilledTransactions,
             connectingAddress: $this->connectingAddress,
             activeSource: $this->activeSource,
-            durableSource: $source,
+            durableSource: $this->durableSource,
             activeSourceChanges: $this->activeSourceChanges,
-            durableSourceChanges: $changes,
+            durableSourceChanges: $this->durableSourceChanges,
         );
     }
 }

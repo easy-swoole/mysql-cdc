@@ -86,8 +86,8 @@ final class ColumnParser
                 }
             } elseif ($s->take('REFERENCES')) {
                 IndexParser::references($s);
-            } elseif ($s->take('CHECK')) {
-                IndexParser::check($s);
+            } elseif ($s->isWord('CHECK', 'CONSTRAINT')) {
+                IndexParser::columnCheck($s);
             } elseif ($s->take('DEFAULT')) {
                 $hasDefault = true;
                 $generatedDefault = self::defaultValue($s);

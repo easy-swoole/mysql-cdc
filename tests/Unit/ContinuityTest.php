@@ -17,6 +17,7 @@ use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Runtime\BinlogScanner;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -45,7 +46,8 @@ final class ContinuityTest extends SubscriptionTestCase
         $event = $this->query('CREATE TABLE cdc_test.t (id INT)');
         self::assertLessThan($start->position, $event->nextPosition);
         try {
-            $this->session->subscribe($start, [$event], $this->store, static fn() => self::fail('不能交付回绕事件'));
+            $this->session->subscribe($start, [$event], $this->store,
+                new SubscriptionOptions(static fn() => self::fail('不能交付回绕事件')));
             self::fail('回绕位置应中止消费');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
@@ -60,7 +62,7 @@ final class ContinuityTest extends SubscriptionTestCase
         $start = new Checkpoint('source', self::DATABASE, self::FILE, $this->position, [], $this->initial->schemaMetadata, 0);
         $this->store->initialize($start, true);
         $rotate = $this->nextEvent(EventType::ROTATE, $body);
-        $this->session->subscribe($start, [$rotate, $this->events[13], $this->events[14]], $this->store, null);
+        $this->session->subscribe($start, [$rotate, $this->events[13], $this->events[14]], $this->store);
         $saved = $this->store->loadPosition();
         self::assertSame(['binlog.000003', 157], [$saved->file, $saved->position]);
     }
@@ -83,7 +85,7 @@ final class ContinuityTest extends SubscriptionTestCase
             $seen[] = [$tx->getEndPosition(), $tx->getEvents()[0]->getType()->name];
         };
         try {
-            $this->session->subscribe($this->initial, $events, $this->store, $accept);
+            $this->session->subscribe($this->initial, $events, $this->store, new SubscriptionOptions($accept));
             self::fail('不能越过物理断档');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
@@ -94,7 +96,8 @@ final class ContinuityTest extends SubscriptionTestCase
         $start = $this->store->load();
         self::assertSame(384, $start->position);
         self::assertArrayHasKey('probe', $start->tables);
-        (new SubscriptionSession())->subscribe($start, array_slice($complete, 4), $this->store, $accept);
+        (new SubscriptionSession())->subscribe($start, array_slice($complete, 4), $this->store,
+            new SubscriptionOptions($accept));
         $recovered = $this->store->load();
         self::assertSame([[384, 'DDL'], [680, 'INSERT'], [895, 'DDL']], $seen);
         self::assertSame(895, $recovered->position);
@@ -103,7 +106,8 @@ final class ContinuityTest extends SubscriptionTestCase
         $this->store->initialize($this->initial, true);
         $expected = $seen;
         $seen = [];
-        (new SubscriptionSession())->subscribe($this->initial, $complete, $this->store, $accept);
+        (new SubscriptionSession())->subscribe($this->initial, $complete, $this->store,
+            new SubscriptionOptions($accept));
         self::assertSame($expected, $seen);
         self::assertSame($recovered->lastGtid, $this->store->load()->lastGtid);
     }
@@ -169,7 +173,7 @@ final class ContinuityTest extends SubscriptionTestCase
         $events[13] = (new EventDecoder(Checksum::CRC32))->decode($body . pack('V', crc32($body)));
         try {
             $this->session->subscribe($this->initial, $events, $this->store,
-                static fn(Transaction $tx) => self::assertNotEmpty($tx->getEvents()));
+                new SubscriptionOptions(static fn(Transaction $tx) => self::assertNotEmpty($tx->getEvents())));
             self::fail('格式描述并非从位置 4 开始');
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
@@ -240,9 +244,10 @@ final class ContinuityTest extends SubscriptionTestCase
         $first = $this->query('CREATE TABLE cdc_test.first_row (id INT)');
         $events = [$this->nextStop(), $this->events[12], $this->events[13], $first];
         try {
-            $this->session->subscribe($this->initial, $events, $this->store, static function (): void {
-                throw new \RuntimeException('拒绝第一笔');
-            });
+            $this->session->subscribe($this->initial, $events, $this->store,
+                new SubscriptionOptions(static function (): void {
+                    throw new \RuntimeException('拒绝第一笔');
+                }));
             self::fail();
         } catch (\RuntimeException $error) {
             self::assertSame('拒绝第一笔', $error->getMessage());
@@ -250,7 +255,8 @@ final class ContinuityTest extends SubscriptionTestCase
         $saved = $this->store->load();
         self::assertSame(126, $saved->position);
         self::assertSame([], $saved->tables);
-        (new SubscriptionSession())->subscribe($saved, [$first], $this->store, static fn() => true);
+        (new SubscriptionSession())->subscribe($saved, [$first], $this->store,
+            new SubscriptionOptions(static fn() => true));
         self::assertArrayHasKey('first_row', $this->store->load()->tables);
     }
 
@@ -287,7 +293,8 @@ final class ContinuityTest extends SubscriptionTestCase
     public function testRestartAfterSetCountsHeaderOnlyOnce(): void
     {
         $accept = static fn(Transaction $tx) => self::assertNotEmpty($tx->getEvents());
-        $this->session->subscribe($this->initial, array_slice($this->events, 0, 15), $this->store, $accept);
+        $this->session->subscribe($this->initial, array_slice($this->events, 0, 15), $this->store,
+            new SubscriptionOptions($accept));
         $start = $this->store->load();
         self::assertSame(157, $start->position);
         $rotate = self::event(EventType::ROTATE, pack('P', 157) . $start->file, 0, 32);

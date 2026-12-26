@@ -59,6 +59,10 @@ final class TransportFailure
             return $phase;
         }
         $type = $cause::class;
+        // TLS 握手错误码来自本机套接字或 TLS 层，不能按 MySQL 服务端错误码分类。
+        if ($type === MySqlException::class && str_starts_with($cause->getMessage(), 'MySQL TLS handshake failed:')) {
+            return $phase === DisconnectPhase::CONNECT && $cause->getCode() === SOCKET_ECONNRESET ? $phase : null;
+        }
         if ($type === MySqlException::class || $type === RuntimeException::class) {
             // 建连容量不足、主动取消查询与会话终止分别处理。
             // 有阶段限制的服务端错误不能再按驱动的通用 I/O 文案匹配。

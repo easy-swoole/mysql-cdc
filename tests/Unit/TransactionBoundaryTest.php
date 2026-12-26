@@ -15,6 +15,7 @@ use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -33,7 +34,7 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
     #[TestWith(['truncated'])]
     public function testAllReadersRejectInvalidOrder(string $case): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t(id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t(id INT)')], $this->store);
         $base = $this->store->load();
         $writes = $this->writes();
         foreach ([false, true] as $payload) {
@@ -64,7 +65,8 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
             $schema = array_map(fn($e) => $decoder->decode($e->raw, DecodeMode::SCHEMA), $events);
             $rows = (new SchemaDecoder($base))->stream($events);
             foreach ([
-                fn() => $this->session->subscribe($base, $events, $this->store, static fn() => self::fail()),
+                fn() => $this->session->subscribe($base, $events, $this->store,
+                    new SubscriptionOptions(static fn() => self::fail())),
                 fn() => $this->session->seek($base, $events, $this->store),
                 fn() => $case === 'truncated' ? iterator_to_array($rows) : $rows->current(),
                 'schema' => fn() => SchemaVerifier::verifySchema($base, [], self::FILE, $this->position, $schema),
@@ -104,9 +106,10 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
                 $this->query('CREATE TABLE t(id INT)')];
             self::assertSame(128, $this->position - $this->initial->position);
             try {
-                $this->session->subscribe($this->initial, $events, $this->store, static function () use (&$calls): void {
-                    ++$calls;
-                });
+                $this->session->subscribe($this->initial, $events, $this->store,
+                    new SubscriptionOptions(static function () use (&$calls): void {
+                        ++$calls;
+                    }));
                 self::assertSame(128, $length);
             } catch (CheckpointException $error) {
                 self::assertSame(CheckpointError::HISTORY_MISMATCH, $error->reason);
@@ -162,7 +165,7 @@ final class TransactionBoundaryTest extends SubscriptionTestCase
 
     public function testRowFragmentAndEarlyStopDoNotRequireATerminalEvent(): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $decoder = new SchemaDecoder($this->store->load());
         $begin = $this->query('BEGIN');
         $fragment = $this->insert('t', 42);

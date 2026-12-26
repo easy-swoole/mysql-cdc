@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -43,9 +44,9 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         ];
         $seen = [];
         $this->session->subscribe($this->initial, $events, $this->store,
-            static function (Transaction $tx) use (&$seen): void {
+            new SubscriptionOptions(static function (Transaction $tx) use (&$seen): void {
                 $seen[] = $tx->getOriginalCommitTimestamp();
-            });
+            }));
         self::assertSame([36_001_000_000, 35_998_000_000], $seen);
         $saved = $this->store->load();
         self::assertSame($this->position, $saved->position);
@@ -137,8 +138,8 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         $xid = "X'61',X'',1";
         $events = [$this->query('CREATE TABLE t (id INT)'), $this->header(200, 100),
             $this->query("XA START {$xid}"), ...$this->insert('t', 7), $this->query("XA END {$xid}"),
-            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
-        $this->session->subscribe($this->initial, $events, $this->store, null);
+            $this->xaPrepare('a')];
+        $this->session->subscribe($this->initial, $events, $this->store);
         $start = $this->store->load();
         $body = "\0" . str_repeat("\xbb", 16) . pack('PCPP', 9, 2, 8, 10)
             . substr(pack('P', (1 << 55) | 400), 0, 7) . substr(pack('P', 300), 0, 7);
@@ -146,7 +147,7 @@ final class TransactionMetadataTest extends SubscriptionTestCase
         $end = $this->query("XA COMMIT {$xid}");
         $seen = [];
         $this->session->subscribe($start, [$header, $end], $this->store,
-            static function (Transaction $tx) use (&$seen) { $seen[] = $tx; });
+            new SubscriptionOptions(static function (Transaction $tx) use (&$seen) { $seen[] = $tx; }));
         self::assertCount(1, $seen);
         $tx = $seen[0];
         self::assertSame($events[1]->data->identifier(), $tx->getPrepareGtid());

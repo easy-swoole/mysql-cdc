@@ -139,7 +139,7 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $this->store->advance(new BinlogPosition(self::FILE, $this->position, 'source'),
             new CheckpointProgress(new BinlogPosition(self::FILE, self::START, 'source'), null));
         $this->store->close();

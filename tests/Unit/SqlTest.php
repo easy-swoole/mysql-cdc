@@ -9,6 +9,7 @@ use EasySwoole\MysqlCdc\Event;
 use EasySwoole\MysqlCdc\EventType;
 use EasySwoole\MysqlCdc\Exception\EventReversalException;
 use EasySwoole\MysqlCdc\Exception\SqlGenerationException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Sql\TablePlan;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -261,10 +262,11 @@ final class SqlTest extends SubscriptionTestCase
         $this->session->subscribe($this->initial, [
             $this->query('CREATE TABLE a (id INT)'), $this->query('CREATE TABLE c (id INT)'),
             $this->query('RENAME TABLE a TO b, c TO d'), $this->query('DROP TABLE b,d'),
-        ], $this->store, static function (Transaction $tx) use (&$operations): void {
-            $operations[] = array_map(static fn($op) => [$op->type, $op->table, $op->newTable],
-                $tx->getEvents()[0]->getDdlOperations());
-        });
+        ], $this->store,
+            new SubscriptionOptions(static function (Transaction $tx) use (&$operations): void {
+                $operations[] = array_map(static fn($op) => [$op->type, $op->table, $op->newTable],
+                    $tx->getEvents()[0]->getDdlOperations());
+            }));
         self::assertSame([[DdlOperationType::RENAME_TABLE, 'a', 'b'], [DdlOperationType::RENAME_TABLE, 'c', 'd']], $operations[2]);
         self::assertSame([[DdlOperationType::DROP_TABLE, 'b', null], [DdlOperationType::DROP_TABLE, 'd', null]], $operations[3]);
     }
@@ -338,9 +340,10 @@ final class SqlTest extends SubscriptionTestCase
     public function testDdlOperations(string $clause, string $type): void
     {
         $events = [$this->query('CREATE TABLE t(a INT)'), $this->query('ALTER TABLE t ' . $clause)];
-        $this->session->subscribe($this->initial, $events, $this->store, static function ($tx) use (&$last): void {
-            $last = $tx;
-        });
+        $this->session->subscribe($this->initial, $events, $this->store,
+            new SubscriptionOptions(static function ($tx) use (&$last): void {
+                $last = $tx;
+            }));
         $event = $last->getEvents()[0];
         self::assertSame($event->getSql(), $event->toSql()->toPlainText());
         $op = $event->getDdlOperations()[0];

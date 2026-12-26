@@ -19,6 +19,7 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
@@ -39,7 +40,7 @@ final class XaChunkTest extends SubscriptionTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $this->base = $this->store->load();
         $this->db = new PDO('sqlite:' . $this->store->path);
     }
@@ -48,7 +49,7 @@ final class XaChunkTest extends SubscriptionTestCase
     {
         return [$this->query('XA START ' . self::XID), ...$this->insert('t', 1),
             ...$this->insert('t', 2), ...$this->insert('t', 3),
-            $this->query('XA END ' . self::XID), $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')];
+            $this->query('XA END ' . self::XID), $this->xaPrepare('a')];
     }
 
     public function testSpillAndDeliveryAreCountedPerPhysicalGroup(): void
@@ -59,14 +60,14 @@ final class XaChunkTest extends SubscriptionTestCase
             $this->query('XA COMMIT ' . self::XID)];
         $ref = null;
         $session->subscribe($this->base, $input, $this->store,
-            static function (Transaction $tx) use ($monitor, &$ref): void {
+            new SubscriptionOptions(static function (Transaction $tx) use ($monitor, &$ref): void {
                 $state = $monitor->snapshot();
                 self::assertSame(1, $state->getProcessedTransactions());
                 self::assertSame(1, $state->getSpilledTransactions());
                 self::assertSame(0, $state->getDeliveredTransactions());
                 self::assertTrue($tx->isRolledBack());
                 $ref = \WeakReference::create($tx->getEvents());
-            }, static fn() => true);
+            }, static fn() => true));
         self::assertInstanceOf(\WeakReference::class, $ref);
         self::assertNull($ref->get());
         $state = $monitor->snapshot();
@@ -79,7 +80,7 @@ final class XaChunkTest extends SubscriptionTestCase
     private function save(): Checkpoint
     {
         (new SubscriptionSession(buffer: new BufferOptions(1)))->subscribe($this->base, $this->prepare(),
-            $this->store, static fn() => self::fail('准备段不能交付'));
+            $this->store, new SubscriptionOptions(static fn() => self::fail('准备段不能交付')));
         $this->store->close();
         self::assertSame(3, $this->blocks());
         return $this->store->load();
@@ -94,9 +95,9 @@ final class XaChunkTest extends SubscriptionTestCase
             array_push($batch, ...$this->insert('t', $id));
         }
         $batch[] = $this->query("XA END X'62',X'',1");
-        $batch[] = $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'b');
+        $batch[] = $this->xaPrepare('b');
         (new SubscriptionSession(buffer: new BufferOptions(1)))->subscribe($this->base,
-            [...$batch, ...$this->prepare(), $this->query("XA COMMIT X'62',X'',1")], $this->store, null);
+            [...$batch, ...$this->prepare(), $this->query("XA COMMIT X'62',X'',1")], $this->store);
         $this->store->close();
         $before = $cdc->getCheckpoint();
         $xa = $cdc->getPendingXaTransactions();
@@ -118,9 +119,9 @@ final class XaChunkTest extends SubscriptionTestCase
             self::assertSame($xa, $cdc->getPendingXaTransactions());
             self::assertSame(3, $this->blocks());
             $this->session->subscribe($before, [$this->query('XA COMMIT ' . self::XID)], $this->store,
-                static function (Transaction $tx) use (&$count): void {
+                new SubscriptionOptions(static function (Transaction $tx) use (&$count): void {
                     $count = count($tx->getEvents());
-                });
+                }));
             self::assertSame(3, $count);
             self::assertSame([], $cdc->getPendingXaTransactions());
             $cdc->clear();
@@ -159,6 +160,50 @@ final class XaChunkTest extends SubscriptionTestCase
         return $this->db->query('SELECT COUNT(*) FROM cdc_xa_chunk')->fetchColumn();
     }
 
+    /** S405。准备时每行一块，重启后提高预算，同一历史结构只保留一个对象。 */
+    #[TestWith([['a']])]
+    #[TestWith([['a', 'b']])]
+    public function testRestoreSharesEnumSchemasAcrossSingleRowChunks(array $names): void
+    {
+        $input = [];
+        foreach ($names as $name) {
+            $members = implode(',', array_map(static fn(int $i) => "'{$name}{$i}'", range(1, 512)));
+            $input[] = $this->query("CREATE TABLE {$name} (id INT PRIMARY KEY, kind ENUM({$members}) NOT NULL)");
+        }
+        $input[] = $this->query('XA START ' . self::XID);
+        for ($i = 0; $i < 512; ++$i) {
+            $name = $names[$i % count($names)];
+            // INT 和双字节 ENUM，序号跨过 255。
+            $map = pack('Vvv', 1, 0, 1) . "\4test\0\1{$name}\0\2\3\xfe\2\xf7\2\0";
+            $input[] = $this->nextEvent(EventType::TABLE_MAP, $map);
+            $input[] = $this->nextEvent(EventType::WRITE_ROWS, pack('VvvvCCCVv', 1, 0, 1, 2, 2, 3, 0, $i, $i + 1));
+        }
+        $input[] = $this->query('XA END ' . self::XID);
+        $input[] = $this->xaPrepare('a');
+        (new SubscriptionSession(buffer: new BufferOptions(1)))->subscribe($this->base, $input, $this->store);
+        $this->store->close();
+        self::assertSame(512, $this->blocks());
+
+        $rows = null;
+        $this->session->subscribe($this->store->load(), [$this->query('XA COMMIT ' . self::XID)], $this->store,
+            new SubscriptionOptions(static function (Transaction $tx) use (&$rows): void {
+                $rows = $tx->getEvents();
+            }));
+        self::assertCount(512, $rows);
+        self::assertFalse($rows->isFileBacked());
+        $tables = [];
+        foreach ($rows as $i => $event) {
+            $name = $names[$i % count($names)];
+            self::assertSame($name, $event->getTable());
+            self::assertSame(['id' => $i, 'kind' => $name . ($i + 1)], $event->getAfter());
+            $tables[$name] ??= $event->getSchema();
+            self::assertSame($tables[$name], $event->getSchema());
+        }
+        foreach ($tables as $name => $table) {
+            self::assertSame($name . '512', $table->columns()[1]->columnType->members[511]);
+        }
+    }
+
     #[TestWith(['COMMIT', 1])]
     #[TestWith(['ROLLBACK', 1])]
     #[TestWith(['COMMIT', 512])] // 首块留在内存，第二块触发落盘。
@@ -173,10 +218,10 @@ final class XaChunkTest extends SubscriptionTestCase
         $seen = [];
         (new SubscriptionSession(buffer: new BufferOptions($bytes)))->subscribe($start,
             [$this->query('XA ' . $decision . ' ' . self::XID)], $this->store,
-            function (Transaction $tx) use (&$seen): void {
+            new SubscriptionOptions(function (Transaction $tx) use (&$seen): void {
                 self::assertSame(3, $this->blocks());
                 $seen[] = $tx;
-            });
+            }));
         self::assertSame(0, $this->blocks());
         self::assertSame([], $this->store->pendingXa());
         self::assertCount(1, $seen);
@@ -185,7 +230,8 @@ final class XaChunkTest extends SubscriptionTestCase
         self::assertCount(3, $actual);
         if ($bytes === 512) {
             // 首块从内存写出时重新分配表对象编号，核对还原的完整事件。
-            self::assertEquals(EventCodec::decode(array_shift($original)), EventCodec::decode(array_shift($actual)));
+            $decoder = new EventCodec();
+            self::assertEquals($decoder->decode(array_shift($original)), $decoder->decode(array_shift($actual)));
         }
         self::assertSame($original, $actual);
         $ids = [];
@@ -207,8 +253,8 @@ final class XaChunkTest extends SubscriptionTestCase
         $count = $this->blocks();
         try {
             (new SubscriptionSession(buffer: new BufferOptions(1)))->subscribe($start,
-                [$this->query('XA COMMIT ' . self::XID)], $this->store, static fn() => self::fail('损坏不能交付'),
-                static fn() => self::fail('损坏不能跳过'));
+                [$this->query('XA COMMIT ' . self::XID)], $this->store,
+                new SubscriptionOptions(static fn() => self::fail('损坏不能交付'), static fn() => self::fail('损坏不能跳过')));
             self::fail();
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::INVALID_XA, $error->reason);
@@ -286,7 +332,7 @@ final class XaChunkTest extends SubscriptionTestCase
             if ($seek) {
                 $session->seek($this->base, [$end], $store, $reject);
             } else {
-                $session->subscribe($this->base, [$end], $store, $reject, $reject);
+                $session->subscribe($this->base, [$end], $store, new SubscriptionOptions($reject, $reject));
             }
             self::fail('严格模式必须中止');
         } catch (CheckpointException $error) {
@@ -307,10 +353,11 @@ final class XaChunkTest extends SubscriptionTestCase
         self::assertSame(3, $this->blocks());
         if (!$broken) {
             (new SubscriptionSession(allowPartialRowImages: true, buffer: new BufferOptions(1)))
-                ->subscribe($this->base, [$end], $this->store, static function (Transaction $tx): void {
+                ->subscribe($this->base, [$end], $this->store,
+                new SubscriptionOptions(static function (Transaction $tx): void {
                     self::assertSame([], $tx->getEvents()[0]->getAfter());
                     self::assertSame(['id' => 3], $tx->getEvents()[2]->getAfter());
-                });
+                }));
             self::assertSame(0, $this->blocks());
         }
     }
@@ -322,7 +369,7 @@ final class XaChunkTest extends SubscriptionTestCase
         $this->db->exec("CREATE TRIGGER abort_block BEFORE INSERT ON cdc_xa_chunk WHEN NEW.sequence=1
             BEGIN SELECT RAISE(ABORT, 'no space'); END");
         try {
-            $session->subscribe($this->base, $input, $this->store, null);
+            $session->subscribe($this->base, $input, $this->store);
             self::fail();
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
@@ -331,12 +378,12 @@ final class XaChunkTest extends SubscriptionTestCase
         self::assertSame([], $this->store->pendingXa());
         self::assertEquals($this->base, $this->store->load());
         $this->db->exec('DROP TRIGGER abort_block');
-        $session->subscribe($this->base, $input, $this->store, null);
+        $session->subscribe($this->base, $input, $this->store);
         $start = $this->store->load();
         $this->db->exec("CREATE TRIGGER abort_confirm BEFORE UPDATE ON cdc_checkpoint
             BEGIN SELECT RAISE(ABORT, 'no space'); END");
         try {
-            $session->subscribe($start, [$this->query('XA COMMIT ' . self::XID)], $this->store, null);
+            $session->subscribe($start, [$this->query('XA COMMIT ' . self::XID)], $this->store);
             self::fail();
         } catch (CheckpointException $error) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
@@ -367,14 +414,14 @@ final class XaChunkTest extends SubscriptionTestCase
         $session = new SubscriptionSession(monitor: $monitor);
         $missing = [];
         $input = [$this->query('XA START ' . self::XID), $this->query('XA END ' . self::XID),
-            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a'),
+            $this->xaPrepare('a'),
             $this->query("XA COMMIT X'62',X'',1"), $this->query('XA ROLLBACK ' . self::XID)];
-        $session->subscribe($this->base, $input, $this->store, static fn() => self::fail('零行不交付'),
-            function (Transaction $tx) use (&$missing): bool {
+        $session->subscribe($this->base, $input, $this->store,
+            new SubscriptionOptions(static fn() => self::fail('零行不交付'), function (Transaction $tx) use (&$missing): bool {
                 $missing[] = $tx->getXaId();
                 self::assertSame(self::XID, $this->store->pendingXa()[0]['xid']);
                 return true;
-            });
+            }));
         self::assertSame(["X'62',X'',1"], $missing);
         self::assertSame([], $this->store->pendingXa());
         self::assertSame($this->position, $this->store->load()->position);

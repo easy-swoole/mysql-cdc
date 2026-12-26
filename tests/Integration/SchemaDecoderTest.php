@@ -62,6 +62,48 @@ final class SchemaDecoderTest extends MySqlTestCase
         });
     }
 
+    /** S408、S409。建表和改表后停在 DDL 位点，重开 SQLite 验证第一行及可写列。 */
+    public function testResumeWithNamedColumnChecksAndBooleanExpressions(): void
+    {
+        $this->runInCoroutine(function (): void {
+            $sql = new Connection($this->config);
+            $sql->connect();
+            $name = 'checks_' . bin2hex(random_bytes(5));
+            try {
+                $cdc = new MysqlCdc($this->config);
+                $cdc->initialize();
+                $sql->query("CREATE TABLE {$name} (id INT PRIMARY KEY, n INT, `TRUE` INT,
+                    g INT AS (n + TRUE) STORED, f INT AS (n + FALSE) STORED,
+                    ref_n INT AS (`TRUE` + n) STORED, flag INT AS (IF(n > 0, TRUE, FALSE)) STORED)");
+                $sql->query("ALTER TABLE {$name} ADD qty INT CONSTRAINT ck_{$name} CHECK (qty >= 0) NOT ENFORCED AFTER id");
+                $sql->query("INSERT INTO {$name} (id, qty, n, `TRUE`) VALUES (1, -3, 4, 9)");
+                $ddl = 0;
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$ddl): void {
+                    self::assertTrue($tx->isDdl());
+                    if (++$ddl === 2) {
+                        $cdc->stop();
+                    }
+                })->subscribe(StartupMode::RESUME);
+
+                $resumed = new MysqlCdc($this->config);
+                $resumed->setOnTransaction(static function (Transaction $tx) use ($resumed): void {
+                    $event = $tx->getEvents()[0];
+                    self::assertSame(['id'], $event->getPrimaryKey());
+                    self::assertSame(['id' => 1, 'qty' => -3, 'n' => 4, 'TRUE' => 9,
+                        'g' => 5, 'f' => 4, 'ref_n' => 13, 'flag' => 1], $event->getAfter());
+                    self::assertSame([1, -3, 4, 9], $event->toSql()->parameters);
+                    $flag = $event->getSchema()->columns()[7]->attributes;
+                    self::assertFalse($flag->expressionNormalized);
+                    self::assertSame('IF(n > 0, TRUE, FALSE)', $flag->expression);
+                    $resumed->stop();
+                })->subscribe(StartupMode::RESUME);
+            } finally {
+                $sql->query("DROP TABLE IF EXISTS {$name}");
+                $sql->close();
+            }
+        });
+    }
+
     public function testResumeReplaysHistoricalNamesAcrossAlterRotateAndRecreate(): void
     {
         $this->runInCoroutine(function (): void {

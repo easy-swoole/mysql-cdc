@@ -11,13 +11,19 @@ use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
 use EasySwoole\MysqlCdc\Binlog\Payload\ZstdFrame;
 use EasySwoole\MysqlCdc\Binlog\SchemaDecoder;
+use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\TransactionLimitException;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
+use EasySwoole\MysqlCdc\Runtime\StreamStart;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\TransactionLimits;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -38,6 +44,54 @@ final class TransactionPayloadTest extends SubscriptionTestCase
     private function plain(): string
     {
         return $this->query('BEGIN')->raw . self::event(EventType::XID, pack('P', 1), 0)->raw;
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testStopDuringInnerFlushDoesNotAdvancePayload(bool $stop): void
+    {
+        $name = 'orders_2026_12_31';
+        $this->session->subscribe($this->initial, [$this->query("CREATE TABLE {$name} (id INT)")], $this->store);
+        $schema = $this->store->load();
+        $old = new Checkpoint('a', self::DATABASE, self::FILE, $this->position, $schema->tables,
+            $schema->schemaMetadata, 0, gtidSet: '', sourceAddress: ['host' => 'a', 'port' => 3306]);
+        $start = new StreamStart($this->store->initialize($old, true), 'b', ['host' => 'b', 'port' => 3306]);
+        $snapshot = $start->snapshot->withPosition(new BinlogPosition(self::FILE, $this->position, 'b'), $start->address);
+        $monitor = new SubscriptionMonitor();
+        $monitor->restored($old);
+        $monitor->streaming(new SourceInfo('b', 3306, 'b'));
+        $session = SubscriptionSession::fromConfig(new Config([
+            'checkpointBatchSize' => 10, 'checkpointInterval' => 30, 'maxInnerEventBytes' => 45,
+        ]), $monitor, fn() => $this->stopping);
+        $first = [$this->nextEvent(EventType::GTID, "\0" . str_repeat("\xaa", 16) . pack('P', 6)),
+            $this->query('BEGIN'), ...$this->insert($name, 1), $this->query('COMMIT')];
+        $end = $this->position;
+        $body = $this->query('BEGIN')->raw;
+        [$map, $row] = $this->insert($name, 2);
+        $this->position = $end;
+        [$head, $payload] = $this->group($body . $map->raw . $row->raw . self::event(EventType::XID, pack('P', 1), 0)->raw);
+        $stream = (static function () use ($first, $head, $payload) {
+            yield from $first;
+            yield $head;
+            usleep(50000);
+            yield $payload;
+        })();
+        $notifications = 0;
+        try {
+            $session->subscribe($snapshot, $stream, $this->store,
+                new SubscriptionOptions(static fn() => null, onSourceChanged: function () use ($stop, &$notifications): void {
+                    ++$notifications;
+                    $this->stopping = $stop;
+                }),
+                start: $start);
+            self::assertTrue($stop);
+        } catch (TransactionLimitException $error) {
+            self::assertFalse($stop);
+            self::assertSame(56, $error->actual);
+        }
+        self::assertSame(1, $notifications);
+        self::assertSame($end, $this->store->load()->position);
+        self::assertSame('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:6', $this->store->load()->gtidSet);
     }
 
     public function testSchemaWindowRejectsEmptyInnerXid(): void
@@ -141,7 +195,7 @@ final class TransactionPayloadTest extends SubscriptionTestCase
             })();
             $session = SubscriptionSession::fromConfig($config);
             try {
-                $session->{$entry}($this->initial, $stream, $this->store, null);
+                $session->{$entry}($this->initial, $stream, $this->store);
                 self::fail('声明超限应停止组装');
             } catch (TransactionLimitException $error) {
                 self::assertTrue($error->declared);
@@ -321,7 +375,7 @@ final class TransactionPayloadTest extends SubscriptionTestCase
                 $this->initial->position, $events, $limits),
         ];
         $runs[] = fn() => SubscriptionSession::fromConfig($config)->subscribe(
-            $this->initial, $events, $this->store, static fn() => self::fail());
+            $this->initial, $events, $this->store, new SubscriptionOptions(static fn() => self::fail()));
         $runs[] = fn() => SubscriptionSession::fromConfig($config)->seek($this->initial, $events, $this->store);
         foreach ($runs as $run) {
             try {

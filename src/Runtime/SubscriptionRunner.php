@@ -25,11 +25,12 @@ final class SubscriptionRunner
     private readonly TransportFailure $transport;
     private readonly SubscriptionRetry $retry;
     private readonly SubscriptionSources $sources;
-    private SubscriptionSession $session;
+    private bool $stopping = false;
 
     public function __construct(
+        private readonly Config $config,
+        private readonly int $serverId,
         private readonly SubscriptionOptions $options,
-        private readonly CheckpointStore $store,
         private StartupMode $mode,
     ) {
         $this->monitor = new SubscriptionMonitor();
@@ -40,27 +41,27 @@ final class SubscriptionRunner
 
     public function stop(): void
     {
-        $this->session->stop();
+        $this->stopping = true;
     }
 
     public function state(): SubscriptionState
     {
-        return $this->monitor->snapshot($this->session->isStopping(), $this->retry->attempts());
+        return $this->monitor->snapshot($this->stopping, $this->retry->attempts());
     }
 
-    public function run(): void
+    public function run(CheckpointStore $store): void
     {
-        while (true) {
-            $this->session = SubscriptionSession::fromConfig($this->options->config, $this->monitor);
+        $stopping = fn(): bool => $this->stopping;
+        while (!$this->stopping) {
             try {
                 try {
-                    $this->attempt();
+                    $this->attempt($store, $stopping);
                 } finally {
-                    $this->store->close();
+                    $store->close();
                 }
                 return;
             } catch (Throwable $error) {
-                $action = $this->retry->decide($error, $this->session->isStopping(...), $this->options->onDisconnect);
+                $action = $this->retry->decide($error, $stopping, $this->options->onDisconnect);
                 if ($action === null) {
                     return;
                 }
@@ -84,17 +85,17 @@ final class SubscriptionRunner
         $this->monitor->restored($checkpoint);
     }
 
-    private function select(Config $config): ?StreamStart
+    private function select(Config $config, CheckpointStore $store): ?StreamStart
     {
-        $snapshot = Bootstrap::load($config, $this->store, $this->mode);
+        $snapshot = Bootstrap::load($config, $store, $this->mode);
         if ($snapshot) {
             $this->checkpointSeen($snapshot->checkpoint);
         }
-        while (!$this->session->isStopping()) {
+        while (!$this->stopping) {
             $this->sources->select($config, $snapshot?->checkpoint);
             $this->monitor->attempting($this->sources->address());
             try {
-                $start = Bootstrap::open($config, $this->store, $snapshot, allowSwitch: true, transport: $this->transport);
+                $start = Bootstrap::open($config, $store, $snapshot, allowSwitch: true, transport: $this->transport);
                 if (!$snapshot) {
                     $this->checkpointSeen($start->snapshot->checkpoint);
                 }
@@ -103,7 +104,7 @@ final class SubscriptionRunner
                 if ($error->reason !== CheckpointError::GTID_MISSING) {
                     throw $error;
                 }
-                if ($this->session->isStopping()) {
+                if ($this->stopping) {
                     return null;
                 }
                 if (!$this->sources->next(true)) {
@@ -114,26 +115,26 @@ final class SubscriptionRunner
         return null;
     }
 
-    private function attempt(): void
+    private function attempt(CheckpointStore $store, \Closure $stopping): void
     {
-        $config = clone $this->options->config;
+        $config = clone $this->config;
         try {
-            $start = $this->select($config);
+            $start = $this->select($config, $store);
         } catch (Throwable $error) {
             $this->retry->failed($error);
         }
-        if ($start === null || $this->session->isStopping()) {
+        if ($start === null || $this->stopping) {
             return;
         }
-        $history = $this->session->history;
+        $session = SubscriptionSession::fromConfig($config, $this->monitor, $stopping);
+        $history = $session->history;
         $history->rememberFiles($start->files);
         $config->setDatabase('');
-        $stopping = $this->session->isStopping(...);
         $connection = new ReplicationConnection($config, transport: $this->transport, stopping: $stopping);
         try {
             $snapshot = $start->snapshot;
             $durable = $snapshot->checkpoint;
-            $id = $this->options->serverId;
+            $id = $this->serverId;
             $heartbeat = $config->subscriptionHeartbeat();
             $covered = $start->changesSource() ? $snapshot->gtidSet() : null;
             $stream = $covered === null
@@ -146,12 +147,9 @@ final class SubscriptionRunner
                 return;
             }
             $change = $this->monitor->streaming(SourceInfo::fromAddress($start->address, $start->sourceUuid));
-            $notify = $this->options->onSourceChanged;
-            if ($change !== null && $notify !== null) {
-                $notify($change);
-                if ($stopping()) {
-                    return;
-                }
+            $this->options->notify($change);
+            if ($stopping()) {
+                return;
             }
 
             $onFirstGroup = null;
@@ -165,8 +163,7 @@ final class SubscriptionRunner
                 $onFirstGroup = $this->retry->progress(...);
                 $snapshot = $snapshot->withPosition($position, $start->address);
             }
-            $this->session->subscribe($snapshot, $events, $this->store, $this->options->onTransaction,
-                $this->options->onMissingXa, $start, $onFirstGroup, $notify);
+            $session->subscribe($snapshot, $events, $store, $this->options, $start, $onFirstGroup);
         } finally {
             $connection->close();
         }

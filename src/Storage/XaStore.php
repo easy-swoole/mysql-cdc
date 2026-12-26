@@ -139,6 +139,7 @@ final class XaStore
         $sequence = $count = 0;
         $partial = null;
         $sourceSql = null;
+        $decoder = new EventCodec();
         while ($row = $read->fetch(PDO::FETCH_ASSOC)) {
             if ($row['sequence'] !== $sequence++ || $sequence > $info['chunk_count']) {
                 throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块序号不连续：{$xid}");
@@ -146,7 +147,7 @@ final class XaStore
             $bytes += strlen($row['payload']);
             hash_update($hash, $row['payload']);
             try {
-                $decoded = EventCodec::decode($row['payload'], previous: $sourceSql);
+                $decoded = $decoder->decode($row['payload'], previous: $sourceSql);
                 $sourceSql = $decoded[array_key_last($decoded)]->source();
             } catch (\Throwable $error) {
                 throw new CheckpointException(CheckpointError::INVALID_XA, "XA 事件块解码失败：{$xid}", $error);

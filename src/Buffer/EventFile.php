@@ -28,6 +28,7 @@ final class EventFile
 
     /** @var list<Event> 下标访问只保留一个块，迭代器有各自的局部位置。 */
     private array $cached = [];
+    private ?EventCodec $indexDecoder = null;
     private int $first = 0;
     private int $start = 0;
     private int $end = 0;
@@ -134,7 +135,7 @@ final class EventFile
     }
 
     /** @return list<Event> */
-    private function decode(int $start, int $origin, string $block): array
+    private function decode(EventCodec $decoder, int $start, int $origin, string $block): array
     {
         try {
             $previous = null;
@@ -147,7 +148,7 @@ final class EventFile
                 }
                 $previous = $this->cachedSource;
             }
-            $events = EventCodec::decode($block, $this->ddl, $previous);
+            $events = $decoder->decode($block, $this->ddl, $previous);
             $last = $events[array_key_last($events)]->source();
             if ($last !== null && $last !== $previous) {
                 $this->cachedOrigin = $start;
@@ -178,8 +179,9 @@ final class EventFile
             $position = $reverse ? $this->length : $this->end;
         }
 
+        $decoder = $this->indexDecoder ??= new EventCodec();
         foreach ($this->blocks($reverse, $position) as $start => [$origin, $block]) {
-            $events = $this->decode($start, $origin, $block);
+            $events = $this->decode($decoder, $start, $origin, $block);
             $first = $reverse ? $cursor - count($events) : $cursor;
             if (isset($events[$index - $first])) {
                 $this->first = $first;
@@ -196,8 +198,9 @@ final class EventFile
 
     public function events(bool $reverse): Generator
     {
+        $decoder = new EventCodec();
         foreach ($this->blocks($reverse) as $start => [$origin, $block]) {
-            $events = $this->decode($start, $origin, $block);
+            $events = $this->decode($decoder, $start, $origin, $block);
             if ($reverse) {
                 for ($i = count($events) - 1; $i >= 0; --$i) {
                     yield $events[$i];

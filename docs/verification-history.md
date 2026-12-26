@@ -6,7 +6,7 @@
 
 | 查找方向 | 记录 |
 |---|---|
-| 当前格式的历次回归 | [订阅源状态](#source-state-results) · [管理选址与断线地址](#source-address-results) · [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
+| 当前格式的历次回归 | [换源通知](#source-notification-results) · [订阅源状态](#source-state-results) · [管理选址与断线地址](#source-address-results) · [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
 | 旧索引方案 | [v10 与 GIPK](#key-part-results) · [分权](#index-lifecycle-results) · [压缩表](#compressed-probe-results) · [临时表](#index-probe-results) |
 | 字段、DDL 和事务边界 | [成员和结构](#member-results) · [异常与确认](#contract-results) · [展开限制](#boundary-results) · [默认值](#ddl-default-results) |
 | 消费与观测 | [换源与载荷](#handoff-results) · [命名](#interface-results) · [生命周期](#lifecycle-results) · [扩展事件](#extended-results) · [运行指标](#metrics-results) |
@@ -17,6 +17,24 @@
 ## v11 断点与 v7 XA 载荷
 
 `acc59ad` 之后的主键方案只保存真实主键。v10 断点和 v6 待决 XA 载荷不兼容，旧索引探测、逐表并发采集和自动唯一键定位均已退出当前验收。当前范围见 [历史结构与主键](../RFC.md#schema-contract)和[显式定位列](../RFC.md#locator)。
+
+<a id="source-notification-results"></a>
+
+### 换源通知与分类计数 · S386 至 S395
+
+基于 `aaa77be` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。每版使用独立的 Docker GTID 主备，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建独立容器。
+
+| 环境与套件 | 测试数 | 断言数 |
+|---|---:|---:|
+| MySQL 8.0.46 unit、integration、compatibility | 4,932 | 70,926 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,932 | 70,929 |
+| Docker 恢复，两版合计 | 4 | 354 |
+
+合计 **9,868 次测试执行，142,209 次断言**，全部通过，无跳过。两版重复执行相同用例，合计数不能作为独立场景数。另以 TLS `verify_ca` 运行主备专项，两版各通过 2 项、249 次断言，未重复计入表中。
+
+- S386 至 S388。[主备实测](../tests/Integration/GtidFailoverTest.php)验证首次建点和同源恢复无通知，B 空闲时仅收到 ACTIVE。重新从 A 的断点订阅后依次观察到 ACTIVE、XA 终态、DURABLE、DDL、普通行，通知返回 false 不影响交付。[文件模式重连](../tests/Docker/RecoveryTest.php)两项计数都为 0。
+- S389 至 S391、S394、S395。[回环协议测试](../tests/Unit/SubscriptionRunnerTest.php)在同一地址依次连接 B、B、C，回调依次记录 ACTIVE A → B、ACTIVE B → C、DURABLE A → C。运行中清除注册不影响本次重连。[构造流](../tests/Unit/GtidRecoveryTest.php)另测地址别名、VIP、更换后回到 A、连续换源和未注册时的计数。
+- S392、S393。真实主备批量阈值 2，在第 6 行请求停止，尾刷后的 DURABLE 回调内读取新断点并抛出超时异常，重启只交付第 7 行。回环连接分别验证两种通知中的异常及停止。SQLite 触发器拒绝首次提交时没有 DURABLE 通知，XA 准备和空组到期均能触发通知。
 
 <a id="source-state-results"></a>
 

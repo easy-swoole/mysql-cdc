@@ -68,10 +68,14 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
         return $old;
     }
 
-    private function candidateGroup(int $position = 900, int $gno = 2): array
+    private function candidateGroup(int $position = 900, int $gno = 2, ?int $commitUs = null): array
     {
         $this->position = $position;
-        return [$this->nextEvent(EventType::GTID, "\0" . str_repeat("\xaa", 16) . pack('P', $gno)),
+        $gtid = "\0" . str_repeat("\xaa", 16) . pack('P', $gno);
+        if ($commitUs !== null) {
+            $gtid .= pack('CPP', 2, 0, $gno) . substr(pack('P', $commitUs), 0, 7);
+        }
+        return [$this->nextEvent(EventType::GTID, $gtid),
             $this->query('BEGIN'), ...$this->insert('t', 40 + $gno), $this->query('COMMIT')];
     }
 
@@ -181,6 +185,74 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
             self::assertSame($delivered ? 1 : 2, $faults[1]->getAttempts());
             self::assertSame($delivered ? [42] : [], $rows);
             self::assertEquals($old, $cdc->getCheckpoint());
+        });
+    }
+
+    /** S401、S402。第二笔回调尚未返回时检查首组进度。批量模式下让 B 断线，再从 A 的集合重放。 */
+    #[TestWith([1])]
+    #[TestWith([100])]
+    public function testFirstGroupProgressAndConfirmation(int $batch): void
+    {
+        $old = $this->checkpointAtA();
+        $commitUs = 1_700_000_000_123_456;
+        $first = $this->candidateGroup(commitUs: $commitUs);
+        $end = $this->position;
+        $script = self::candidateStream($old, 'b', [...$first, ...$this->candidateGroup($end, 3)]);
+        if ($batch > 1) {
+            array_push($script, ...self::candidateStream($old, 'b', $first));
+        }
+        $this->withSource($script, function (Config $config) use ($old, $batch, $commitUs, $end): void {
+            $config->setStandby([$config->address()]);
+            $config->setPort(1);
+            $config->setGtidMode(true);
+            $config->setCheckpointBatchSize($batch);
+            $config->setCheckpointInterval(60000);
+            $cdc = new MysqlCdc($config);
+            $durable = null;
+            $rows = $states = [];
+            $cdc->setOnDisconnect(static function (DisconnectEvent $event) use ($cdc, $old): ReconnectAction {
+                self::assertSame(1, $event->getAttempts());
+                self::assertEquals($old, $cdc->getCheckpoint());
+                if ($event->getPhase() === DisconnectPhase::CONNECT) {
+                    return ReconnectAction::NEXT;
+                }
+                self::assertInstanceOf(ReplicationEndedException::class, $event->getException());
+                self::assertSame(1, $cdc->getState()->getReconnectCount());
+                return ReconnectAction::RETRY;
+            })->setOnSourceChanged(static function (SourceChangedEvent $event) use ($cdc, &$durable): void {
+                if ($event->getType() === SourceChangeType::DURABLE) {
+                    self::assertNull($durable);
+                    $durable = $cdc->getState();
+                }
+            })->setOnTransaction(static function (Transaction $tx) use ($cdc, $batch, &$rows, &$states): void {
+                $rows[] = $tx->getEvents()[0]->getAfter()['id'];
+                $states[] = $cdc->getState();
+                if (count($rows) === ($batch === 1 ? 2 : 3)) {
+                    $cdc->stop();
+                }
+            })->subscribe();
+            self::assertSame($batch === 1 ? [42, 43] : [42, 43, 42], $rows);
+            self::assertSame(self::SID . ($batch === 1 ? ':1-3' : ':1-2'), $cdc->getCheckpoint()->gtidSet);
+            self::assertSame(1, $states[0]->getReconnectAttempts());
+            self::assertNotNull($durable);
+            // 逐笔确认时，通知入口与下一笔回调看到同一次采样，不依赖休眠或时钟精度。
+            if ($batch === 1) {
+                self::assertSame($durable->getLastTransactionLag(), $states[1]->getLastTransactionLag());
+            }
+            $state = $batch === 1 ? $durable : $states[1];
+            self::assertSame(1, $state->getProcessedTransactions());
+            self::assertSame(1, $state->getDeliveredTransactions());
+            self::assertSame(1, $state->getDeliveredRows());
+            self::assertSame(0, $state->getReconnectAttempts());
+            self::assertSame($commitUs, $state->getLastCommitTimestamp());
+            self::assertNotNull($state->getLastTransactionLag());
+            self::assertSame($batch === 1 ? 0 : 1, $state->getPendingTransactionCount());
+            self::assertSame($end, $state->getProcessedPosition()->position);
+            self::assertSame($batch === 1 ? $end : $old->position, $state->getDurablePosition()->position);
+            self::assertSame('b', $state->getActiveSource()->serverUuid);
+            self::assertSame($batch === 1 ? 'b' : 'a', $state->getDurableSource()->serverUuid);
+            self::assertSame(1, $state->getSourceChangeCount(SourceChangeType::ACTIVE));
+            self::assertSame((int) ($batch === 1), $state->getSourceChangeCount(SourceChangeType::DURABLE));
         });
     }
 

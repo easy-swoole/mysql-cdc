@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -20,7 +21,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
     {
         parent::setUp();
         $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')],
-            $this->store, static fn(Transaction $tx) => self::assertTrue($tx->isDdl()));
+            $this->store, new SubscriptionOptions(static fn(Transaction $tx) => self::assertTrue($tx->isDdl())));
         $this->initial = $this->store->load();
     }
 
@@ -31,7 +32,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
         for ($pass = 0; $pass < 2; ++$pass) {
             try {
                 (new SubscriptionSession())->subscribe($this->store->load(), $events, $this->store,
-                    static fn() => self::fail('不能交付回滚的 DDL 或后续标记事务'));
+                    new SubscriptionOptions(static fn() => self::fail('不能交付回滚的 DDL 或后续标记事务')));
                 self::fail('含 DDL 的回滚必须停止');
             } catch (BinlogException $error) {
                 self::assertStringContainsString('含 DDL 的事务回滚', $error->getMessage());
@@ -72,10 +73,11 @@ final class QueryRoutingTest extends SubscriptionTestCase
         self::assertSame($this->initial->schemaMetadata, $checkpoint->schemaMetadata);
         $seen = [];
         (new SubscriptionSession())->subscribe($checkpoint, [$this->query('BEGIN'), ...$this->insert('t', 9),
-            $this->query('COMMIT')], $this->store, static function (Transaction $tx) use (&$seen): void {
+            $this->query('COMMIT')], $this->store,
+            new SubscriptionOptions(static function (Transaction $tx) use (&$seen): void {
                 self::assertCount(1, $tx->getEvents());
                 $seen[] = $tx->getEvents()[0]->getAfter();
-            });
+            }));
         self::assertSame([['id' => 9]], $seen);
         self::assertSame([$this->initial->position, $checkpoint->position, $this->position], $this->writes());
     }
@@ -140,12 +142,13 @@ final class QueryRoutingTest extends SubscriptionTestCase
     {
         $events = [$this->query('BEGIN'), $this->query('SAVEPOINT s'), $this->query($rollback),
             ...$this->insert('t', 7), $this->nextEvent(EventType::XID, pack('P', 42))];
-        $this->session->subscribe($this->initial, $events, $this->store, function (Transaction $tx): void {
-            self::assertSame([$this->initial->position], $this->writes());
-            self::assertTrue($tx->isCommitted());
-            self::assertSame(42, $tx->getXid());
-            self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
-        });
+        $this->session->subscribe($this->initial, $events, $this->store,
+            new SubscriptionOptions(function (Transaction $tx): void {
+                self::assertSame([$this->initial->position], $this->writes());
+                self::assertTrue($tx->isCommitted());
+                self::assertSame(42, $tx->getXid());
+                self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
+            }));
         self::assertSame([$this->initial->position, $this->position], $this->writes());
     }
 
@@ -154,15 +157,16 @@ final class QueryRoutingTest extends SubscriptionTestCase
         $this->consume([$this->query('XA START ' . self::XA), $this->query('SAVEPOINT s'),
             $this->query('RELEASE SAVEPOINT s'), ...$this->insert('t', 8),
             $this->query('XA END ' . self::XA),
-            $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')]);
+            $this->xaPrepare('a')]);
         $prepared = $this->position;
         self::assertSame([$this->initial->position, $prepared], $this->writes());
         self::assertCount(1, $this->store->pendingXa());
         (new SubscriptionSession())->subscribe($this->store->load(), [$this->query('XA COMMIT ' . self::XA)],
-            $this->store, static function (Transaction $tx): void {
+            $this->store,
+            new SubscriptionOptions(static function (Transaction $tx): void {
                 self::assertTrue($tx->isCommitted());
                 self::assertSame(['id' => 8], $tx->getEvents()[0]->getAfter());
-            });
+            }));
         self::assertSame([], $this->store->pendingXa());
         self::assertSame([$this->initial->position, $prepared, $this->position], $this->writes());
     }
@@ -171,11 +175,27 @@ final class QueryRoutingTest extends SubscriptionTestCase
     {
         $events = [$this->query('BEGIN'), ...$this->insert('t', 7),
             $this->query('FLUSH STATUS'), $this->query('COMMIT')];
-        $this->session->subscribe($this->initial, $events, $this->store, function (Transaction $tx): void {
-            self::assertSame([$this->initial->position], $this->writes());
-            self::assertSame($this->position, $tx->getEndPosition());
-            self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
-        });
+        $this->session->subscribe($this->initial, $events, $this->store,
+            new SubscriptionOptions(function (Transaction $tx): void {
+                self::assertSame([$this->initial->position], $this->writes());
+                self::assertSame($this->position, $tx->getEndPosition());
+                self::assertSame(['id' => 7], $tx->getEvents()[0]->getAfter());
+            }));
+        self::assertSame([$this->initial->position, $this->position], $this->writes());
+    }
+
+    /** S408。外库同名表的列级约束可解析，不能改动订阅表。 */
+    public function testForeignColumnChecksOnlyAdvanceCompleteGroups(): void
+    {
+        $this->consume([
+            $this->query('CREATE TABLE other.t (id INT PRIMARY KEY, qty INT CONSTRAINT ck_qty CHECK (qty >= 0))'),
+            $this->query('ALTER TABLE other.t ADD price INT CONSTRAINT ck_price CHECK (price > 0) NOT ENFORCED'),
+        ]);
+        $this->store->close();
+        $checkpoint = $this->store->load();
+        self::assertSame($this->position, $checkpoint->position);
+        self::assertSame($this->initial->tables, $checkpoint->tables);
+        self::assertSame($this->initial->schemaMetadata, $checkpoint->schemaMetadata);
         self::assertSame([$this->initial->position, $this->position], $this->writes());
     }
 
@@ -187,9 +207,10 @@ final class QueryRoutingTest extends SubscriptionTestCase
             $this->query('CREATE OR REPLACE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW v AS SELECT * FROM t'),
             $this->query('BEGIN'), ...$this->insert('t', 9), $this->query('COMMIT')];
         $seen = [];
-        $this->session->subscribe($this->initial, $events, $this->store, static function (Transaction $tx) use (&$seen): void {
-            $seen[] = $tx->getEvents()[0]->getAfter();
-        });
+        $this->session->subscribe($this->initial, $events, $this->store,
+            new SubscriptionOptions(static function (Transaction $tx) use (&$seen): void {
+                $seen[] = $tx->getEvents()[0]->getAfter();
+            }));
         self::assertSame([['id' => 9]], $seen);
         self::assertSame([$this->initial->position, $this->position], $this->writes());
         self::assertSame($this->initial->tables, $this->store->load()->tables);

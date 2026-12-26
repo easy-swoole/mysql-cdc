@@ -16,6 +16,10 @@ use UnexpectedValueException;
 final class EventCodec
 {
     public const BLOCK_BYTES = 262144;
+    private const TABLE_LIMIT = 8;
+
+    /** @var array<int,array{array,Table}> 单次读取的原始定义和不可变结构。 */
+    private array $tableCache = [];
 
     /** 估算 PHP 事件及镜像开销，连续行共享同一条来源语句。 */
     public static function estimate(Event $event, ?RowsQuery $last): int
@@ -175,8 +179,23 @@ final class EventCodec
         return new RowsQuery($sql[$id]);
     }
 
+    private function table(int $id, array $definition): Table
+    {
+        // 编号只用于查找候选。重编码后可能复用旧编号，须严格核对列序、类型和完整元数据。
+        $entry = $this->tableCache[$id] ?? null;
+        if ($entry !== null && $entry[0] === $definition) {
+            return $entry[1];
+        }
+        $table = SnapshotCodec::decodeTable(...$definition);
+        if ($entry === null && count($this->tableCache) >= self::TABLE_LIMIT) {
+            unset($this->tableCache[array_key_first($this->tableCache)]);
+        }
+        $this->tableCache[$id] = [$definition, $table];
+        return $table;
+    }
+
     /** @return list<Event> */
-    public static function decode(string $block, array $ddl = [], ?RowsQuery $previous = null): array
+    public function decode(string $block, array $ddl = [], ?RowsQuery $previous = null): array
     {
         [$tables, $sql, $rows] = self::unpack($block);
         foreach ($sql as $id => $text) {
@@ -209,7 +228,7 @@ final class EventCodec
             if ($sqlId !== -1) {
                 unset($sql[-1]);
             }
-            $schemas[$id] ??= SnapshotCodec::decodeTable(...$tables[$id]);
+            $schemas[$id] ??= $this->table($id, $tables[$id]);
             $columns = $floats[$id] ??= self::floatingColumns($schemas[$id]);
             $rows[$i] = Event::dml($kind, $database, $name, $schemas[$id],
                 self::convertFloats($before, $columns, false), self::convertFloats($after, $columns, false),

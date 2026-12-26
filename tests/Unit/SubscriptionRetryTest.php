@@ -17,6 +17,7 @@ use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
@@ -177,7 +178,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     {
         $fault = $this->interrupt(new RuntimeException('shutdown', 1053));
         self::assertFalse($this->retry($fault, function () use ($answer): bool {
-            $this->session->stop();
+            $this->stopping = true;
             return $answer;
         }));
         $fault = $this->interrupt(new TimeoutException('read'));
@@ -189,22 +190,24 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     #[TestWith([true])]
     public function testStopDuringFailedReadLeavesPendingBatchUnconfirmed(bool $registered): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $base = $this->store->load();
-        $session = new SubscriptionSession(batchSize: 3, intervalMs: 60000, monitor: $this->monitor);
-        $source = (function () use ($session) {
+        $session = new SubscriptionSession(batchSize: 3, intervalMs: 60000, monitor: $this->monitor,
+            stopping: fn() => $this->stopping);
+        $source = (function () {
             yield $this->query('BEGIN');
             yield from $this->insert('t', 1);
             yield $this->query('COMMIT');
             self::assertSame(1, $this->monitor->snapshot()->getPendingTransactionCount());
-            $session->stop();
+            $this->stopping = true;
             throw new ReplicationEndedException();
         })();
         $calls = 0;
         try {
-            $session->subscribe($base, $this->retry->watch($source), $this->store, static function () use (&$calls): void {
-                ++$calls;
-            });
+            $session->subscribe($base, $this->retry->watch($source), $this->store,
+                new SubscriptionOptions(static function () use (&$calls): void {
+                    ++$calls;
+                }));
             self::fail('源端 EOF 必须交给重连决策');
         } catch (ReplicationEndedException $error) {
             $policy = $registered ? static fn() => self::fail('停止后不应调用断线回调') : null;
@@ -218,7 +221,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     public function testStopCannotSuppressAnUnrelatedError(): void
     {
         $this->interrupt(new TimeoutException('read'));
-        $this->session->stop();
+        $this->stopping = true;
         $this->assertUnrecognized(new TimeoutException('read'));
     }
 
@@ -228,7 +231,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $fault = $this->interrupt(new TimeoutException('read'));
         try {
             $this->retry($fault, function () use ($decision): void {
-                $this->session->stop();
+                $this->stopping = true;
                 throw $decision;
             });
             self::fail();
@@ -237,13 +240,13 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }
     }
 
-    private function connectFailure(Throwable $cause): BootstrapException
+    private function connectFailure(MySqlException $cause, bool $wrap = true): BootstrapException|MySqlException
     {
         try {
             TransportFailure::connect($this->transport, static fn() => throw $cause);
             self::fail();
         } catch (MySqlException $error) {
-            return new BootstrapException('启动失败', 0, $error);
+            return $wrap ? new BootstrapException('启动失败', 0, $error) : $error;
         }
     }
 
@@ -275,7 +278,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     public function testMonitorDropsPendingPositionsBeforeRetryDecision(): void
     {
         $create = $this->query(str_pad('CREATE TABLE t (id INT)', 500 - $this->position - 37));
-        $this->session->subscribe($this->initial, [$create], $this->store, null);
+        $this->session->subscribe($this->initial, [$create], $this->store);
         $base = $this->store->load();
         self::assertSame(500, $base->position);
         $this->monitor->restored($base);
@@ -290,9 +293,10 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         })();
         $seen = [];
         try {
-            $session->subscribe($base, $this->retry->watch($stream), $this->store, function () use (&$seen): void {
-                $seen[] = $this->monitor->snapshot();
-            });
+            $session->subscribe($base, $this->retry->watch($stream), $this->store,
+                new SubscriptionOptions(function () use (&$seen): void {
+                    $seen[] = $this->monitor->snapshot();
+                }));
             self::fail('必须遇到传输中断');
         } catch (TimeoutException $error) {
             self::assertTrue($this->retry($error, function (): bool {
@@ -365,6 +369,36 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }
     }
 
+    /** S400。采集连接包装驱动异常，复制连接直接抛出原异常。 */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testTlsHandshakeRetryRequiresConnectAndNetworkFailure(bool $wrap): void
+    {
+        $reset = 'MySQL TLS handshake failed: Connection reset by peer';
+        foreach ([
+            new MySqlException($reset, SOCKET_ECONNRESET),
+            new TimeoutException('MySQL TLS handshake timed out', SOCKET_ETIMEDOUT),
+        ] as $cause) {
+            $fault = $this->connectFailure($cause, $wrap);
+            self::assertTrue($this->retry($this->interrupt($fault), static function (DisconnectEvent $event) use ($fault): bool {
+                self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
+                self::assertSame($fault, $event->getException());
+                return true;
+            }));
+        }
+        foreach ([
+            new MySqlException('MySQL TLS certificate verification failed'),
+            new MySqlException('MySQL TLS handshake failed: certificate rejected', SWOOLE_ERROR_SSL_VERIFY_FAILED),
+            new MySqlException($reset, 0),
+            new MySqlException('MySQL TLS handshake failed: unknown error', 1053),
+            new ProtocolException($reset, SOCKET_ECONNRESET),
+        ] as $cause) {
+            $this->assertUnrecognized($this->interrupt($this->connectFailure($cause, $wrap)));
+        }
+        // 同样的异常在握手之外出现，不能仅凭文案和错误码判定为断线。
+        $this->assertUnrecognized($this->interrupt(new MySqlException($reset, SOCKET_ECONNRESET)));
+    }
+
     public function testNonTransportErrorsNeverAsk(): void
     {
         foreach ([
@@ -393,13 +427,19 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     #[TestWith([true, 0])]
     #[TestWith([false, 1317])]
     #[TestWith([true, 1053])]
+    #[TestWith([false, SOCKET_ECONNRESET])]
     public function testUserNetworkErrorsAreNotSourceFailures(bool $missing, int $code): void
     {
-        $fault = $code ? new MySqlException('shutdown', $code) : new TimeoutException('MySQL replication timed out');
+        $fault = match ($code) {
+            0 => new TimeoutException('MySQL replication timed out'),
+            SOCKET_ECONNRESET => new MySqlException('MySQL TLS handshake failed: Connection reset by peer', $code),
+            default => new MySqlException('shutdown', $code),
+        };
         $throw = static fn() => throw $fault;
         $input = [$this->query($missing ? "XA ROLLBACK X'61',X'',1" : 'CREATE TABLE t (id INT)')];
         try {
-            $this->session->subscribe($this->initial, $this->retry->watch($input), $this->store, $throw, $throw);
+            $this->session->subscribe($this->initial, $this->retry->watch($input), $this->store,
+                new SubscriptionOptions($throw, $throw));
             self::fail();
         } catch (MySqlException $error) {
             self::assertSame($fault, $error);
@@ -410,7 +450,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
 
     public function testBrokenTransactionIsRebuiltFromCheckpoint(): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $start = $this->store->load();
         $events = [$this->query('BEGIN'), ...$this->insert('t', 1), $this->query('COMMIT')];
         $stream = (static function () use ($events) {
@@ -419,7 +459,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         })();
         try {
             (new SubscriptionSession())->subscribe($start, $this->retry->watch($stream), $this->store,
-                static fn() => self::fail('半笔事务不能交付'));
+                new SubscriptionOptions(static fn() => self::fail('半笔事务不能交付')));
             self::fail();
         } catch (TimeoutException $error) {
             self::assertTrue($this->retry($error, static fn() => true));
@@ -427,9 +467,9 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         self::assertSame([$start->position], $this->writes());
         $rows = [];
         (new SubscriptionSession())->subscribe($this->store->load(), $this->retry->watch($events), $this->store,
-            static function ($tx) use (&$rows): void {
+            new SubscriptionOptions(static function ($tx) use (&$rows): void {
                 $rows[] = $tx->getEvents()[0]->getAfter();
-            });
+            }));
         self::assertSame([['id' => 1]], $rows);
         self::assertSame([$start->position, $this->position], $this->writes());
     }

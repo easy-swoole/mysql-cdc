@@ -26,6 +26,7 @@ use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\Runtime\SchemaVerifier;
 use EasySwoole\MysqlCdc\Runtime\StreamStart;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
@@ -74,13 +75,13 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $scan = static fn() => GtidBoundary::begin($head, self::FILE, 0x100000100, GtidIdentifier::fromGtid($head->data));
         if ($over === 0) {
             self::assertSame(0xffffffff, $scan()->end);
-            $this->session->subscribe($start, [$head, $begin, $end], $this->store, null);
+            $this->session->subscribe($start, [$head, $begin, $end], $this->store);
             self::assertSame(0xffffffff, $this->store->loadPosition()->position);
             return;
         }
         $limited = SubscriptionSession::fromConfig(new Config(['maxTransactionBytes' => 1]));
-        foreach ([$scan, fn() => $this->session->subscribe($start, [$head], $this->store, null),
-            fn() => $limited->subscribe($start, [$head], $this->store, null)] as $operation) {
+        foreach ([$scan, fn() => $this->session->subscribe($start, [$head], $this->store),
+            fn() => $limited->subscribe($start, [$head], $this->store)] as $operation) {
             try {
                 $operation();
                 self::fail('已知超限长度应在组头停止');
@@ -110,7 +111,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
 
     private function largeCheckpoint(): Checkpoint
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store);
         $one = $this->store->load();
         $names = array_map(static fn(int $i) => "t$i", range(1, 5000));
         $metadata = $one->schemaMetadata;
@@ -171,7 +172,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
 
     public function testRefreshAfterRotationPreservesTheOriginalProgress(): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (n INT)')], $this->store);
         $table = $this->store->load();
         $old = new Checkpoint('a', 'test', 'old', 500, [], $this->initial->schemaMetadata, 0,
             eventTimestamp: 123, lastGtid: self::A . ':3', gtidSet: self::A . ':1-3',
@@ -241,7 +242,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 'gap' => [$this->header(self::A . ':1-2')],
             };
             try {
-                $this->session->subscribe($start, $events, $this->store, static fn() => self::fail('不应交付'));
+                $this->session->subscribe($start, $events, $this->store,
+                    new SubscriptionOptions(static fn() => self::fail('不应交付')));
                 self::fail($case);
             } catch (CheckpointException $e) {
                 self::assertSame(CheckpointError::HISTORY_MISMATCH, $e->reason);
@@ -259,7 +261,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         self::assertSame([$old->file, $old->position], [$candidate->file, $candidate->position]);
         try {
             $this->session->subscribe($candidate, [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
-                $this->store, null);
+                $this->store);
             self::fail('过期的来源不能发布结构');
         } catch (CheckpointException $e) {
             self::assertSame(CheckpointError::INVALID_POSITION, $e->reason);
@@ -270,7 +272,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
 
     public function testUnflushedBatchIsReplayedOnANewSource(): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $start = $this->start('a', '', $this->store->load());
         $this->store->initialize($start, true);
         $seen = [];
@@ -291,7 +293,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             }
         };
         try {
-            (new SubscriptionSession(batchSize: 3, intervalMs: 60000))->subscribe($start, $stream(1, 5), $this->store, $callback);
+            (new SubscriptionSession(batchSize: 3, intervalMs: 60000))->subscribe($start, $stream(1, 5), $this->store,
+                new SubscriptionOptions($callback));
             self::fail('未模拟中断');
         } catch (RuntimeException $e) {
             self::assertSame('断开', $e->getMessage());
@@ -303,7 +306,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $this->trackPositions();
         $this->position = 900;
         $candidate = $this->start('b', $old->gtidSet, $old);
-        (new SubscriptionSession(batchSize: 3))->subscribe($candidate, $stream(4, 6), $this->store, $callback,
+        (new SubscriptionSession(batchSize: 3))->subscribe($candidate, $stream(4, 6), $this->store,
+            new SubscriptionOptions($callback),
             start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress));
         $this->store->close();
         $new = $this->store->load();
@@ -384,7 +388,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 self::assertSame(SubscriptionStatus::SUBSCRIBING, $monitor->snapshot()->getStatus());
                 self::assertSame($before, $retry->attempts());
                 $snapshot = StartupSnapshot::from($old)->withPosition($position, $config->address());
-                $session->subscribe($snapshot, $stream, $this->store, static fn() => self::fail(),
+                $session->subscribe($snapshot, $stream, $this->store,
+                    new SubscriptionOptions(static fn() => self::fail()),
                     start: new StreamStart(StartupSnapshot::from($old), $uuid, $config->address()),
                     onFirstGroup: $retry->progress(...));
                 self::fail();
@@ -413,14 +418,15 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $xa = "X'61',X'',1";
         $events = match ($kind) {
             'prepare' => [$this->query("XA START $xa"), $this->query("XA END $xa"),
-                $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a')],
+                $this->xaPrepare('a')],
             'missing' => [$this->query("XA COMMIT $xa")],
             'filtered' => [$this->query('BEGIN'), ...$this->insert('t', 1, 'other'), $this->query('COMMIT')],
         };
         $events[] = $this->query();
         $progress = 0;
-        $this->session->subscribe($this->initial, $events, $this->store, static fn() => self::fail(),
-            static fn() => true, onFirstGroup: static function () use (&$progress): void {
+        $this->session->subscribe($this->initial, $events, $this->store,
+            new SubscriptionOptions(static fn() => self::fail(), static fn() => true),
+            onFirstGroup: static function () use (&$progress): void {
                 ++$progress;
             });
         self::assertSame(1, $progress);
@@ -454,7 +460,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $retry->subscribed();
             self::assertSame(900, $position->position);
             $snapshot = StartupSnapshot::from($old)->withPosition($position, $address);
-            $session->subscribe($snapshot, $events, $this->store, static fn() => self::fail('视图变更不能交付'),
+            $session->subscribe($snapshot, $events, $this->store,
+                new SubscriptionOptions(static fn() => self::fail('视图变更不能交付')),
                 start: new StreamStart(StartupSnapshot::from($old), 'b', $address));
             // 自动定位已读取首个 GTID，交还连续流时不能二次计量。
             $state = $monitor->snapshot();
@@ -510,7 +517,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
     #[TestWith(['a', 'b', 1])]
     public function testSourceIdentityFollowsCommittedBatch(string $host, string $uuid, int $changes): void
     {
-        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $old = $this->start('a', '', $this->store->load());
         $this->store->initialize($old, true);
         $monitor = new SubscriptionMonitor();
@@ -535,11 +542,11 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $states = [];
         $session = new SubscriptionSession(batchSize: 2, intervalMs: 60000, monitor: $monitor);
         $session->subscribe($this->startAt($start), $events, $this->store,
-            static function (Transaction $tx) use ($monitor, &$states, &$order): void {
+            new SubscriptionOptions(static function (Transaction $tx) use ($monitor, &$states, &$order): void {
                 $order[] = $tx->getEvents()[0]->getAfter()['id'];
                 $states[] = $monitor->snapshot();
                 self::assertSame($tx->getServerUuid(), $monitor->snapshot()->getActiveSource()->serverUuid);
-            }, start: $start, onSourceChanged: function (SourceChangedEvent $event) use ($monitor, $source, &$order): void {
+            }, onSourceChanged: function (SourceChangedEvent $event) use ($monitor, $source, &$order): void {
                 $order[] = $event->getType();
                 self::assertEquals(new SourceInfo('a', 3306, 'a'), $event->getPrevious());
                 self::assertEquals($source, $event->getCurrent());
@@ -547,7 +554,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 self::assertSame(1, $state->getSourceChangeCount(SourceChangeType::DURABLE));
                 self::assertEquals($this->store->loadPosition(), $state->getDurablePosition());
                 self::assertSame(0, $state->getPendingTransactionCount());
-            });
+            }),
+            start: $start);
         self::assertSame($changes ? [SourceChangeType::ACTIVE, 1, 2, SourceChangeType::DURABLE, 3] : [1, 2, 3], $order);
         self::assertCount(3, $states);
         foreach ($states as $index => $state) {
@@ -630,7 +638,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             })();
             try {
                 (new SubscriptionSession(monitor: $monitor))->subscribe($this->startAt($start), $events,
-                    $this->store, null, start: $start, onSourceChanged: $notify);
+                    $this->store, new SubscriptionOptions(onSourceChanged: $notify),
+                    start: $start);
                 ++$next;
             } catch (ReplicationEndedException) {
                 self::assertTrue($abort);
@@ -652,8 +661,10 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         self::assertSame($state->getSourceChangeCount($durable), $monitor->snapshot()->getSourceChangeCount($durable));
     }
 
-    /** S384。首次落盘可以发生在没有业务回调的路径上，也可以由停止时的尾刷触发。 */
+    /** S384、S403。首次落盘可以发生在没有业务回调的路径上，也可以由停止时的尾刷触发。 */
     #[TestWith(['prepare'])]
+    #[TestWith(['missing'])]
+    #[TestWith(['rotate'])]
     #[TestWith(['heartbeat'])]
     #[TestWith(['stop'])]
     public function testSourceConfirmationWithoutAnotherCallback(string $kind): void
@@ -664,35 +675,53 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $monitor = new SubscriptionMonitor();
         $monitor->restored($old);
         $monitor->streaming(new SourceInfo('b', 3306, 'b'));
-        $session = new SubscriptionSession(monitor: $monitor);
-        $stream = (function () use ($kind, $session, $monitor) {
+        $session = new SubscriptionSession(monitor: $monitor, stopping: fn() => $this->stopping);
+        $stream = (function () use ($kind, $monitor) {
             yield $this->gtid(1);
-            if ($kind === 'prepare') {
+            if ($kind === 'missing') {
+                yield $this->query("XA COMMIT X'61',X'',1");
+            } elseif ($kind === 'prepare') {
                 yield $this->query("XA START X'61',X'',1");
                 yield $this->query("XA END X'61',X'',1");
-                yield $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a');
+                yield $this->xaPrepare('a');
             } else {
                 yield $this->query('BEGIN');
                 yield $this->query('COMMIT');
                 self::assertSame(0, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE));
                 if ($kind === 'stop') {
-                    $session->stop();
+                    $this->stopping = true;
                     return;
                 }
-                usleep(1020000);
-                yield self::event(EventType::HEARTBEAT, self::FILE, $this->position);
+                if ($kind === 'rotate') {
+                    yield $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2');
+                    $this->position = 4;
+                    $description = hex2bin(trim(file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex')[13]));
+                    yield $this->nextEvent(EventType::FORMAT_DESCRIPTION,
+                        substr($description, Event::HEADER_LENGTH, -5) . str_repeat("\0", 5));
+                    yield $this->header(self::A . ':1');
+                } else {
+                    usleep(1020000);
+                    yield self::event(EventType::HEARTBEAT, self::FILE, $this->position);
+                }
             }
             self::assertSame(1, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE), '必须在流结束之前确认');
         })();
         $calls = 0;
-        $session->subscribe($this->startAt($start), $stream, $this->store, static fn() => self::fail(), start: $start,
-            onSourceChanged: static function (SourceChangedEvent $event) use ($monitor, &$calls): void {
+        $options = new SubscriptionOptions(
+            onTransaction: static fn() => self::fail(),
+            onMissingXa: static fn() => $kind === 'missing',
+            onSourceChanged: function (SourceChangedEvent $event) use ($monitor, &$calls): void {
                 ++$calls;
                 self::assertSame(SourceChangeType::DURABLE, $event->getType());
                 self::assertSame('a', $event->getPrevious()->serverUuid);
                 self::assertSame('b', $event->getCurrent()->serverUuid);
                 self::assertSame(1, $monitor->snapshot()->getSourceChangeCount($event->getType()));
-            });
+                self::assertSame(1, $monitor->snapshot()->getProcessedTransactions());
+                self::assertSame(0, $monitor->snapshot()->getPendingTransactionCount());
+                self::assertEquals($this->store->loadPosition(), $monitor->snapshot()->getDurablePosition());
+            },
+        );
+        $session->subscribe($this->startAt($start), $stream, $this->store, $options, $start);
         self::assertSame(1, $calls);
         self::assertSame('b', $this->store->load()->serverUuid);
         self::assertSame(1, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE));
@@ -712,9 +741,9 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         try {
             (new SubscriptionSession(monitor: $monitor))->subscribe($candidate,
                 [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
-                $this->store, null,
-                start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress),
-                onSourceChanged: static fn() => self::fail('首次写入失败不能通知 DURABLE'));
+                $this->store,
+                new SubscriptionOptions(onSourceChanged: static fn() => self::fail('首次写入失败不能通知 DURABLE')),
+                start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress));
             self::fail('未模拟存储中断');
         } catch (CheckpointException $e) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $e->reason);

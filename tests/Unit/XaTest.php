@@ -15,6 +15,7 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\Runtime\SubscriptionOptions;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Tests\Support\FileProgress;
@@ -140,10 +141,12 @@ final class XaTest extends TestCase
                 $seen[] = [$tx->getEvents()[0]->getAfter()['id'], $tx->getStatus()];
             }
         };
-        (new SubscriptionSession())->subscribe($store->load(), array_slice($events, 0, 29), $store, $deliver);
+        (new SubscriptionSession())->subscribe($store->load(), array_slice($events, 0, 29), $store,
+            new SubscriptionOptions($deliver));
         self::assertCount(2, $store->pendingXa());
         $store->close();
-        (new SubscriptionSession())->subscribe($store->load(), array_slice($events, 29), $store, $deliver);
+        (new SubscriptionSession())->subscribe($store->load(), array_slice($events, 29), $store,
+            new SubscriptionOptions($deliver));
         self::assertSame([
             [1, TransactionStatus::COMMITTED], [9, TransactionStatus::COMMITTED],
             [2, TransactionStatus::ROLLED_BACK], [0, TransactionStatus::COMMITTED],

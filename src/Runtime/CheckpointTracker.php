@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Runtime;
 
-use Closure;
 use EasySwoole\MysqlCdc\Binlog\Event as BinlogEvent;
 use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
@@ -31,7 +30,7 @@ final class CheckpointTracker
     private ?int $checkpointDuration = null;
     private readonly string $uuid;
     private readonly ?array $address;
-    private ?SourceInfo $committedSource = null;
+    private bool $sourceReported = false;
     private readonly ?GtidProgress $progress;
     private readonly int $caseMode;
 
@@ -42,7 +41,6 @@ final class CheckpointTracker
         private readonly int $intervalMs,
         public readonly ConsumptionMode $mode,
         ?Checkpoint $durable = null, ?array $address = null,
-        private ?Closure $onFirstCommit = null,
     ) {
         $start = $snapshot->checkpoint;
         $set = $snapshot->gtidSet();
@@ -70,12 +68,6 @@ final class CheckpointTracker
     public function processedPosition(): BinlogPosition
     {
         return new BinlogPosition($this->file, $this->processed, $this->progress ? $this->uuid : null);
-    }
-
-    /** 只表示本轮实际提交过的源，首次提交前继续使用恢复时的源。 */
-    public function committedSource(): ?SourceInfo
-    {
-        return $this->committedSource;
     }
 
     /** 最近一次成功写入的耗时，含 SQLite 提交，单位微秒。 */
@@ -108,29 +100,27 @@ final class CheckpointTracker
     }
 
     /** 调用方明确放弃缺失的结束段。只确认位点，绝不删除准备段。 */
-    public function skipMissingXa(Transaction $tx): void
+    public function skipMissingXa(Transaction $tx): ?SourceInfo
     {
         $this->confirm($tx);
-        $this->savePosition($this->file, $this->processed);
+        return $this->savePosition($this->file, $this->processed);
     }
 
     /** 已完成交付或无需交付。零行 XA 也必须按完整分支处理。 */
-    public function record(Transaction $tx): void
+    public function record(Transaction $tx): ?SourceInfo
     {
         $this->confirm($tx);
         if ($tx->isXa() || $tx->isDdl()) {
-            $this->savePosition($this->file, $this->processed, $tx);
-            return;
+            return $this->savePosition($this->file, $this->processed, $tx);
         }
         // 跳转只发布验证过的目标边界，普通事务仅需保留末笔时间及标识。
         if ($this->mode === ConsumptionMode::SEEK) {
-            return;
+            return null;
         }
         $business = $tx->hasEvents();
         $count = $business ? ++$this->businessCount : ++$this->emptyCount;
         if ($count >= ($business ? $this->batchSize : self::EMPTY_BATCH)) {
-            $this->flush();
-            return;
+            return $this->flush();
         }
         // 各自从首笔开始计时。另一类事务加入时只可提前刷新，不能推迟。
         $now = hrtime(true);
@@ -139,28 +129,22 @@ final class CheckpointTracker
             $due = $now + $interval * 1_000_000;
             $this->deadline = min($this->deadline ?: PHP_INT_MAX, $due);
         }
-        if ($now >= $this->deadline) {
-            $this->flush();
-        }
+        return $now >= $this->deadline ? $this->flush() : null;
     }
 
-    public function flushIfDue(): void
+    public function flushIfDue(): ?SourceInfo
     {
-        if ($this->pendingCount() > 0 && hrtime(true) >= $this->deadline) {
-            $this->flush();
-        }
+        return $this->pendingCount() > 0 && hrtime(true) >= $this->deadline ? $this->flush() : null;
     }
 
-    public function flush(): void
+    public function flush(): ?SourceInfo
     {
-        if ($this->pendingCount() > 0) {
-            $this->savePosition($this->file, $this->processed);
-        }
+        return $this->pendingCount() > 0 ? $this->savePosition($this->file, $this->processed) : null;
     }
 
-    public function rotate(string $file, int $position): void
+    public function rotate(string $file, int $position): ?SourceInfo
     {
-        $this->savePosition($file, $position);
+        return $this->savePosition($file, $position);
     }
 
     public function freeze(string $file, int $position): CheckpointProgress
@@ -169,25 +153,22 @@ final class CheckpointTracker
             $this->timestamp, $this->lastGtid, $this->progress?->encode(), $this->address);
     }
 
-    private function savePosition(string $file, int $position, ?Transaction $transaction = null): void
+    private function savePosition(string $file, int $position, ?Transaction $transaction = null): ?SourceInfo
     {
         $next = $this->freeze($file, $position);
         $started = hrtime(true);
         $this->store->advance($this->durable, $next, $transaction, $this->caseMode);
         $this->checkpointDuration = intdiv(hrtime(true) - $started, 1000);
         $this->durable = $next->position;
-        if ($this->address !== null) {
-            $this->committedSource ??= SourceInfo::fromAddress($this->address, $this->uuid);
-        }
         $this->file = $file;
         $this->processed = $position;
         $this->businessCount = $this->emptyCount = 0;
         $this->deadline = 0;
-        // 写入已提交，内存进度与批次也已更新。通知错误不能回滚或重试本次提交。
-        if ($this->onFirstCommit !== null) {
-            $notify = $this->onFirstCommit;
-            $this->onFirstCommit = null;
-            $notify($this->committedSource);
+        // 每轮只有一个实际来源。首笔成功提交也要报告同 UUID 的地址变化。
+        if ($this->sourceReported || $this->address === null || $this->mode === ConsumptionMode::SEEK) {
+            return null;
         }
+        $this->sourceReported = true;
+        return SourceInfo::fromAddress($this->address, $this->uuid);
     }
 }
