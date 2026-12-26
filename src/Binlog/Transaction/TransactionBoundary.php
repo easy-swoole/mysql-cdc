@@ -58,7 +58,7 @@ final class TransactionBoundary
         } elseif ($this->view !== ViewChangeGroup::NONE || $type === EventType::VIEW_CHANGE) {
             $this->view = $this->view->accept($type, $kind);
         }
-        if ($control instanceof ChangeEvent) {
+        if ($control instanceof ChangeEvent || $control === QueryKind::VIEW_NAMES) {
             // 只记录已应用到本订阅的结构变化，不持有事件或历史表。
             $this->hasDdl = true;
             $control = null;

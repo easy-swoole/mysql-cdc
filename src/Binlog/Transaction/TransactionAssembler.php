@@ -31,6 +31,7 @@ final class TransactionAssembler
     private readonly TransactionBoundary $boundary;
     /** @var list<ChangeEvent> 与 changes 共享同一批 DDL 对象。 */
     private array $ddlEvents = [];
+    private ?array $schemaMetadata = null;
     private readonly EventBuffer $changes;
     private int $eventCount = 0;
 
@@ -81,6 +82,7 @@ final class TransactionAssembler
 
     public function accept(
         Event $event, string $file, ChangeEvent|QueryKind|XaCommand|null $query = null,
+        ?array $schemaMetadata = null,
     ): ?Transaction {
         $end = $this->boundary->accept($event, $file, $query);
         if ($event->type->isGroupHeader()) {
@@ -92,6 +94,9 @@ final class TransactionAssembler
                 $declaredEnd ?? $event->nextPosition, declared: $declaredEnd !== null);
         } elseif ($event->type === EventType::QUERY) {
             $this->start ??= self::position($event);
+            if ($schemaMetadata !== null) {
+                $this->schemaMetadata = $schemaMetadata;
+            }
             if ($query instanceof ChangeEvent) {
                 $this->countEvent($file);
                 $this->changes->append($query);
@@ -104,7 +109,7 @@ final class TransactionAssembler
         $xid = match ($event->type) {
             EventType::XID => $event->data->xid,
             EventType::QUERY => $query instanceof ChangeEvent || $query === QueryKind::FILTERED
-                || $query === QueryKind::IGNORED ? $event->data->ddlXid : null,
+                || $query === QueryKind::IGNORED || $query === QueryKind::VIEW_NAMES ? $event->data->ddlXid : null,
             default => null,
         };
         $xaId = $end instanceof XaPhase ? ($query instanceof XaCommand ? $query->xaId : $event->data->xaId) : null;
@@ -133,7 +138,9 @@ final class TransactionAssembler
             lastCommitted: $this->group?->lastCommitted, sequenceNumber: $this->group?->sequenceNumber);
         $transaction = new Transaction($metadata, $this->changes->finish(), $this->ddlEvents,
             $result instanceof XaPhase ? $result : null, $xaId,
-            status: $result instanceof TransactionStatus ? $result : TransactionStatus::COMMITTED);
+            status: $result instanceof TransactionStatus ? $result : TransactionStatus::COMMITTED,
+            schemaMetadata: $this->schemaMetadata);
+        $this->schemaMetadata = null;
         $this->group = null;
         $this->start = $this->gtid = null;
         $this->eventCount = 0;

@@ -131,6 +131,68 @@ final class SqlTest extends SubscriptionTestCase
         self::assertSame('DELETE FROM `test`.`t` WHERE `id` = 7', $sql->toPlainText());
     }
 
+    /** S417、S418。共享结构时不复用库表名、值表达式或上次的参数偏移。 */
+    public function testInsertColumnsAreSharedAcrossTargetsButNotSchemaChanges(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', 'CREATE TABLE src (id INT, `a?``b` VARCHAR(30), g INT AS (id+1) STORED, n INT)');
+        $schema->apply('test', 'CREATE TABLE `copy?` LIKE src');
+        $table = $schema->getTable('test', 'src');
+        $old = Event::dml(EventType::INSERT, 'test', 'src', $table, null,
+            ['id' => 1, 'a?`b' => null, 'g' => 2, 'n' => 3], 1, null);
+        $first = $old->toSql();
+        self::assertSame('INSERT INTO `test`.`src` (`id`, `a?``b`, `n`) VALUES (?, ?, ?)', $first->sql);
+        self::assertSame([1, null, 3], $first->parameters);
+        self::assertSame('INSERT INTO `test`.`src` (`id`, `a?``b`, `n`) VALUES (1, NULL, 3)', $first->toPlainText());
+
+        $schema->apply('test', 'RENAME TABLE src TO `other?`.`long``name`');
+        foreach ([['test', 'copy?'], ['other?', 'long`name']] as [$db, $name]) {
+            $shared = $schema->getTable($db, $name);
+            self::assertSame($table, $shared);
+            $sql = Event::dml(EventType::INSERT, $db, $name, $shared, null,
+                ['n' => 8, 'a?`b' => 'X', 'id' => 5], 1, null)->toSql();
+            $prefix = $db === 'test' ? 'INSERT INTO `test`.`copy?`' : 'INSERT INTO `other?`.`long``name`';
+            $prefix .= ' (`id`, `a?``b`, `n`) VALUES ';
+            self::assertSame($prefix . '(?, CONVERT(UNHEX(?) USING utf8mb4), ?)', $sql->sql);
+            self::assertSame([5, '58', 8], $sql->parameters);
+            self::assertSame($prefix . "(5, CONVERT(UNHEX('58') USING utf8mb4), 8)", $sql->toPlainText());
+        }
+
+        $schema->apply('test', 'ALTER TABLE `copy?` ADD z INT FIRST');
+        $new = $schema->getTable('test', 'copy?');
+        $event = Event::dml(EventType::INSERT, 'test', 'copy?', $new, null,
+            ['id' => 4, 'n' => 8, 'a?`b' => null, 'z' => 7], 1, null);
+        self::assertSame('INSERT INTO `test`.`copy?` (`z`, `id`, `a?``b`, `n`) VALUES (7, 4, NULL, 8)',
+            $event->toSql()->toPlainText());
+        self::assertEquals($first, $old->toSql());
+        $this->expectException(SqlGenerationException::class);
+        $this->expectExceptionMessage('MISSING_VALUE');
+        Event::dml(EventType::INSERT, 'test', 'copy?', $new, null, ['id' => 4], 1, null)->toSql();
+    }
+
+    /** S419。按结构列序生成宽表 INSERT，弱键不能让已释放的历史表常驻。 */
+    #[TestWith([8])]
+    #[TestWith([128])]
+    #[TestWith([512])]
+    public function testWideInsertAndInverseDelete(int $width): void
+    {
+        $values = range(1, $width);
+        $columns = array_map(static fn(int $i) => "c{$i}", $values);
+        $row = array_combine($columns, $values);
+        $delete = $this->row(implode(' INT, ', $columns) . ' INT', $row, null);
+        $ref = \WeakReference::create($delete->getSchema());
+        $insert = Event::dml(EventType::INSERT, 'test', 't', $ref->get(), null, array_reverse($row, true), 0, null);
+        $expected = 'INSERT INTO `test`.`t` (`' . implode('`, `', $columns) . '`) VALUES (' . implode(', ', $values) . ')';
+        $back = $this->tx($delete)->toBackEvents()[0];
+        foreach ([$insert, $back, $insert] as $event) {
+            $sql = $event->toSql();
+            self::assertSame($values, $sql->parameters);
+            self::assertSame($expected, $sql->toPlainText());
+        }
+        unset($event, $back, $delete, $insert);
+        self::assertNull($ref->get());
+    }
+
     public function testAssignmentsFollowTableOrderEvenWhenImagesAreReordered(): void
     {
         $event = $this->row('id INT PRIMARY KEY, a INT, ts TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, b INT',

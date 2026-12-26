@@ -12,6 +12,8 @@ enum QueryKind
     case ROLLBACK;
     case SAVEPOINT;
     case MAINTENANCE;
+    /** 只更新历史名称，组尾仍需确认结构。 */
+    case VIEW_NAMES;
     case FILTERED;
     case IGNORED;
 }

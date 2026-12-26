@@ -18,6 +18,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
 use EasySwoole\MysqlCdc\Schema\Statement\SkippedStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\TableOptions;
 use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
+use EasySwoole\MysqlCdc\Schema\Statement\ViewNames;
 
 /** 无状态入口。解析时保留未限定的库名，应用时才结合默认库解析。 */
 final class DdlParser
@@ -51,8 +52,65 @@ final class DdlParser
         };
         if ($statement !== null) {
             $s->finish();
+            return $statement;
         }
-        return $statement;
+        if (!$tokens->isWord('CREATE', 'ALTER', 'DROP')) {
+            return null;
+        }
+        return self::view(clone $tokens);
+    }
+
+    private static function view(TokenStream $s): ?DdlStatementInterface
+    {
+        $action = strtoupper($s->next());
+        self::objectPrefix($s);
+        if (!$s->take('VIEW')) {
+            return null;
+        }
+        if ($action === 'DROP') {
+            $s->ifExists();
+            $names = [];
+            do {
+                $names[] = $s->tableName();
+            } while ($s->take(','));
+            $s->takeAny('RESTRICT', 'CASCADE');
+            $s->finish();
+            return new ViewNames($names, true);
+        }
+        $name = $s->tableName();
+        if ($s->peek() === '(') {
+            $s->skipGroup();
+        }
+        // 定义体可能包含子查询、函数和字符串，均不影响视图名称。
+        $s->expect('AS');
+        return $action === 'CREATE' ? new ViewNames([$name]) : new SkippedStatement();
+    }
+
+    /** @internal 视图、存储程序等顶层对象共用的可选前缀。 */
+    public static function objectPrefix(TokenStream $s): void
+    {
+        if ($s->take('OR')) {
+            $s->expect('REPLACE');
+        }
+        if ($s->take('ALGORITHM')) {
+            $s->expect('=');
+            $s->identifier();
+        }
+        if ($s->take('DEFINER')) {
+            $s->expect('=');
+            $s->value();
+            if ($s->take('@')) {
+                $s->value();
+            } elseif ($s->take('(')) {
+                $s->expect(')');
+            }
+        }
+        if ($s->take('SQL')) {
+            $s->expect('SECURITY');
+            if (!$s->takeAny('DEFINER', 'INVOKER')) {
+                throw $s->error('无法识别 SQL SECURITY');
+            }
+        }
     }
 
     private static function create(TokenStream $s): ?DdlStatementInterface

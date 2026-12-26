@@ -17,6 +17,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\DropTable;
 use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
 use EasySwoole\MysqlCdc\Schema\Statement\TableName;
 use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
+use EasySwoole\MysqlCdc\Schema\Statement\ViewNames;
 
 /** @internal 仅根据对象名及语句上下文判断订阅范围，无需加载历史表定义。 */
 final class DdlScope
@@ -71,6 +72,10 @@ final class DdlScope
         $inside = fn(TableName $name): bool => $matches($name->database);
         if ($ddl instanceof CreateDatabase || $ddl instanceof AlterDatabase || $ddl instanceof DropDatabase) {
             return $matches($ddl->database) ? $ddl : null;
+        }
+        if ($ddl instanceof ViewNames) {
+            $names = array_values(array_filter($ddl->names, $inside));
+            return $names ? new ViewNames($names, $ddl->drop) : null;
         }
         if ($ddl instanceof DropTable) {
             $tables = array_values(array_filter($ddl->tables, $inside));

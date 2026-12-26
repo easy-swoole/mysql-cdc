@@ -62,6 +62,57 @@ final class SchemaDecoderTest extends MySqlTestCase
         });
     }
 
+    /** S410、S411。源端的同名条件建表只产生提示，但仍会写入 QUERY。 */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testViewNameReuseMapsRealColumn(bool $beforeSnapshot): void
+    {
+        $this->runInCoroutine(function () use ($beforeSnapshot): void {
+            $sql = new Connection($this->config);
+            $sql->connect();
+            $name = 'report_' . bin2hex(random_bytes(5));
+            $view = "CREATE VIEW {$name} AS SELECT 1 AS n";
+            try {
+                if ($beforeSnapshot) {
+                    $sql->query($view);
+                }
+                $cdc = new MysqlCdc($this->config);
+                $start = $cdc->initialize();
+                if (!$beforeSnapshot) {
+                    $sql->query($view);
+                }
+                $sql->query("CREATE TABLE IF NOT EXISTS {$name}(dummy INT)");
+                self::assertSame(1050, (int) $sql->query('SHOW WARNINGS')[0]['Code']);
+                $sql->query("DROP VIEW {$name}");
+                $create = "CREATE TABLE IF NOT EXISTS {$name}(id INT)";
+                $sql->query($create);
+                $sql->query("INSERT INTO {$name} VALUES (7)");
+                $row = $cdc->rows(StartupMode::RESUME)->current();
+                self::assertSame(['id' => 7], $row->after);
+                self::assertSame($beforeSnapshot, isset($start->schemaMetadata['views'][$name]));
+                $seen = [];
+                $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, &$seen): void {
+                    $event = $tx->getEvents()[0];
+                    if ($tx->isDdl()) {
+                        $seen[] = $event->getSql();
+                    } else {
+                        $seen[] = $event->getAfter();
+                        self::assertStringContainsString('(`id`) VALUES (?)', $event->toSql()->sql);
+                        $cdc->stop();
+                    }
+                })->subscribe(StartupMode::RESUME);
+                self::assertSame([$create, ['id' => 7]], $seen);
+                $saved = (new MysqlCdc($this->config))->getCheckpoint();
+                self::assertSame('id', $saved->tables[$name][0]['COLUMN_NAME']);
+                self::assertArrayNotHasKey($name, $saved->schemaMetadata['views'] ?? []);
+            } finally {
+                $sql->query("DROP VIEW IF EXISTS {$name}");
+                $sql->query("DROP TABLE IF EXISTS {$name}");
+                $sql->close();
+            }
+        });
+    }
+
     /** S408、S409。建表和改表后停在 DDL 位点，重开 SQLite 验证第一行及可写列。 */
     public function testResumeWithNamedColumnChecksAndBooleanExpressions(): void
     {

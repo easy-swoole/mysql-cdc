@@ -22,6 +22,7 @@ final class TablePlan
     private array $automatic = [];
     /** @var list<Column> */
     private array $primaryKey = [];
+    private ?string $insertColumns = null;
 
     public static function forTable(Table $table): self
     {
@@ -49,6 +50,24 @@ final class TablePlan
             }
             $this->primaryKey[] = $column;
         }
+    }
+
+    public static function quote(string $name): string
+    {
+        return '`' . str_replace('`', '``', $name) . '`';
+    }
+
+    /** LIKE 和改名可以共享 Table，目标库表名和参数表达式仍由每行决定。 */
+    public function insertColumns(): string
+    {
+        if ($this->insertColumns === null) {
+            $names = [];
+            foreach ($this->writable as $column) {
+                $names[] = self::quote($column->name);
+            }
+            $this->insertColumns = implode(', ', $names);
+        }
+        return $this->insertColumns;
     }
 
     /**

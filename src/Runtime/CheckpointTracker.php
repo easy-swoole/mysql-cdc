@@ -110,7 +110,7 @@ final class CheckpointTracker
     public function record(Transaction $tx): ?SourceInfo
     {
         $this->confirm($tx);
-        if ($tx->isXa() || $tx->isDdl()) {
+        if ($tx->isXa() || $tx->isDdl() || $tx->schemaMetadata !== null) {
             return $this->savePosition($this->file, $this->processed, $tx);
         }
         // 跳转只发布验证过的目标边界，普通事务仅需保留末笔时间及标识。

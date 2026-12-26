@@ -27,10 +27,16 @@ final class SchemaSnapshotReader
             WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
             ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION");
         $tables = [];
-        $metadata = [
-            'collation' => ($this->query)('SELECT @@collation_database AS db_collation')[0]['db_collation'],
-            'tables' => [],
-        ];
+        // 与库默认排序规则一起读名称，即使库里没有视图也会返回一行。
+        $database = ($this->query)("SELECT d.db_collation, v.TABLE_NAME
+            FROM (SELECT @@collation_database AS db_collation) d
+            LEFT JOIN information_schema.TABLES v ON v.TABLE_SCHEMA = DATABASE() AND v.TABLE_TYPE = 'VIEW'");
+        $metadata = ['collation' => $database[0]['db_collation'], 'tables' => []];
+        foreach ($database as $row) {
+            if (isset($row['TABLE_NAME'])) {
+                $metadata['views'][$row['TABLE_NAME']] = true;
+            }
+        }
         foreach ($rows as $row) {
             $name = $row['TABLE_NAME'];
             if (!isset($tables[$name])) {

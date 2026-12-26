@@ -6,7 +6,7 @@
 
 | 查找方向 | 记录 |
 |---|---|
-| 当前格式的历次回归 | [换源通知](#source-notification-results) · [订阅源状态](#source-state-results) · [管理选址与断线地址](#source-address-results) · [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
+| v11 的历次回归 | [停止、确认和结构复用](#session-results) · [换源通知](#source-notification-results) · [订阅源状态](#source-state-results) · [管理选址与断线地址](#source-address-results) · [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
 | 旧索引方案 | [v10 与 GIPK](#key-part-results) · [分权](#index-lifecycle-results) · [压缩表](#compressed-probe-results) · [临时表](#index-probe-results) |
 | 字段、DDL 和事务边界 | [成员和结构](#member-results) · [异常与确认](#contract-results) · [展开限制](#boundary-results) · [默认值](#ddl-default-results) |
 | 消费与观测 | [换源与载荷](#handoff-results) · [命名](#interface-results) · [生命周期](#lifecycle-results) · [扩展事件](#extended-results) · [运行指标](#metrics-results) |
@@ -17,6 +17,25 @@
 ## v11 断点与 v7 XA 载荷
 
 `acc59ad` 之后的主键方案只保存真实主键。v10 断点和 v6 待决 XA 载荷不兼容，旧索引探测、逐表并发采集和自动唯一键定位均已退出当前验收。当前范围见 [历史结构与主键](../RFC.md#schema-contract)和[显式定位列](../RFC.md#locator)。
+
+<a id="session-results"></a>
+
+### 停止、确认和结构复用 · S396 至 S409
+
+基于 `c6cd8e3` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。两版 MySQL 分别使用独立的 Docker GTID 主备，覆盖受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建容器。
+
+| 环境与套件 | 测试数 | 断言数 |
+|---|---:|---:|
+| MySQL 8.0.46 unit、integration、compatibility | 4,955 | 75,953 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,955 | 75,956 |
+| Docker 恢复，两版合计 | 4 | 354 |
+
+表内合计 **9,914 次测试执行，152,263 次断言**，全部通过，无跳过。两版重复运行相同用例。另以 TLS `verify_ca` 复跑主备切换，每版通过 2 项、258 次断言。[十万行构造流](../tests/Workload/RowStreamTest.php)通过 4 项、26 次断言，逐笔与每千笔确认得到相同终点。两项专项均未计入表内。
+
+- S396 至 S400。[文件 I/O 测试](../tests/Unit/SubscriptionStopTest.php)在独立进程用 Fiber 控制停止时点，实际写入文件及 SQLite。XA COMMIT 和 ROLLBACK 均停在 438，重开后各交付一次并确认到 540。[内部事件测试](../tests/Unit/TransactionPayloadTest.php)使用未压缩的事务载荷构造相同的展开路径，停止后未触发下一事件的 45 字节上限。[TLS 重置与证书错误分类](../tests/Unit/SubscriptionRetryTest.php)使用驱动异常注入，实机 TLS 专项验证正常证书连接和主备切换。
+- S401 至 S404。[真实主备](../tests/Integration/GtidFailoverTest.php)切换后的首组是 XA 终态，DURABLE 内已处理 1 笔、交付 1 行、连续失败为 0，确认位置等于处理位置。[回环复制流](../tests/Unit/SubscriptionRunnerTest.php)验证批量 100 时首组尚未提交，断线后按旧断点重放。[构造流](../tests/Unit/GtidRecoveryTest.php)验证轮转、缺失决策、到期刷新、地址别名和未注册监听器的计数。
+- S405 至 S407。两版 [XA 实测](../tests/Integration/XaTest.php)均在准备后重建订阅，512 个单行块逐行核对值、顺序、来源 SQL，共用一个历史表对象。[双表交替](../tests/Unit/XaChunkTest.php)复用两个对象。[编号冲突与淘汰](../tests/Unit/EventCodecTest.php)及[匿名文件交错读取](../tests/Unit/EventBufferTest.php)使用构造数据。
+- S408、S409。两版对照 MySQL 字典，并在 [DDL 后重开断点](../tests/Integration/SchemaDecoderTest.php)。首行八列依次为 `1, -3, 4, 9, 5, 4, 13, 1`，生成 INSERT 的参数仅含 `[1, -3, 4, 9]`。
 
 <a id="source-notification-results"></a>
 

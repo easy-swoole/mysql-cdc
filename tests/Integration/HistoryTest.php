@@ -76,6 +76,98 @@ final class HistoryTest extends MySqlTestCase
         return $received;
     }
 
+    /** S416。目标后只有视图消失，当前字典也不能用来解码该目标之后的日志。 */
+    public function testResetRejectsMissingHistoricalView(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            if ($sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需要 GTID');
+            }
+            $sql->query("CREATE VIEW {$t}_view AS SELECT 1 AS n");
+            try {
+                $cdc->initialize();
+                $sql->query("INSERT INTO {$t} VALUES (1)");
+                $target = self::next($cdc)->getGtid();
+                $before = $cdc->getCheckpoint();
+                $sql->query("DROP VIEW {$t}_view");
+                try {
+                    $cdc->reset(afterGtid: $target);
+                    self::fail('不能把没有视图的当前结构套用到历史位点');
+                } catch (BootstrapException $error) {
+                    self::assertStringContainsString('目标 GTID', $error->getMessage());
+                }
+                self::assertEquals($before, (new MysqlCdc($this->config))->getCheckpoint());
+            } finally {
+                $sql->query("DROP VIEW IF EXISTS {$t}_view");
+            }
+        }, 'id INT PRIMARY KEY');
+    }
+
+    /** S410、S413、S415。改名交换对象类型后重启，跳转必须使用当时的视图名。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testViewAndBaseTableSwapAcrossRestartAndSeek(bool $gtid): void
+    {
+        $this->config->setGtidMode($gtid);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t) use ($gtid): void {
+            if ($gtid && $sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需要 GTID');
+            }
+            $v = $t . '_view';
+            $archive = $t . '_archive';
+            $this->config->setTables([$t]);
+            try {
+                $sql->query("CREATE VIEW {$v} AS SELECT 1 AS n");
+                $first = $cdc->initialize();
+                self::assertArrayNotHasKey($v, $first->tables);
+                self::assertTrue($first->schemaMetadata['views'][$v]);
+                self::assertSame($first->schemaMetadata, $cdc->syncSchema()->schemaMetadata);
+                $sql->query("RENAME TABLE {$v} TO {$v}_next");
+                $rename = "RENAME TABLE {$t} TO {$t}_tmp, {$v}_next TO {$t}, {$t}_tmp TO {$archive}";
+                $sql->query($rename);
+                $sql->query("INSERT INTO {$archive} VALUES (31)");
+                $sql->query("CREATE TABLE IF NOT EXISTS {$t}(dummy INT)");
+                $sql->query("DROP VIEW {$t}");
+                $sql->query("CREATE TABLE IF NOT EXISTS {$t}(new_id INT)");
+                $logs = $sql->query('SHOW BINARY LOGS');
+                $target = end($logs);
+                $sql->query("INSERT INTO {$t} VALUES (42)");
+
+                $event = self::next($cdc)->getEvents()[0];
+                self::assertSame($rename, $event->getSql());
+                self::assertNull($event->getTable());
+                self::assertSame([$t, $t . '_tmp'], array_column($event->getDdlOperations(), 'table'));
+                self::assertSame([$t . '_tmp', $archive], array_column($event->getSchemaChanges(), 'afterTable'));
+                $this->config->setTables([]);
+                $reader = new MysqlCdc($this->config);
+                $saved = $reader->getCheckpoint();
+                self::assertTrue($saved->schemaMetadata['views'][$t]);
+                self::assertArrayNotHasKey($t, $saved->tables);
+                self::assertArrayNotHasKey($t . '_tmp', $saved->tables);
+                self::assertSame(['old_id' => 31], self::next($reader)->getEvents()[0]->getAfter());
+                $reader = new MysqlCdc($this->config);
+                if ($gtid) {
+                    foreach ($reader->events(StartupMode::RESUME) as $raw) {
+                        if ($raw->type === EventType::GTID && $raw->nextPosition > (int) $target['File_size']) {
+                            $id = $raw->data->identifier();
+                            break;
+                        }
+                    }
+                    $next = $reader->seekToGtid($id);
+                } else {
+                    $next = $reader->seekToPosition($target['Log_name'], (int) $target['File_size']);
+                }
+                self::assertSame((int) $target['File_size'], $next->position);
+                self::assertArrayNotHasKey($t, $next->schemaMetadata['views'] ?? []);
+                self::assertSame('new_id', $next->tables[$t][0]['COLUMN_NAME']);
+                self::assertSame(['new_id' => 42], self::next(new MysqlCdc($this->config))->getEvents()[0]->getAfter());
+            } finally {
+                $sql->query("DROP VIEW IF EXISTS {$t}, {$v}, {$v}_next");
+                $sql->query("DROP TABLE IF EXISTS {$archive}, {$t}_tmp");
+            }
+        }, 'old_id INT PRIMARY KEY');
+    }
+
     #[TestWith([false])]
     #[TestWith([true])]
     public function testSeekToPositionRetainsSchemaAndPreparedRows(bool $gtid): void

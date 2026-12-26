@@ -204,7 +204,7 @@ final class QueryRoutingTest extends SubscriptionTestCase
         $events = [$this->query('BEGIN'), $this->query('CREATE TABLE other.t (id INT)'),
             ...$this->insert('t', 8, 'other'), $this->query('COMMIT'),
             $this->query('CREATE DEFINER=`u`@`%` PROCEDURE p() BEGIN DROP TABLE t; END'),
-            $this->query('CREATE OR REPLACE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW v AS SELECT * FROM t'),
+            $view = $this->query('CREATE OR REPLACE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW v AS SELECT * FROM t'),
             $this->query('BEGIN'), ...$this->insert('t', 9), $this->query('COMMIT')];
         $seen = [];
         $this->session->subscribe($this->initial, $events, $this->store,
@@ -212,7 +212,8 @@ final class QueryRoutingTest extends SubscriptionTestCase
                 $seen[] = $tx->getEvents()[0]->getAfter();
             }));
         self::assertSame([['id' => 9]], $seen);
-        self::assertSame([$this->initial->position, $this->position], $this->writes());
+        self::assertSame([$this->initial->position, $view->nextPosition, $this->position], $this->writes());
+        self::assertSame(['v' => true], $this->store->load()->schemaMetadata['views']);
         self::assertSame($this->initial->tables, $this->store->load()->tables);
     }
 }

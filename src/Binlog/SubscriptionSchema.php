@@ -16,6 +16,8 @@ use EasySwoole\MysqlCdc\Schema\SchemaException;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Schema\Statement\AlterTable;
 use EasySwoole\MysqlCdc\Schema\Statement\CreateTable;
+use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
+use EasySwoole\MysqlCdc\Schema\Statement\ViewNames;
 use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 
@@ -83,16 +85,41 @@ final class SubscriptionSchema
             $query->explicitDefaultsForTimestamp ?? true,
             $query->serverCollation,
         );
+        $views = $this->repository->views($db);
         $changes = $this->repository->applyStatement($query->database, $statement, $defaults);
-        return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes,
-            $this->repository->databaseCollation($db), $singleTable, DdlOperations::from($statement, $this->context));
+        if (!$changes && ($statement instanceof ViewNames || $statement instanceof RenameTable
+            || $statement instanceof CreateTable)) {
+            return $views === $this->repository->views($db) ? QueryKind::IGNORED : QueryKind::VIEW_NAMES;
+        }
+        return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes, $singleTable,
+            DdlOperations::from($statement, $this->context, $changes));
+    }
+
+    /** 结构提交与事件交付独立。纯索引等操作不改结构，纯视图改名则只改结构头。 */
+    public function checkpointMetadata(ChangeEvent|QueryKind|XaCommand $query): ?array
+    {
+        if ($query === QueryKind::VIEW_NAMES) {
+            return $this->repository->databaseMetadata($this->context->database);
+        }
+        if (!$query instanceof ChangeEvent) {
+            return null;
+        }
+        $changes = $query->getSchemaChanges();
+        foreach ($changes as $change) {
+            if ($change->hasStructureChange()) {
+                return $this->repository->databaseMetadata($this->context->database);
+            }
+        }
+        // 库级语句即使没有表也会改变默认排序规则或删除标记。
+        return $changes ? null : $this->repository->databaseMetadata($this->context->database);
     }
 
     private function checkForeignKeys(string $db, CreateTable|AlterTable $statement): void
     {
-        // 已有表的可选建表仍交付 DDL，但没有新增任何约束。
+        // 基表或视图已占用名称时，条件建表没有实际新增约束。
         if ($statement instanceof CreateTable && $statement->optional
-            && $this->repository->hasTable($db, $statement->table->name)) {
+            && ($this->repository->hasTable($db, $statement->table->name)
+                || isset($this->repository->views($db)[$this->context->normalize($statement->table->name)]))) {
             return;
         }
         foreach ($statement->operations as $operation) {

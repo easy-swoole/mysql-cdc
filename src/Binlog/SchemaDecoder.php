@@ -133,7 +133,7 @@ final class SchemaDecoder
                     $this->statement->reset();
                     $query = $this->schema->apply($data, $this->version, $event->timestamp);
                     $check?->accept($event, $this->file, $query);
-                    return $assembler?->accept($event, $this->file, $query);
+                    return $assembler?->accept($event, $this->file, $query, $this->schema->checkpointMetadata($query));
                 case EventType::ROWS_QUERY:
                     $this->statement->reset($data);
                     break;

@@ -18,7 +18,7 @@ final class Checkpoint
         public readonly string $file,
         public readonly int $position,
         public readonly array $tables,
-        /** 表默认排序规则、有序主键及数据库默认排序规则。 */
+        /** 表默认排序规则、有序主键、库默认排序规则及视图名称集合。 */
         public readonly array $schemaMetadata,
         /** 源端 lower_case_table_names 的原始值。 */
         public readonly int $lowerCaseTableNames,

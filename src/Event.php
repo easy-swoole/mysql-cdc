@@ -21,8 +21,6 @@ final class Event
         private readonly int $timestamp,
         private readonly RowsQuery|string|null $sql,
         private readonly array $schemaChanges,
-        /** @internal DDL 后的库默认排序规则，删库后为 null。 */
-        public readonly ?string $databaseCollation,
         private readonly array $ddlOperations = [],
         /** @internal 仅按列名保留非 NULL 的 ENUM 序号和 SET 掩码。 */
         public readonly array $beforeMembers = [],
@@ -37,17 +35,17 @@ final class Event
         array $beforeMembers = [], array $afterMembers = [],
     ): self {
         return new self($type, $database, $table, $schema, $before, $after, $timestamp,
-            is_string($sql) ? new RowsQuery($sql) : $sql, [], null, [], $beforeMembers, $afterMembers);
+            is_string($sql) ? new RowsQuery($sql) : $sql, [], [], $beforeMembers, $afterMembers);
     }
 
     /** @internal */
     public static function ddl(
-        string $database, string $sql, int $timestamp, array $changes, ?string $collation, bool $singleTable,
+        string $database, string $sql, int $timestamp, array $changes, bool $singleTable,
         array $operations = [],
     ): self {
         $single = $singleTable ? $changes[0] : null;
         return new self(EventType::DDL, $database, $single?->afterTable ?? $single?->beforeTable,
-            $single?->afterSchema ?? $single?->beforeSchema, null, null, $timestamp, $sql, $changes, $collation, $operations);
+            $single?->afterSchema ?? $single?->beforeSchema, null, null, $timestamp, $sql, $changes, $operations);
     }
 
     public function getType(): EventType

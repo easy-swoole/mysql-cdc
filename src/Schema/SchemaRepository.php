@@ -16,6 +16,8 @@ final class SchemaRepository
     /** @var array<string,array<string,Table>> */
     private array $tables = [];
     private array $collations = [];
+    /** @var array<string,array<string,true>> */
+    private array $views = [];
 
     /** 只有源实例 lower_case_table_names=1 时才启用小写存储。 */
     public function __construct(private readonly bool $lowerCaseTableNames = false)
@@ -56,6 +58,15 @@ final class SchemaRepository
             }
             $loaded[$name] = SnapshotCodec::decodeTable($columns, $definition);
         }
+        $views = [];
+        foreach ($metadata['views'] ?? [] as $name => $_) {
+            $name = $this->normalize((string) $name);
+            if (isset($loaded[$name])) {
+                throw new SchemaException("载入结构时表和视图重名：{$database}.{$name}");
+            }
+            $views[$name] = true;
+        }
+        $this->views[$database] = $views;
         $this->tables[$database] = $loaded;
         $this->collations[$database] = $metadata['collation'];
     }
@@ -64,6 +75,26 @@ final class SchemaRepository
     public function tables(string $database): array
     {
         return $this->tables[$this->normalize($database)] ?? [];
+    }
+
+    /** @internal 视图共享基表的名称空间，但不占用列定义。 */
+    public function views(string $database): array
+    {
+        return $this->views[$this->normalize($database)] ?? [];
+    }
+
+    /** @internal 只冻结本次确认的库级状态，基表定义由增量变化单独写入。 */
+    public function databaseMetadata(string $database): array
+    {
+        $database = $this->normalize($database);
+        if (!isset($this->tables[$database])) {
+            return ['dropped' => true];
+        }
+        $metadata = ['collation' => $this->collations[$database] ?? 'utf8mb4_0900_ai_ci'];
+        if (!empty($this->views[$database])) {
+            $metadata['views'] = $this->views[$database];
+        }
+        return $metadata;
     }
 
     public function databaseCollation(string $database): ?string
@@ -98,7 +129,8 @@ final class SchemaRepository
         string $database, DdlStatementInterface $statement, DdlDefaults $defaults = new DdlDefaults(),
     ): array {
         $applier = new SchemaApplier(new SchemaContext($database, $this->lowerCaseTableNames), $defaults);
-        [$this->tables, $this->collations, $changes] = $applier->apply($statement, $this->tables, $this->collations);
+        [$this->tables, $this->collations, $changes, $this->views] =
+            $applier->apply($statement, $this->tables, $this->collations, $this->views);
         return $changes;
     }
 
@@ -107,6 +139,9 @@ final class SchemaRepository
     {
         $database = $this->normalize($database);
         $tables = $this->tables[$database] ?? throw new SchemaException("数据库不存在：{$database}");
-        return SnapshotCodec::encode($tables, $this->collations[$database] ?? 'utf8mb4_0900_ai_ci');
+        $metadata = $this->databaseMetadata($database);
+        $snapshot = SnapshotCodec::encode($tables, $metadata['collation']);
+        $snapshot['metadata'] += $metadata;
+        return $snapshot;
     }
 }

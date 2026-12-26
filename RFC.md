@@ -2,7 +2,7 @@
 
 **状态为开发草案。** 本文约定支持范围、验收输入、预期结果和支持边界。模块分工、状态转换和实现取舍见 [design.md](design.md)。已有实测只代表记录当时的工作区。
 
-**当前格式为 v11 断点和 v7 待决 XA 载荷。** 开发期不迁移旧格式。重新建点前需先对齐下游和起点，处理未结束的 XA。重置会放弃原有积压。
+**当前格式为 v12 断点和 v7 待决 XA 载荷。** 开发期不迁移旧格式。重新建点前需先对齐下游和起点，处理未结束的 XA。重置会放弃原有积压。
 
 | 阅读目的 | 入口 |
 |---|---|
@@ -344,7 +344,15 @@ Schema 维护按位点解码、识别事务行为及生成 SQL 所需的历史�
 | 二级索引 | 识别普通、唯一、函数、全文、空间索引及其相关语法。不维护索引目录、算法、自动名称、外键支持索引来源或覆盖淘汰关系。有序主键成员见 `Table::$primaryKey` |
 | 外键 | 保留 `setCheckCascadingForeignKeys(true)` 的采集及增量检查。是否可能缺失级联行事件与外键由哪个索引支持无关 |
 
-**采集。** 首次建点、`reset()`（含指定 GTID）和 `syncSchema()` 每次采集只用一条字典查询连接。批量读取 `COLUMNS` 与 `TABLES`、库默认排序规则和以下主键清单。按表名和键内序号组装，`SUB_PART` 标识前缀，`COLLATION` 的 D 标识降序。`COLUMN_KEY=PRI` 可能来自非空唯一键，也不能说明联合主键顺序。MySQL 8.0.30 起在采集会话显式开启 GIPK 可见性。
+<a id="view-names"></a>
+
+**同库的基表和 SQL 视图。** 按位点保留订阅库视图名称集合，和基表使用相同的库名、表名大小写规则。视图没有可解码的行，不保存 SELECT 定义、依赖关系和字段。这里的 VIEW 与组复制 VIEW_CHANGE 各自独立。[验收 S410 至 S416](#view-insert-cases)。
+
+- 初始化、重置和刷新批量读取名称，续读及跳转按历史顺序演进。CREATE、CREATE OR REPLACE 登记名称，ALTER VIEW 不改名称，DROP VIEW 只删除对应的视图，删库清空。名称实际变化随本组位点和 GTID 原子确认，纯视图操作不交付业务事件。名称未变的纯视图语句按空组处理。
+- `CREATE TABLE IF NOT EXISTS` 遇到已有视图时不新建基表、不发布基表事件。遇到已有基表仍按 S360 交付。`DROP TABLE IF EXISTS` 不删除同名视图。未知改名来源停止，不能把缺表直接当成视图。
+- `RENAME TABLE` 按原顺序处理每对名称。混合语句只交付一次，保留完整原文，仅基表进入结构变化及操作清单，单表属性按原语句判断。失败时不发布任何中间状态。原有跨订阅库限制不变。指定 GTID 重置时，目标之后有影响订阅库名称集合的 DDL 同样拒绝套用当前字典。
+
+**采集。** 首次建点、`reset()`（含指定 GTID）和 `syncSchema()` 每次采集只用一条字典查询连接。批量读取 `COLUMNS` 与 `TABLES`、库默认排序规则与视图名称、以下主键清单。采集账号需能看到整个订阅库的基表和视图。按表名和键内序号组装，`SUB_PART` 标识前缀，`COLLATION` 的 D 标识降序。`COLUMN_KEY=PRI` 可能来自非空唯一键，也不能说明联合主键顺序。MySQL 8.0.30 起在采集会话显式开启 GIPK 可见性。
 
 ```sql
 SELECT TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, COLLATION
@@ -357,7 +365,7 @@ ORDER BY TABLE_NAME, SEQ_IN_INDEX;
 
 **演进。** 按日志顺序应用列和主键变更，覆盖内联定义、联合键、删键换键、改名、同名重建、重排及 `CREATE TABLE ... LIKE`。同一条 ALTER 中逐项识别二级索引子句，继续处理其余列、主键、表属性及外键操作。纯二级索引 DDL 仍按现有过滤和事务规则交付原文及操作对象，回调成功后立即合并确认进度，无需改写表定义或结构头。跳转时这类 DDL 不触发结构复制。见 [S364 至 S366](#evolution-cases)。无法可靠确定字段或主键时停止，不跳过后推进。
 
-**恢复。** 断点、待决 XA 准备段及大事务文件使用一致的历史结构定义。DDL 确认时原子发布位点与结构，刷新不得改写待决 XA 的历史定义。结构格式发生不兼容变更时同步更新断点和 XA 版本，拒绝旧格式，不迁移、不自动重置。调用方指定的 SQL 定位列不进快照。
+**恢复。** 断点、待决 XA 准备段及大事务文件使用一致的历史结构定义。DDL 确认时原子发布位点与结构，刷新不得改写待决 XA 的历史定义。结构格式发生不兼容变更时更新受影响的格式版本，拒绝旧格式，不迁移、不自动重置。调用方指定的 SQL 定位列不进快照。
 
 <a id="ddl-scope"></a>
 
@@ -526,7 +534,7 @@ $config->setCheckpointInterval(1000);  // 默认 1000，毫秒
 
 两项均为正整数。批量为 1 时逐笔确认普通业务事务。大于 1 时，数量达到上限或首笔等待达到刷新时间就合并确认。消费循环收到后续事件或心跳时才检查时间阈值。若回调耗时超过刷新间隔，组件不会在回调期间通过定时器提交本笔断点。普通回滚按相同规则计数。普通空事务独立计数，沿用 1,000 笔或 1 秒的规则。任一条件触发时一起保存最新完整边界。未特别指定的场景使用默认配置。
 
-- 含 DDL 的事务、所有 XA 阶段、明确跳过的缺失 XA 结束段及已验证的轮转立即合并此前进度。结构变化和待决分支变化仍与对应位置原子提交。
+- 交付 DDL 或改变视图名称集合的事务、所有 XA 阶段、明确跳过的缺失 XA 结束段及已验证的轮转立即合并此前进度。结构变化和待决分支变化仍与对应位置原子提交。
 - 正常停止刷新已处理进度。异常直接停止，不在清理时补写。重启可能重复交付上次落盘后已处理的事务，应用应按结束段 GTID 或同一历史内的事务位置去重。源端必须保留从持久化位置起所需的日志。
 - `events()` 和 `rows()` 不确认消费进度。两种跳转均只演进目标组之前的前缀。普通 DML 和普通空组只在内存登记进度。DDL、XA、明确跳过的缺失结束段和轮转按规则更新工作库进度。纯二级索引 DDL 仍写进度，但不触发结构表复制或结构头重写。目标复核成功后才发布正式断点。
 
@@ -537,8 +545,9 @@ $config->setCheckpointInterval(1000);  // 默认 1000，毫秒
 | 订阅收到的组或边界 | 业务回调 | 确认时机 | S、X 的变化 |
 |---|---|---|---|
 | 普通提交或回滚，有事件 | 1 次 | 业务批次 | 均不变 |
-| 普通空组，含独立视图组 | 无 | 空组批次 | 均不变 |
-| 订阅库 DDL | 1 次 | 立即 | 按 DDL 更新 S，纯二级索引不重写 S |
+| 普通空组、组复制独立 VIEW_CHANGE 组、名称未变的纯视图语句 | 无 | 空组批次 | 均不变 |
+| 仅改变订阅库 SQL 视图名称集合 | 无 | 立即 | 更新 S 的结构头，X 不变 |
+| 订阅库基表或库级 DDL | 1 次 | 立即 | 按 DDL 更新 S，纯二级索引不重写 S |
 | 两阶段 XA 准备 | 无 | 立即 | 增加 X 中的分支，零行也保留记录 |
 | 已有准备记录的 XA 终态 | 有事件时 1 次 | 立即 | 删除对应分支，按准备时的结构交付 |
 | 单阶段提交或本段直接回滚 | 有事件时 1 次 | 立即 | 不增加待决分支 |
@@ -709,6 +718,8 @@ GTID 模式要求各节点开启 `gtid_mode=ON` 和 `log_replica_updates=ON`（8
 <a id="sql-replay"></a>
 
 ## 9. SQL 生成与逆向事件
+
+**INSERT 列清单复用。** 首次生成 INSERT 时构造转义后的可写列名串，后续同一历史表结构可复用。每次按事件重建目标库表、表达式、参数和占位符位置。逆向 INSERT 同样适用。不缓存完整 SQL、行值或预处理句柄。见 [S417 至 S419](#view-insert-cases)。
 
 **先选事件顺序，再决定如何处理每个事件。** `getEvents()` 已经提供原始事件。`toBackEvents()` 负责把一笔事务转换为可用于恢复的事件列表。两个列表里的事件都可以直接交给其他下游，只有需要 MySQL 语句时才调用 `toSql()`。设计见[SQL 生成](design.md#sql-design)，验收见 [S51 至 S60](#sql-cases)。
 
@@ -1011,7 +1022,7 @@ flowchart LR
 
 ### 按场景查找用例
 
-编号沿用原清单，按主题可跨段查找。同一个场景只计一次。S80 未分配。[S310 至 S327](#index-probe-cases) 和 [S334、S335、S337、S339](#key-parts) 保留退役说明，不计入通过数或计划数。当前有 **386 个有效 S 编号**，另有 [V01 至 V10](#capacity) 的独立负载方案。
+编号沿用原清单，按主题可跨段查找。同一个场景只计一次。S80 未分配。[S310 至 S327](#index-probe-cases) 和 [S334、S335、S337、S339](#key-parts) 保留退役说明，不计入通过数或计划数。当前有 **396 个有效 S 编号**，另有 [V01 至 V10](#capacity) 的独立负载方案。
 
 | 主题 | 可从这些用例开始 |
 |---|---|
@@ -1023,6 +1034,7 @@ flowchart LR
 | 重连、换源和入口 | [S121 至 S130](#disconnect-cases) · [S163 至 S185](#failover-cases) · [S192 至 S197](#subscription-callback-cases) · [S198 至 S209](#refactor-cases) · [S292 至 S301](#contract-cases) · [S370 至 S377](#source-address-cases) |
 | 运行状态、过滤和资源 | [S131 至 S144](#runtime-cases) · [S145 至 S158](#buffer-cases) · [S219 至 S226](#access-cases) · [S227 至 S235](#metrics-cases) · [S378 至 S385](#source-state-cases) · [S386 至 S395](#source-notification-cases) |
 | 停止、确认和结构复用 | [S396 至 S409](#session-cases) |
+| 视图名称和 INSERT 列清单 | [S410 至 S419](#view-insert-cases) |
 
 <a id="verification"></a>
 
@@ -1098,7 +1110,8 @@ flowchart LR
 | [S370 至 S377](#source-address-cases) | [双版本主备、断线恢复与模拟连接](docs/verification-history.md#source-address-results) | [管理选址与断线归因](design.md#source-address) |
 | [S378 至 S385](#source-state-cases) | [双版本主备及运行状态验证](docs/verification-history.md#source-state-results) | [运行中的源与确认次数](design.md#source-state) |
 | [S386 至 S395](#source-notification-cases) | [主备、回环与提交后异常](docs/verification-history.md#source-notification-results) | [通知与故障边界](design.md#source-notification) |
-| [S396 至 S409](#session-cases) | [本轮验证](#session-results) | [订阅边界](design.md#session-boundaries) |
+| [S396 至 S409](#session-cases) | [停止、确认和结构复用](docs/verification-history.md#session-results) | [订阅边界](design.md#session-boundaries) |
+| [S410 至 S419](#view-insert-cases) | [本轮验证](#view-insert-results) | [名称演进](design.md#view-names) · [SQL 构造](design.md#sql-design) |
 
 <a id="basic-cases"></a>
 
@@ -1132,7 +1145,7 @@ flowchart LR
 | S17 | XA 分支 A 持有 id=1，普通事务 B 写 id=2。在回调中分别制造锁等待和死锁 | 1205 或 1213 向上传播。保留 A 的准备段，重试依次收到 id=2、id=1，待决数归零 | [XaTest](tests/Integration/XaTest.php) · `testSourceLockWaitInCallbackLeavesPreviousPrepareRecoverable`、`testCallbackDeadlockVictimCanRetryWhileXaIsPending` |
 | S18 | 重放 3 份各 40 个事件的 XA 日志，另注入准备段摘要错误、无效载荷和分支不匹配 | 匿名及带标签 GTID 正确恢复，单阶段提交直接交付。含订阅行的 XA 回滚应恢复原行并交付 ROLLED_BACK。损坏和不匹配的输入必须拒绝 | [离线 XaTest](tests/Unit/XaTest.php)、[用例来源](tests/fixtures/README.md) |
 | S19 | 1 笔跨 2 表事务包含 3 次插入、1 次更新、1 次删除。另以 2 行数据做 CREATE TABLE AS SELECT | 第一笔仅 1 次回调，事件依次为插入、插入、插入、更新、删除。建表事务先 DDL 再 2 行，一起确认 | [SubscribeTest](tests/Integration/SubscribeTest.php) · `testCommitGroupsStatementsAndOnlyWritesPositionForDml`、`testCreateSelectIncludesRowsBeforeAck` |
-| S20 | 回放本地、Canal 和 Maxwell 的 DDL 数据集，按数据集顺序执行，逐步重载快照 | 列序、类型、主键成员及引擎符合预期。合法但不支持的操作应停止。手写非法 SQL 的诊断细节不计入兼容性验收 | [DdlRegressionTest](tests/Unit/Schema/DdlRegressionTest.php)、[SchemaMysqlTest](tests/Integration/SchemaMysqlTest.php)、[样本数量及差异](tests/fixtures/README.md) |
+| S20 | 回放本地、Canal 和 Maxwell 的 DDL 数据集，按数据集顺序执行，逐步重载快照 | 列序、类型、主键成员及引擎符合预期。合法但不支持的操作应停止。手写非法 SQL 的诊断细节不计入兼容性验收 | [DdlRegressionTest](tests/Unit/Schema/DdlRegressionTest.php)、[SchemaMysqlTest](tests/Integration/SchemaMysqlTest.php)、[样本来源及历史统计](tests/fixtures/README.md)和[本轮视图预期](#view-insert-results) |
 
 <a id="rollback-cases"></a>
 
@@ -2806,6 +2819,26 @@ ALTER TABLE t DROP INDEX a;
 | S408 命名检查约束 | CREATE、ALTER ADD 使用 `qty INT CONSTRAINT ck_qty CHECK (qty >= 0)`，另测表级、NOT ENFORCED 和外库 | 列序和主键与源端一致，无额外结构。重载后可映射新列。外库语句只推进完整组 |
 | S409 布尔常量 | `g INT AS (n + TRUE) STORED`、FALSE 及名称为 TRUE 的反引号列，导出并重载 | 常量不加标识符引号，真实列名保留。未规范化表达式连同标志还原，生成列仍排除在写入列之外 |
 
+<a id="view-insert-cases"></a>
+
+### S410 至 S419　视图名称及 INSERT 列清单
+
+| 第一批 | 输入与动作 | 预期 |
+|---|---|---|
+| S410 采集和恢复 | 先建基表 orders 和视图 report，订阅账号仅有订阅库 SELECT 和复制权限，再初始化、重置、刷新及重开 SQLite | 表中只有 orders，名称集合只有 report。视图不占基表数，无逐表查询。v11 断点拒绝续读 |
+| S411 同名条件建表 | 创建视图 report，执行 `CREATE TABLE IF NOT EXISTS report(dummy INT)`，删除视图，再执行 `CREATE TABLE IF NOT EXISTS report(id INT)` 并插入 7 | 首次条件建表无基表变化，只有第二次交付建表。首行严格为 `['id' => 7]`，生成 SQL 只写 id。对照组无视图时首次应建 dummy |
+| S412 名称复用 | CREATE OR REPLACE、带 DEFINER 的 VIEW、ALTER VIEW、DROP TABLE IF EXISTS 同名视图、一次 DROP VIEW 多个名字、删库重建 | 只保存名称，未改名不重复写结构，DROP TABLE 不释放视图名。按源端大小写规则识别，重建库无遗留名称 |
+| S413 改名顺序 | 只选择 orders，执行纯视图改名，再做 `RENAME TABLE orders TO tmp, report TO orders, tmp TO archive` | 纯视图无回调。混合语句保留原文，getTable() 为空，只有 orders→tmp、tmp→archive 两项基表变化和操作。重启后 archive 可解码，orders 为视图 |
+| S414 原子性 | 未知来源、回调失败或 SQLite 写入失败，重开后重试 | 旧名称、列、位置及 GTID 集合一起保留，不出现临时名。重试成功后只发布最终状态 |
+| S415 重放 | 在视图改名后重开，再跳过 DROP VIEW 和建表，到下一笔写入之前 | 续读按旧位点的视图集合处理。跳转无业务回调，正式库只在成功后发布，首行映射新表字段 |
+| S416 范围与窗口 | 外库同名视图、跨订阅库改名、指定 GTID 后创建或删除视图、采集期间变更 | 外库独立变更无影响。跨界或不能证明目标名称集合适用时拒绝发布，不查询当前库猜历史 |
+
+| 第二批 | 输入与动作 | 预期 |
+|---|---|---|
+| S417 目标隔离 | CREATE TABLE LIKE 和 RENAME 复用同一 Table，交替生成新旧表 INSERT | 可写列顺序相同，库表名逐事件转义。ALTER 后使用新列清单，旧事件仍可生成原 SQL |
+| S418 值与位置 | 同一字符列交替 NULL 和非空，列名含反引号和问号，另含生成列 | 表达式依次为 `?` 和 `CONVERT(UNHEX(?) USING …)`。参数、纯文本和占位符位置正确，排除生成列 |
+| S419 宽表与逆向 | 重复生成宽表 INSERT，从 DELETE 生成逆向 INSERT，释放历史事件 | 两种路径参数顺序一致，缺列照常报错。旧 Table 能被回收，列清单不延长行或表的生命周期 |
+
 <a id="capacity"></a>
 
 ## 13. 规模与故障验收
@@ -2937,6 +2970,12 @@ vendor/bin/phpunit tests/Workload/FieldVolumeTest.php
 # CDC_SUBSCRIBER_USER 和 CDC_SUBSCRIBER_PASSWORD 指定受限读账号
 vendor/bin/phpunit tests/Integration/GtidFailoverTest.php
 
+# S410 至 S419。名称集合、字段映射、历史重置和 INSERT 列清单
+vendor/bin/phpunit tests/Unit/ViewNamesTest.php tests/Unit/SchemaSnapshotReaderTest.php tests/Unit/SqlTest.php
+vendor/bin/phpunit tests/Integration/HistoryTest.php tests/Integration/SchemaDecoderTest.php \
+  tests/Integration/BootstrapTest.php \
+  --filter 'testViewAndBaseTableSwapAcrossRestartAndSeek|testResetRejectsMissingHistoricalView|testViewNameReuseMapsRealColumn|testBatchCaptureWithSelectAndReplicationGrants'
+
 # S396 至 S400。模拟文件 I/O 让出执行权、载荷内部停止和 TLS 故障分类
 vendor/bin/phpunit tests/Unit/SubscriptionStopTest.php tests/Unit/SubscriptionRetryTest.php \
   tests/Unit/TransactionPayloadTest.php tests/Unit/RollbackTest.php tests/Unit/CheckpointBatchTest.php
@@ -2972,7 +3011,7 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 - 时间戳仅用于业务过滤与观测。原始提交时间、当前节点提交时间和事件时间可能缺失或不单调，不提供时间戳跳转。需要定位时由调用者记录明确的 GTID 或文件位置，沿用向前跳转及历史结构、XA 演进规则。
 - [物理位置](#final-boundaries)限制单文件内的下一读取偏移。GTID 模式仍须验证物理事件。该限制不等同于事务缓存限额。
 - 每实例单库单连接串行消费。调用者负责进程隔离和调度，建议大事务订阅独占常驻进程。SQLite、WAL 和订阅锁使用同一主机支持共享内存和文件锁的本地存储，不支持跨主机网络文件系统。初始化窗口内出现不允许的变更时停止发布，由调用者选择重试时机。
-- 开发阶段继续使用 v11 断点及 v7 XA 载荷。正式发布前明确后续格式升级策略。规模和故障验证见[负载方案](#capacity)。
+- 开发阶段使用 v12 断点及 v7 XA 载荷。正式发布前明确后续格式升级策略。规模和故障验证见[负载方案](#capacity)。
 
 组复制的特殊事件按 [S186 至 S191](#special-event-cases) 和 [V06](#special-event-workload) 分别验证。验证进度见[状态表](#verification)。
 
@@ -2984,38 +3023,34 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 - 版本注释沿用[词法用例](tests/Unit/Schema/LexerTest.php)。`/*!080034 INVISIBLE */` 在 8.0.46 留下 `4 INVISIBLE`，在 8.4.13 留下 `INVISIBLE`。不将 MODIFY 一概列为非法名称，也不为未经源端执行的重复改列语句扩展通用校验器。
 - 非正读取超时由 mysqli 的 Deadline 拒绝，不能将无效超时解释为关闭心跳。
 
-### 待决事项
-
-本轮保留四项待决。SQL 视图改名暂不维护视图清单，无法确定基表身份时停止。INSERT SQL 模板缓存、Runtime 目录细分、Buffer 与 RowsQuery 解耦均暂不实施。
-
 后续变更保留场景编号。先在本文件写明新的预期和反例，再把决定落到 [设计说明](design.md)、实现和 PHPUnit 用例中。实测记录注明提交或工作区版本，避免把旧结果沿用到新方案。
 
 <a id="baseline"></a>
 
 ## 15. 当前验证基线
 
-<a id="session-results"></a>
+<a id="view-insert-results"></a>
 
-### 停止、确认和结构复用 · S396 至 S409
+### 视图名称和 INSERT 列清单 · S410 至 S419
 
-基于 `c6cd8e3` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。两版 MySQL 分别使用独立的 Docker GTID 主备，覆盖受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建容器。
+基于 `b56c84c` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。两版 MySQL 分别使用独立的 Docker GTID 主备，覆盖受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建容器。
 
 | 环境与套件 | 测试数 | 断言数 |
 |---|---:|---:|
-| MySQL 8.0.46 unit、integration、compatibility | 4,955 | 75,953 |
-| MySQL 8.4.13 unit、integration、compatibility | 4,955 | 75,956 |
+| MySQL 8.0.46 unit、integration、compatibility | 4,974 | 76,096 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,974 | 76,099 |
 | Docker 恢复，两版合计 | 4 | 354 |
 
-表内合计 **9,914 次测试执行，152,263 次断言**，全部通过，无跳过。两版重复运行相同用例。另以 TLS `verify_ca` 复跑主备切换，每版通过 2 项、258 次断言。[十万行构造流](tests/Workload/RowStreamTest.php)通过 4 项、26 次断言，逐笔与每千笔确认得到相同终点。两项专项均未计入表内。
+表内合计 **9,952 次测试执行，152,549 次断言**，全部通过，无跳过。两版重复运行相同用例。另以 TLS `verify_ca` 复跑主备切换、受限账号、视图和跳转，每版通过 8 项、343 次断言。[十万行构造流](tests/Workload/RowStreamTest.php)通过 4 项、26 次断言，逐笔与每千笔确认得到相同终点。专项未计入表内。
 
-- S396 至 S400。[文件 I/O 测试](tests/Unit/SubscriptionStopTest.php)在独立进程用 Fiber 控制停止时点，实际写入文件及 SQLite。XA COMMIT 和 ROLLBACK 均停在 438，重开后各交付一次并确认到 540。[内部事件测试](tests/Unit/TransactionPayloadTest.php)使用未压缩的事务载荷构造相同的展开路径，停止后未触发下一事件的 45 字节上限。[TLS 重置与证书错误分类](tests/Unit/SubscriptionRetryTest.php)使用驱动异常注入，实机 TLS 专项验证正常证书连接和主备切换。
-- S401 至 S404。[真实主备](tests/Integration/GtidFailoverTest.php)切换后的首组是 XA 终态，DURABLE 内已处理 1 笔、交付 1 行、连续失败为 0，确认位置等于处理位置。[回环复制流](tests/Unit/SubscriptionRunnerTest.php)验证批量 100 时首组尚未提交，断线后按旧断点重放。[构造流](tests/Unit/GtidRecoveryTest.php)验证轮转、缺失决策、到期刷新、地址别名和未注册监听器的计数。
-- S405 至 S407。两版 [XA 实测](tests/Integration/XaTest.php)均在准备后重建订阅，512 个单行块逐行核对值、顺序、来源 SQL，共用一个历史表对象。[双表交替](tests/Unit/XaChunkTest.php)复用两个对象。[编号冲突与淘汰](tests/Unit/EventCodecTest.php)及[匿名文件交错读取](tests/Unit/EventBufferTest.php)使用构造数据。
-- S408、S409。两版对照 MySQL 字典，并在 [DDL 后重开断点](tests/Integration/SchemaDecoderTest.php)。首行八列依次为 `1, -3, 4, 9, 5, 4, 13, 1`，生成 INSERT 的参数仅含 `[1, -3, 4, 9]`。
+- S410、S411。两版均复现源端同名条件建表产生 1050 提示且写入 binlog。修复前，视图在采集前或采集后建立时，首行都被错误解码为 `['dummy' => 7]`。[修复后](tests/Integration/SchemaDecoderTest.php)两种时序的 `rows()` 和 `subscribe()` 都得到 `['id' => 7]`，只交付实际建表，生成的 INSERT 只写 id。[仅授予 SELECT 和复制权限](tests/Integration/BootstrapTest.php)可以初始化、重置和刷新。另以该权限在 MINIMAL、FULL 下复核同名建表及历史重置。
+- S412 至 S416。[历史恢复测试](tests/Integration/HistoryTest.php)在两版都验证了纯视图和混合改名。重启后归档表读到 `old_id=31`，按文件位置或 GTID 跳转后新表读到 `new_id=42`。目标 GTID 之后仅删除视图也会拒绝重置，旧断点保持不变。[构造流和 SQLite](tests/Unit/ViewNamesTest.php)覆盖回调异常、结构头写入失败、未知来源、大小写和采集窗口。Maxwell 的 6 条 DROP VIEW 和 1 条 ALTER VIEW 更新为不改变基表，两条截断输入仍拒绝，原始 SQL 保留。
+- S417 至 S419。[SQL 测试](tests/Unit/SqlTest.php)核对目标名、生成列、参数位置、弱引用回收和逆向写入。本地 PHP CLI 对同一事件预热 100 次，每组生成 5,000 次 INSERT，取 5 组中位数。8、128、512 个 INT 列分别从 14.6、166.7、676.2 毫秒降至 10.3、125.3、514.5 毫秒，128 个 VARCHAR(40) 列从 461.3 降至 423.7 毫秒。四组生成对象序列化结果逐组校验一致。计时仅含 `toSql()`。
 
+<a id="session-results"></a>
 <a id="source-notification-results"></a>
 <a id="source-state-results"></a>
 <a id="source-address-results"></a>
 <a id="evolution-results"></a>
 
-[换源通知](docs/verification-history.md#source-notification-results)、[运行状态](docs/verification-history.md#source-state-results)、[管理选址](docs/verification-history.md#source-address-results)和[三节点组复制](docs/verification-history.md#evolution-results)的前次实测已归档。本轮未重跑三节点组复制和完整的[规模与故障矩阵](#workload-evidence)。
+[停止、确认和结构复用](docs/verification-history.md#session-results)、[换源通知](docs/verification-history.md#source-notification-results)、[运行状态](docs/verification-history.md#source-state-results)、[管理选址](docs/verification-history.md#source-address-results)和[三节点组复制](docs/verification-history.md#evolution-results)的前次实测已归档。本轮未重跑三节点组复制和完整的[规模与故障矩阵](#workload-evidence)。

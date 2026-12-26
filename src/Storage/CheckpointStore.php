@@ -330,11 +330,10 @@ final class CheckpointStore
             } elseif ($transaction->xaPhase?->usesPreparedBranch()) {
                 XaStore::forget($db, $transaction->getXaId(), $this->workspace);
             }
-            $ddl = $transaction->getDdlEvents();
             $metadata = null;
-            if (SchemaStore::requiresWrite($ddl)) {
+            if ($transaction->schemaMetadata !== null) {
                 $this->workspace?->ensureSchema();
-                $metadata = SchemaStore::apply($db, $ddl, $caseMode);
+                $metadata = SchemaStore::apply($db, $transaction->getDdlEvents(), $caseMode, $transaction->schemaMetadata);
             }
             $this->updatePosition($db, $previous, $next, $metadata);
         });

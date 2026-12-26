@@ -202,7 +202,7 @@ final class BootstrapTest extends MySqlTestCase
         });
     }
 
-    /** S348。字典采集不依赖在业务库建表、修改严格模式或创建临时副本的权限。 */
+    /** S348、S410。采集表结构和视图名称只用订阅库 SELECT 及复制权限。 */
     public function testBatchCaptureWithSelectAndReplicationGrants(): void
     {
         $this->withDatabase(function (Connection $sql, string $db): void {
@@ -210,6 +210,7 @@ final class BootstrapTest extends MySqlTestCase
             $sql->query('CREATE TABLE old_table (a INT, KEY k(a)) ENGINE=MyISAM');
             $sql->query('CREATE TABLE compressed (a INT, KEY k(a)) ENGINE=InnoDB ROW_FORMAT=COMPRESSED');
             $sql->query('CREATE TABLE general_space (b INT, a INT, PRIMARY KEY(a,b), KEY k(b)) TABLESPACE innodb_system');
+            $sql->query('CREATE VIEW report AS SELECT a FROM m');
             $user = 'capture_' . bin2hex(random_bytes(6));
             $password = bin2hex(random_bytes(16));
             $sql->query("CREATE USER '{$user}'@'%' IDENTIFIED BY '{$password}'");
@@ -221,6 +222,8 @@ final class BootstrapTest extends MySqlTestCase
                 $cdc = new MysqlCdc($this->config);
                 foreach ([$cdc->initialize(), $cdc->reset(), $cdc->syncSchema()] as $saved) {
                     $schema = SchemaRepository::fromCheckpoint($saved);
+                    self::assertSame(['report' => true], $schema->views($db));
+                    self::assertFalse($schema->hasTable($db, 'report'));
                     foreach (['m' => 'MEMORY', 'old_table' => 'MYISAM', 'compressed' => 'INNODB'] as $name => $engine) {
                         $table = $schema->getTable($db, $name);
                         self::assertSame($engine, $table->engine);

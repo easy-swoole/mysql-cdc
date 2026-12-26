@@ -19,6 +19,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\RenameTable;
 use EasySwoole\MysqlCdc\Schema\Statement\SkippedStatement;
 use EasySwoole\MysqlCdc\Schema\Statement\TableName;
 use EasySwoole\MysqlCdc\Schema\Statement\TruncateTable;
+use EasySwoole\MysqlCdc\Schema\Statement\ViewNames;
 use EasySwoole\MysqlCdc\Schema\Table;
 use EasySwoole\MysqlCdc\SchemaChange;
 
@@ -33,9 +34,9 @@ final class SchemaApplier
 
     /**
      * @param array<string,array<string,Table>> $tables
-     * @return array{array, array, list<SchemaChange>}
+     * @return array{array, array, list<SchemaChange>, array}
      */
-    public function apply(DdlStatementInterface $statement, array $tables, array $collations): array
+    public function apply(DdlStatementInterface $statement, array $tables, array $collations, array $views = []): array
     {
         $context = $this->context;
         $changes = [];
@@ -62,9 +63,22 @@ final class SchemaApplier
             foreach ($tables[$name] ?? [] as $table => $schema) {
                 $changes[] = new SchemaChange($name, (string) $table, $schema, null, null, null);
             }
-            unset($tables[$name], $collations[$name]);
+            unset($tables[$name], $collations[$name], $views[$name]);
+        } elseif ($statement instanceof ViewNames) {
+            foreach ($statement->names as $target) {
+                [$db, $name] = $this->name($target);
+                if ($statement->drop) {
+                    unset($views[$db][$name]);
+                } else {
+                    $tables[$db] ??= [];
+                    $views[$db][$name] = true;
+                }
+            }
         } elseif ($statement instanceof CreateTable) {
             [$db, $name] = $this->name($statement->table);
+            if ($statement->optional && isset($views[$db][$name])) {
+                return [$tables, $collations, [], $views];
+            }
             $before = $tables[$db][$name] ?? null;
             if ($before !== null) {
                 if (!$statement->optional) {
@@ -82,7 +96,7 @@ final class SchemaApplier
         } elseif ($statement instanceof AlterTable) {
             [$db, $name] = $this->name($statement->table);
             if ($statement->optional && !isset($tables[$db][$name])) {
-                return [$tables, $collations, [new SchemaChange(null, null, null, $db, $name, null)]];
+                return [$tables, $collations, [new SchemaChange(null, null, null, $db, $name, null)], $views];
             }
             $source = $this->lookup($tables, [$db, $name]);
             if ($statement->requiresDefinitionUpdate()) {
@@ -107,6 +121,12 @@ final class SchemaApplier
             foreach ($statement->pairs as [$from, $to]) {
                 [$db, $old] = $this->name($from);
                 [$toDb, $new] = $this->name($to);
+                // 同一条语句的后续来源可能是刚刚改出的中间名称。
+                if (isset($views[$db][$old])) {
+                    unset($views[$db][$old]);
+                    $views[$toDb][$new] = true;
+                    continue;
+                }
                 $table = $this->move($tables, [$db, $old], [$toDb, $new]);
                 $changes[] = new SchemaChange($db, $old, $table, $toDb, $new, $table);
             }
@@ -124,7 +144,7 @@ final class SchemaApplier
         } elseif (!$statement instanceof SkippedStatement) {
             throw new SchemaException('不支持的结构变更：' . $statement::class);
         }
-        return [$tables, $collations, $changes];
+        return [$tables, $collations, $changes, $views];
     }
 
     private function collation(CharsetOption $options, int|string $default): string

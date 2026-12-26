@@ -14,7 +14,7 @@ use PDO;
 /** @internal 只操作调用方事务内的表定义和结构头，不管理连接、位点或提交。 */
 final class SchemaStore
 {
-    private const SCHEMA_VERSION = 11;
+    private const SCHEMA_VERSION = 12;
     private const JSON = JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE;
 
     public static function create(PDO $db): void
@@ -63,38 +63,14 @@ final class SchemaStore
         return self::header($checkpoint->lowerCaseTableNames, count($checkpoint->tables), $metadata);
     }
 
-    /** @param list<Event> $events 交付和确认 DDL 不一定需要写结构。 */
-    public static function requiresWrite(array $events): bool
+    /** @param list<Event> $events 按序写基表；纯视图变化只更新结构头。 */
+    public static function apply(PDO $db, array $events, int $caseMode, array $metadata): string
     {
-        foreach ($events as $event) {
-            $changes = $event->getSchemaChanges();
-            // 库级 DDL 可能只改变默认排序规则或删除空库，仍须发布结构头。
-            if (!$changes) {
-                return true;
-            }
-            foreach ($changes as $change) {
-                if ($change->hasStructureChange()) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /** @param list<Event> $events 按日志顺序只写受影响的表。 */
-    public static function apply(PDO $db, array $events, int $caseMode): ?string
-    {
-        $metadata = null;
         foreach ($events as $event) {
             self::applyDdl($db, $event);
-            $metadata = $event->databaseCollation === null
-                ? ['dropped' => true] : ['collation' => $event->databaseCollation];
         }
-        if ($metadata !== null) {
-            $count = (int) $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn();
-            $metadata = self::header($caseMode, $count, $metadata);
-        }
-        return $metadata;
+        $count = (int) $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn();
+        return self::header($caseMode, $count, $metadata);
     }
 
     private static function header(int $mode, int $count, array $metadata): string

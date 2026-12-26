@@ -16,7 +16,7 @@ use EasySwoole\MysqlCdc\Schema\Statement\{AlterDatabase, AlterTable, CreateDatab
 final class DdlOperations
 {
     /** @return list<DdlOperation> */
-    public static function from(DdlStatementInterface $ddl, SchemaContext $context): array
+    public static function from(DdlStatementInterface $ddl, SchemaContext $context, array $changes): array
     {
         $db = $context->normalize($context->database);
         $name = $context->normalize(...);
@@ -26,8 +26,9 @@ final class DdlOperations
                 $result[] = new DdlOperation(Type::DROP_TABLE, $db, $name($table->name));
             }
         } elseif ($ddl instanceof RenameTable) {
-            foreach ($ddl->pairs as [$from, $to]) {
-                $result[] = new DdlOperation(Type::RENAME_TABLE, $db, $name($from->name), $db, $name($to->name));
+            // 同一语句可以同时改名视图和基表，演进结果已按顺序筛出基表。
+            foreach ($changes as $change) {
+                $result[] = new DdlOperation(Type::RENAME_TABLE, $db, $change->beforeTable, $db, $change->afterTable);
             }
         } elseif ($ddl instanceof AlterTable) {
             $table = $name($ddl->table->name);

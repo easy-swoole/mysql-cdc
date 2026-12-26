@@ -102,29 +102,8 @@ final class QueryClassifier
         if (!$s->takeAny('CREATE', 'ALTER', 'DROP')) {
             return false;
         }
-        if ($s->take('OR')) {
-            $s->expect('REPLACE');
-        }
-        if ($s->take('ALGORITHM')) {
-            $s->expect('=');
-            $s->identifier();
-        }
-        if ($s->take('DEFINER')) {
-            $s->expect('=');
-            $s->value();
-            if ($s->take('@')) {
-                $s->value();
-            } elseif ($s->take('(')) {
-                $s->expect(')');
-            }
-        }
-        if ($s->take('SQL')) {
-            $s->expect('SECURITY');
-            if (!$s->takeAny('DEFINER', 'INVOKER')) {
-                return false;
-            }
-        }
-        return $s->isWord('VIEW', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT')
+        DdlParser::objectPrefix($s);
+        return $s->isWord('PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT')
             || $s->starts('SPATIAL', 'REFERENCE', 'SYSTEM');
     }
 

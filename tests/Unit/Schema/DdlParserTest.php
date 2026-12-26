@@ -29,7 +29,7 @@ final class DdlParserTest extends TestCase
 {
     public function testOnlyNonTargetObjectsCanReturnNull(): void
     {
-        foreach (['CREATE SPATIAL REFERENCE SYSTEM 100', 'ALTER USER u', 'RENAME USER u TO v', 'DROP VIEW v'] as $sql) {
+        foreach (['CREATE SPATIAL REFERENCE SYSTEM 100', 'ALTER USER u', 'RENAME USER u TO v', 'DROP PROCEDURE p'] as $sql) {
             $tokens = Lexer::scan($sql);
             self::assertNull(DdlParser::tryParseTokens($tokens));
             self::assertSame(explode(' ', $sql)[0], $tokens->peek());
