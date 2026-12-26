@@ -44,7 +44,9 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         parent::setUp();
         $this->monitor = new SubscriptionMonitor();
         $this->transport = new TransportFailure($this->monitor->connecting(...));
-        $this->retry = new SubscriptionRetry($this->monitor, $this->transport, new SubscriptionSources());
+        $sources = new SubscriptionSources();
+        $sources->select(new Config(['host' => 'mysql-a', 'port' => 3307]), null);
+        $this->retry = new SubscriptionRetry($this->monitor, $this->transport, $sources);
     }
 
     public function testReceivedCountersExcludeHandshakeHeartbeatsAndSyntheticRotations(): void
@@ -136,6 +138,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
             self::assertSame(count($seen), $state->getReconnectCount());
             self::assertSame($event->getAttempts(), $this->retry->attempts());
+            self::assertSame(['host' => 'mysql-a', 'port' => 3307], $event->getAddress());
             $seen[] = [$event->getAttempts(), $event->getPhase()];
             return true;
         };
@@ -467,8 +470,9 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             $calls = 0;
             try {
                 $cdc->setOnTransaction(static fn() => self::fail())
-                    ->setOnDisconnect(function (DisconnectEvent $event) use (&$calls): bool {
+                    ->setOnDisconnect(function (DisconnectEvent $event) use (&$calls, $cdc): bool {
                         self::assertSame(1, ++$calls);
+                        self::assertSame($cdc->getConfig()->address(), $event->getAddress());
                         self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
                         self::assertInstanceOf(BootstrapException::class, $event->getException());
                         // 模拟源端不可达期间，本地持久化状态丢失。

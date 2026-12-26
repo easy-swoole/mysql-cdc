@@ -224,7 +224,21 @@ $cdc->seekToPosition('mysql-bin.000123', 5000);
 
 <a id="management-address"></a>
 
-**换源后的管理地址（策略待决）。** 当前只有 `subscribe()` 自动选择候选。本次订阅从 A 切到 B 并落盘后，调用方的 Config 仍指向 A。独立 RESUME、`events()`、`rows()`、`syncSchema()` 和两种跳转按调用时的配置连接并核对源身份。若仍连到可用的 A 且 UUID 与断点 B 不同，报 `SERVER_CHANGED`。A 不可达时报告连接错误。要对 B 执行这些操作，当前需显式配置能连接到 B 的地址。是否改为优先使用配置列表中最后确认的地址，见[待决事项](#open)。此处只记录现状。
+### 换源后的管理地址
+
+**地址决定连到哪里，UUID 决定是否允许沿用断点。** 订阅从 A 切到 B 并成功确认后，即使原 Config 的主地址仍为 A，原实例和按原配置重建的实例也优先使用 B。仅在 GTID 模式下从当前配置的主地址及备用列表中精确匹配断点的 `sourceAddress`（host、port）。地址已移除时使用当前主地址，不访问已移除的地址。文件模式始终使用配置主地址。
+
+| 操作 | 首个地址 | 失败及换源行为 |
+|---|---|---|
+| `initialize()`、`events()`、`rows()`，已有断点的 AUTO 或 RESUME | 按上述规则选择 | 只选一个地址，不重试、不遍历备用地址，不调用订阅回调 |
+| `syncSchema()`、`seekToGtid()`、`seekToPosition()` | 同上，须有断点 | 同源验证后才能执行，失败保留原断点 |
+| 无断点的首次 AUTO、两种 `reset()` | 当前主地址 | 独立操作不选备用。重置独立建点，不继承此前的地址 |
+| `subscribe()` | 有断点沿用上述初选，无断点从主地址开始 | 只有订阅允许按[断线决策](#disconnect)重试或选择下一地址，跨 UUID 需通过 [GTID 准入](#failover) |
+| 本地查询、`forgetPendingXa()`、`vacuum()`、`clear()` | 不选址 | 不连接源端 |
+
+独立操作以一次调用为单位，生成器从首次迭代开始。元数据检查、实际复制和有限扫描共用选定地址。选定地址不可达时直接报告连接错误。源端通过基本配置检查后，若 UUID 与断点不同，报 `SERVER_CHANGED`，附地址、预期 UUID 和实际 UUID。即使 VIP 相同也不得跨源套用物理位置。复制连接再次核对身份，发生变化时不发送复制命令。
+
+若 B 改用新地址 B′，原地址已移除且 B′ 为当前主地址，验证 UUID 仍为 B 即可操作。仅选址不会更新 SQLite。只读恢复、刷新和跳转保留原地址，后续订阅成功确认时随进度保存实际地址。调用方 Config 保持不变。见 [S370 至 S377](#source-address-cases)。
 
 <a id="binlog"></a>
 
@@ -234,7 +248,7 @@ $cdc->seekToPosition('mysql-bin.000123', 5000);
 
 ### 特殊 Binlog 事件的结构检查
 
-已在两个版本的三节点单主集群中[采样验证](#evolution-results)。组件只检查当前源发来的事件，无需配置 MGR 模式、查询成员列表或增加权限。节点切换沿用[主备切换设计](#failover)。
+已在两个版本的三节点单主集群中[采样验证](docs/verification-history.md#evolution-results)。组件只检查当前源发来的事件，无需配置 MGR 模式、查询成员列表或增加权限。节点切换沿用[主备切换设计](#failover)。
 
 | 事件 | 采集窗口与重置时的结构适用性检查 |
 |---|---|
@@ -579,6 +593,7 @@ $cdc->setOnTransaction($consume)
 ```
 
 - `getException()` 返回订阅原本会抛出的 Throwable。启动错误可能带有 mysqli 前因，可用 `getPrevious()` 继续查看。`getPhase()` 返回 DisconnectPhase 枚举，CONNECT 表示建连或握手，INITIALIZE 表示查询源信息、采集结构、核对断点或建立复制会话，SUBSCRIBE 表示正式续读。
+- `getAddress(): array` 返回本次失败连接使用的配置地址，例如 `['host' => 'mysql-b', 'port' => 3306]`。不解析域名或 VIP 背后的 IP，不包含凭证。即使尚未取得 UUID，或 SQLite 仍指向 A，也能报告正在尝试的 B。后续选源和修改返回数组均不改变已发出的事件。
 - `getAttempts()` 从 1 开始累计连续故障。同源续读收到实际日志进展或正常心跳才清零，换源须成功处理首个完整组。仅连接、认证成功，或重放起始模拟轮转与格式描述，都不能重置次数。
 - 仅源端传输中断、建连失败、网络读写超时或明确的服务端断连进入决策。常驻复制流收到源端 EOF 也按断开处理，有限扫描允许正常 EOF。认证拒绝、证书验证错误、协议损坏、历史不连续、日志缺失、DDL 或行解码异常、SQLite 故障和业务回调异常直接抛出。有固定终点的扫描只有心跳却无物理进度时仍按 S30 停止。
 - 返回 `true` 或 `ReconnectAction::RETRY` 重试当前地址。`NEXT` 按[选源规则](#failover)选择候选，其他返回值抛出原异常。回调抛出的异常原样传播。回调内可自行等待、告警或设置重试上限。`stop()` 后正常返回优先结束订阅，不抢占用户回调或休眠。
@@ -619,11 +634,12 @@ $config->setStandby([
 $cdc = new EasySwoole\MysqlCdc\MysqlCdc($config);
 $cdc->setOnTransaction($consume)
     ->setOnDisconnect(static function (DisconnectEvent $event): ReconnectAction {
+        $address = $event->getAddress();
         if ($event->getAttempts() >= 6) {
             return ReconnectAction::STOP;
         }
         Coroutine::sleep(1);
-        return $event->getAttempts() < 3
+        return $address['host'] === 'mysql-a' && $event->getAttempts() < 3
             ? ReconnectAction::RETRY
             : ReconnectAction::NEXT;
     })
@@ -631,7 +647,7 @@ $cdc->setOnTransaction($consume)
 ```
 
 - `setGtidMode(false)` 为默认值，沿用文件位点和源 UUID 约束。`true` 开启集合持久化及跨节点订阅。备用地址默认空，按配置顺序排列，共用数据库、凭证、TLS 策略和复制客户端 `serverId`。每次连接都核对实际目标身份，启用 TLS 时沿用配置的证书校验策略。只有 GTID 模式使用备用列表。
-- `subscribe()` 固定本次配置和注册回调，重连和换源沿用。首次从主地址开始。已有断点时优先使用上次确认的地址，若该地址已移出配置则从当前主地址开始。使用 VIP 或 Router 时可以只配一个地址。地址相同但 UUID 改变，仍必须通过跨节点检查。
+- `subscribe()` 固定本次配置和注册回调，重连和换源沿用。[初选地址](#management-address)只在本次订阅首次选源时确定，后续 RETRY 和 NEXT 沿用本轮选源进度。使用 VIP 或 Router 时可以只配一个地址。地址相同但 UUID 改变，仍必须通过跨节点检查。
 - 可返回布尔值或 ReconnectAction。失败次数沿用 [S123](#disconnect-cases)，跨地址连续累计。`stop()` 优先，决策期间仍持有订阅锁。未提供回调、回调抛错及非传输故障沿用原规则。
 
 | `onDisconnect` 返回值 | 行为 |
@@ -920,7 +936,7 @@ flowchart LR
 
 ### 按场景查找用例
 
-编号沿用原清单，按主题可跨段查找。同一个场景只计一次。S80 未分配。[S310 至 S327](#index-probe-cases) 和 [S334、S335、S337、S339](#key-parts) 保留退役说明，不计入通过数或计划数。当前有 **346 个有效 S 编号**，另有 [V01 至 V10](#capacity) 的独立负载方案。
+编号沿用原清单，按主题可跨段查找。同一个场景只计一次。S80 未分配。[S310 至 S327](#index-probe-cases) 和 [S334、S335、S337、S339](#key-parts) 保留退役说明，不计入通过数或计划数。当前有 **354 个有效 S 编号**，另有 [V01 至 V10](#capacity) 的独立负载方案。
 
 | 主题 | 可从这些用例开始 |
 |---|---|
@@ -929,7 +945,7 @@ flowchart LR
 | 结构、主键和 SQL | [S51 至 S60](#sql-cases) · [S69 至 S72](#phase2-cases) · [S270 至 S279](#ddl-default-cases) · [S302 至 S309](#member-cases) · [S330 至 S342](#key-parts) · [S343 至 S350](#schema-contract-cases) · [S351 至 S358](#final-boundaries) |
 | XA、回滚、事务边界 | [S21 至 S24](#rollback-cases) · [S81 至 S90](#review-xa) · [S248 至 S259](#lifecycle-cases) · [S280 至 S291](#boundary-cases) |
 | 跳转、确认和 SQLite | [S73 至 S79](#phase3-cases) · [S91 至 S100](#scan-cases) · [S111 至 S120](#checkpoint-cases) · [空间回收](#vacuum-cases) · [S210 至 S218](#seek-cost-cases) · [S359 至 S369](#evolution-cases) |
-| 重连、换源和入口 | [S121 至 S130](#disconnect-cases) · [S163 至 S185](#failover-cases) · [S192 至 S197](#subscription-callback-cases) · [S198 至 S209](#refactor-cases) · [S292 至 S301](#contract-cases) |
+| 重连、换源和入口 | [S121 至 S130](#disconnect-cases) · [S163 至 S185](#failover-cases) · [S192 至 S197](#subscription-callback-cases) · [S198 至 S209](#refactor-cases) · [S292 至 S301](#contract-cases) · [S370 至 S377](#source-address-cases) |
 | 运行状态、过滤和资源 | [S131 至 S144](#runtime-cases) · [S145 至 S158](#buffer-cases) · [S219 至 S226](#access-cases) · [S227 至 S235](#metrics-cases) |
 
 <a id="verification"></a>
@@ -985,7 +1001,7 @@ flowchart LR
 | S02、[S28](#direct-cases)、[S159 至 S161](#resume-cases) | <a id="direct-results"></a>同源请求见[离线验证](docs/verification-history.md#direct-results) | 复验真实采集并发、维护后重建、源端轮转与大文件网络流量 |
 | [S162](#vacuum-cases) | <a id="v9-results"></a>[手动整理、空闲页与待决分支恢复通过](docs/verification-history.md#v9-results) | 实际满盘需单独验证 |
 | [S163 至 S185](#failover-cases) | [集合、恢复、两节点换源验证](docs/verification-history.md#v9-results) | 三候选故障组合、强杀矩阵及大文件成本待专项验证 |
-| [S186 至 S191](#special-event-cases) | [三节点实测](docs/verification-history.md#v9-results)及异常组回放 | [最近一次采样](#evolution-results)中两版本实际事件数量不同。结构检查尚未放行未采样的事务上下文 |
+| [S186 至 S191](#special-event-cases) | [三节点实测](docs/verification-history.md#v9-results)及异常组回放 | [最近一次采样](docs/verification-history.md#evolution-results)中两版本实际事件数量不同。结构检查尚未放行未采样的事务上下文 |
 | [S192 至 S197](#subscription-callback-cases) | [链式回调和授权隔离通过](docs/verification-history.md#v9-results) | 回调变更只影响下一次显式订阅 |
 | [S198 至 S209](#refactor-cases) | <a id="refactor-results"></a>[四批重构验证](docs/verification-history.md#refactor-results) | 记录采用当时的 v9 格式。按现行契约复核确认时机和失败原子性 |
 | [S210 至 S218](#seek-cost-cases) | <a id="seek-cost-results"></a>[跳转、传输和运行状态验证](docs/verification-history.md#seek-cost-results) | 记录采用当时的 v9 格式。按现行契约复核确认时机和失败原子性 |
@@ -1002,7 +1018,8 @@ flowchart LR
 | [S330 至 S342 中仍有效的用例](#key-parts) | <a id="key-part-results"></a>[v10 定位、索引成员和 GIPK](docs/verification-history.md#key-part-results) | [v11 复核](docs/verification-history.md#primary-results)覆盖 SET 显式定位、主键成员和 GIPK。S334、S335、S337、S339 不再计分 |
 | [S343 至 S350](#schema-contract-cases) | <a id="primary-results"></a>[v11 单元和双版本验证](docs/verification-history.md#primary-results) | 新增定位类型时核对正反向值和未触及行 |
 | [S351 至 S358](#final-boundaries) | <a id="position-results"></a>[空间回放、轻量读取与物理边界](docs/verification-history.md#position-results) | MySQL 双版本和离线边界验证通过，未生成超过 4 GiB 的真实文件 |
-| [S359 至 S369](#evolution-cases) | [双版本、重启与组复制验证](#evolution-results) | [设计与写入条件](design.md#evolution)。8.4.13 该次重加入未产生视图事件 |
+| [S359 至 S369](#evolution-cases) | [双版本、重启与组复制验证](docs/verification-history.md#evolution-results) | [设计与写入条件](design.md#evolution)。8.4.13 该次重加入未产生视图事件 |
+| [S370 至 S377](#source-address-cases) | [双版本主备、断线恢复与模拟连接](#source-address-results) | [管理选址与断线归因](design.md#source-address) |
 
 <a id="basic-cases"></a>
 
@@ -2628,6 +2645,23 @@ ALTER TABLE t DROP INDEX a;
 | S368 视图组 | 按 S186 至 S189 的正常、重复、夹杂、截断样本分别送入完整消费流和采集窗口 | 心跳不参与组边界。完整独立组按空组处理，异常组拒绝确认。采集窗口保留原白名单和错误类别。原始事件、片段解码及纯定位不增加该检查 |
 | S369 组头限额 | 普通、匿名、标签及压缩组声明 N 字节，上限 N 或 N−1。缺失声明时逐事件读取 | N 正常检查组尾。N−1 在读取下一事件前报声明超限，actual=N。声明越过物理位置上界仍按 S356 拒绝。无声明按已读量拒绝。未提前超限时保留 S294。只检查跳转前缀，不对目标组施加组装限额 |
 
+<a id="source-address-cases"></a>
+
+### S370 至 S377　换源后的管理操作和断线地址
+
+除另有说明外，GTID 模式下主地址 A、备用 B 和 C。A 切换至 B 后确认一组，正式断点属于 B，调用方配置仍以 A 为主。每行独立执行，失败后重开 SQLite 核对位置、集合、结构和待决 XA。
+
+| 编号 | 输入与动作 | 必须观察到的结果 |
+|---|---|---|
+| S370 恢复与只读流 | A 不可达，分别用原实例和原配置新实例执行独立 AUTO、RESUME，随后从 B 读取标记事务的原始事件和具名行 | 均选 B，原始组与标记行来自同一段日志。迭代不确认进度，原配置不变，订阅回调为 0 次 |
+| S371 刷新与跳转 | 同一源上刷新结构，再分别按 GTID 和文件位置前移，目标前有一笔写入 | 采集、检查和所有扫描使用 B。刷新保留原位置，跳转只覆盖前缀，目标留给下次读取。无业务回调 |
+| S372 地址失效 | B 仍在列表但不可达。另将 B 移除，把同一 UUID 的新入口 B′ 设为主地址 | 前者直接报连接错误，不遍历 A、C，不进入断线决策。后者只连接 B′，同源检查通过，管理选址不改写旧地址 |
+| S373 身份不符 | B 的地址指向满足其他准入条件的 C，或查询检查为 B 而复制连接实际为 C | 前者报 `SERVER_CHANGED`。后者在复制命令前停止。诊断均含本次 host、port、预期 UUID 和实际 UUID，原断点保留 |
+| S374 不继承的入口 | 首次 AUTO、无断点 RESUME、文件模式、两种 reset 及本地操作分别运行 | 首次建点、文件模式与重置只从主地址开始。无断点 RESUME 在建连前报 `NOT_FOUND`。本地操作不选源 |
+| S375 未确认换源 | A 已确认，在 B 收到心跳、交付未刷新的组或首次提交失败后断开，分别检查断线事件及再次管理恢复 | 识别为传输故障时报告 B，提交失败不进断线决策。正式断点和新管理操作仍选 A。待 B 首次确认后才改选 B |
+| S376 连续候选 | A 建连失败返回 NEXT，B 缺少已确认 GTID，C 建连失败返回 RETRY，再次失败停止 | 三次断线事件的地址依次为 A、C、C，连续次数为 1、2、3。B 落后不产生断线事件，不发复制命令。首个事件地址始终为 A |
+| S377 地址快照 | 分别制造 CONNECT、INITIALIZE、SUBSCRIBE 故障，包含主机相同但端口不同的候选。修改返回的地址数组再读取 | 每次仅返回对应尝试的 host 和整型 port，原数组内容不变，不包含账号、口令或证书。异常对象和阶段保持不变 |
+
 <a id="capacity"></a>
 
 ## 13. 规模与故障验收
@@ -2647,11 +2681,11 @@ ALTER TABLE t DROP INDEX a;
 | XA 积压 V03 | 部分 | [分块恢复](docs/verification-history.md#buffer-results)与[断点恢复](docs/verification-history.md#checkpoint-results)验证了交错分支。未见三档并发分支逐笔对账记录 |
 | 本地写失败 V04 | 注入故障 | [不可用目录和 SQLite 触发器](docs/verification-history.md#buffer-results)覆盖部分写失败。真实耗尽磁盘的各写入阶段仍待测 |
 | 批量采集 V05 | 实机部分采样 | [v11 双版本](docs/verification-history.md#primary-results)各测 100、1,000、5,000 张表，每档 3 次字典查询。没有同时覆盖持续写入、DDL 和轮转注入 |
-| 特殊事件 V06 | 双版本实机 | [三节点单主组复制](#evolution-results)验证了成员重加入、行交付和并发改表拒绝。8.0.46 收到 1 个 VIEW_CHANGE，8.4.13 未观察到。其他未观察的事件仍待采样 |
+| 特殊事件 V06 | 双版本实机 | [三节点单主组复制](docs/verification-history.md#evolution-results)验证了成员重加入、行交付和并发改表拒绝。8.0.46 收到 1 个 VIEW_CHANGE，8.4.13 未观察到。其他未观察的事件仍待采样 |
 | 行解码 V07 | 本地构造 | [三档行事件](docs/verification-history.md#buffer-results)逐行对照。[早期记录](docs/verification-history.md#local-samples)中的检查次数为代码推导 |
 | 高频确认 V08 | 本地构造 | [10 万笔逐笔与合并确认](docs/verification-history.md#checkpoint-results)及[预处理次数](docs/verification-history.md#local-samples)是本机样本，不能推算端到端吞吐 |
 | 宽表与大字段 V09 | 历史实机 | [字段验证](docs/verification-history.md#field-results)交付 11 笔、1,001 行，包含 1 MiB 二进制值。未列入最近基线 |
-| 切换 V10 | 部分 | [双节点换源](docs/verification-history.md#v9-results)及[重试时点](#evolution-results)有记录。三节点、10 万笔和中断组合尚缺整套验证，不能由 V06 替代 |
+| 切换 V10 | 部分 | [双节点换源](docs/verification-history.md#v9-results)及[重试时点](docs/verification-history.md#evolution-results)有记录。三节点、10 万笔和中断组合尚缺整套验证，不能由 V06 替代 |
 
 <a id="workload-inputs"></a>
 
@@ -2754,10 +2788,13 @@ php -d serialize_precision=6 -d precision=5 vendor/bin/phpunit --testsuite integ
 vendor/bin/phpunit tests/Workload/ReplayTest.php
 vendor/bin/phpunit tests/Workload/FieldVolumeTest.php
 
-# S168、S173 至 S175、S179、S181。另设 CDC_REPLICA_PORT 指向同源隔离副本，
+# S168、S173 至 S175、S179、S181、S370 至 S375。另设 CDC_REPLICA_PORT 指向同源隔离副本，
 # 空闲换源用例要求副本追平后两端 GTID 集合相等。独立建库产生的副本本地 GTID 也会影响该条件。
 # CDC_SUBSCRIBER_USER 和 CDC_SUBSCRIBER_PASSWORD 指定受限读账号
 vendor/bin/phpunit tests/Integration/GtidFailoverTest.php
+
+# S372 至 S377。回环连接模拟地址失效、UUID 变化、候选落后及各阶段断线
+vendor/bin/phpunit tests/Unit/DirectResumeTest.php tests/Unit/SubscriptionRunnerTest.php
 
 # V06。独立三节点单主组复制集群，CDC_TEST_PORT 是主节点，
 # CDC_MGR_MEMBER_PORT 是允许测试离组再加入的从节点
@@ -2777,9 +2814,9 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 14. 支持边界与待决事项
 
-### 待决事项　换源后管理接口如何选择地址
+### 待决事项　是否提供 `onSourceChanged` 通知
 
-保留两种选择供后续讨论。其一沿用调用方配置，其二优先尝试仍在配置列表中的最后确认地址。待讨论的入口包括独立 RESUME、两种只读流、两种跳转和 `syncSchema()`。需要分别约定已移除地址、节点不可达和 UUID 不匹配时的行为。当前操作见[换源后的管理地址](#management-address)。
+暂不提供换源通知。A 已确认，B 已交付但未落盘又断线，最终 C 首次确认时，连接经历 A → B → C，持久化的源只发生 A → C。需另行讨论通知语义、时机和通知失败的处理。[管理选址](#management-address)与断点恢复均不依赖通知。
 
 ### 部署与支持边界
 
@@ -2804,25 +2841,24 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 15. 当前验证基线
 
-最近一次记录对应代码提交 `726e741`，测试时工作区基于 `e16720f`。下列数据来自当时的实测，本次文档整理没有重跑测试。更早记录与测量环境统一保存在[历史验证档案](docs/verification-history.md)。
+<a id="source-address-results"></a>
 
-两版环境、恢复与组复制合计 **9,828 次测试执行，139,913 次断言**。两个版本运行了重复用例，合计数不能用作独立用例数或 S 系列得分。专项负载未纳入这组合计，完成度见[规模与故障](#workload-evidence)。
+### 管理选址与断线地址 · S370 至 S377
 
-<a id="evolution-results"></a>
-
-### 结构演进与订阅边界 · S359 至 S369
-
-PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。两版各用一对隔离的 Docker GTID 主备执行 unit、integration、compatibility，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复和三节点单主组复制另建独立容器。下表各项均通过，无跳过。
+基于 `361e0fb` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。每版使用独立的 Docker GTID 主备，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建独立容器。
 
 | 环境与套件 | 测试数 | 断言数 |
 |---|---:|---:|
-| MySQL 8.0.46 unit、integration、compatibility | 4,911 | 69,835 |
-| MySQL 8.4.13 unit、integration、compatibility | 4,911 | 69,838 |
-| [Docker 恢复](tests/Docker/RecoveryTest.php) 两版合计 | 4 | 206 |
-| [三节点组复制](tests/Docker/GroupReplicationTest.php) 两版合计 | 2 | 34 |
+| MySQL 8.0.46 unit、integration、compatibility | 4,917 | 70,062 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,917 | 70,065 |
+| Docker 恢复，两版合计 | 4 | 214 |
 
-- S359、S360。[字符集转换](tests/Integration/SchemaDecoderTest.php)在非严格模式下逐表确认 DDL，重开后读回 16,383 和 16,384 个四字节字符。断点类型分别为 varchar(16383) 和 mediumtext。[真实历史](tests/Integration/HistoryTest.php)验证已存在子表的可选建表仍交付，下一行保持旧列。实际新增约束的拒绝见[级联单测](tests/Unit/RollbackTest.php)。
-- S361 至 S363。[两个 SQLite 连接](tests/Unit/CheckpointStoreTest.php)在检查存在性后插入 clear，旧快照仍能读取原分支，新查询为空。[订阅重试](tests/Unit/SubscriptionRetryTest.php)以构造流精确交错停止和读包异常，核对真实文件头与心跳的计量。Docker 恢复测试另覆盖断开、重连、重启和待决 XA。
-- S364 至 S366。[合并确认](tests/Unit/CheckpointBatchTest.php)和[跳转](tests/Unit/SeekTest.php)用 SQLite 触发器禁止结构写入，并检查工作库是否创建结构表。真实订阅 ADD INDEX、跳转跨越 RENAME INDEX 后，DROP INDEX 和 ADD COLUMN FIRST 的混合语句正常演进，重启首行为 amount=12、id=1、n=9。未执行大规模吞吐测量。
-- S367、S368。[换源](tests/Unit/GtidRecoveryTest.php)分别核对失败次数、已处理位置和落盘位置。[视图组](tests/Unit/ViewChangeTest.php)覆盖重复、夹杂、截断和心跳。三节点集群采集期间成员重加入，8.0.46 实际收到 1 个 VIEW_CHANGE，8.4.13 收到 0 个。两版均检查行交付、GTID、确认位置和并发 DDL 拒绝。
-- S369。[载荷测试](tests/Unit/TransactionPayloadTest.php)用取下一事件即失败的迭代器验证普通、匿名、标签组头提前拒绝。双版本实际跳到含 8,192 字节文本的目标组之前，1,024 字节限额在正式订阅时按声明拒绝。调整至声明长度后完整交付，报告的物理跨度与声明一致。
+以上共执行 **9,838 次测试，140,341 次断言**，全部通过，无跳过。两个版本重复执行相同用例，不能据此计算独立场景数。额外开启 TLS `verify_ca` 复跑主备专项，两版各通过 2 项、83 次断言，未重复计入表中。
+
+- S370、S371、S374。[主备实测](tests/Integration/GtidFailoverTest.php)在 A 不可达及 A、B 同时可达时均优先恢复到已确认的 B。读流未改变断点。刷新后依次跳到第 32、33 号行所在组之前，继续订阅得到 `amount=330` 和轮转后的 `40`。切回 A 后再将 B 配为主地址，指定 GTID 重置落在 B，随后以 A 为主地址直接重置落在 A。
+- S372、S373。[回环协议测试](tests/Unit/DirectResumeTest.php)验证地址不可达时直接失败、移除后同 UUID 可恢复、复制连接 UUID 改变时未发复制命令。真实主备移除 B 后，A 返回的 UUID 与断点不同，管理操作报 `SERVER_CHANGED`。
+- S375 至 S377。真实主备在 B 仅收到心跳或回调失败后仍能从 A 恢复。[订阅测试](tests/Unit/SubscriptionRunnerTest.php)模拟 B 已交付但未确认时断线，以及跳过落后节点后的 A、C、C 三次失败。[存储故障测试](tests/Unit/GtidRecoveryTest.php)验证换源首次提交失败后保留旧断点。[容器恢复](tests/Docker/RecoveryTest.php)核对建连、复制流断开和 MySQL 重启时的故障地址及待决 XA 恢复。
+
+<a id="evolution-results"></a>
+
+上次[结构演进、订阅边界与三节点组复制实测](docs/verification-history.md#evolution-results)已归档。本轮未重跑三节点组复制和[规模与故障矩阵](#workload-evidence)。

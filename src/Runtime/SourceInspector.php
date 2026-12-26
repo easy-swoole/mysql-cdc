@@ -57,7 +57,9 @@ final class SourceInspector
         $database = $config->getDatabase();
         $changed = $checkpoint->serverUuid !== $source['uuid'];
         if ($changed && (!$config->isGtidMode() || !$allowSwitch)) {
-            throw new CheckpointException(CheckpointError::SERVER_CHANGED, '断点所属的 MySQL 实例与当前订阅不一致');
+            throw new CheckpointException(CheckpointError::SERVER_CHANGED,
+                "源端 {$config->getHost()}:{$config->getPort()} 与断点不一致，"
+                . "预期 UUID {$checkpoint->serverUuid}，实际 UUID {$source['uuid']}");
         }
         $database = IdentifierCase::databaseOrTable($database, $lowerCaseTableNames === 1);
         if ($checkpoint->database !== $database) {

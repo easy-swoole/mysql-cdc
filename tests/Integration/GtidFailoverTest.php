@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Tests\Integration;
 
+use EasySwoole\MysqlCdc\Binlog\Gtid\GtidIdentifier;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
 use EasySwoole\MysqlCdc\BinlogPosition;
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -140,6 +142,11 @@ final class GtidFailoverTest extends MySqlTestCase
                     $idle = new MysqlCdc($config);
                     self::idle($idle);
                     self::assertEquals($old, $idle->getCheckpoint());
+                    // S375。管理实例配置 B 为主、A 为备。空闲换源和回调中断后仍应从 A 恢复。
+                    $onReplica = clone $config;
+                    $onReplica->setStandby([$this->config->address()]);
+                    $manager = new MysqlCdc($onReplica);
+                    self::assertEquals($old, $manager->initialize());
                     $sql->query("XA COMMIT '{$name}'");
                     $pending = false;
                     $sql->query("ALTER TABLE {$name} RENAME COLUMN n TO amount");
@@ -156,13 +163,15 @@ final class GtidFailoverTest extends MySqlTestCase
                     }
                     self::assertEquals($old, $idle->getCheckpoint());
                     self::assertCount(1, $idle->getPendingXaTransactions());
+                    self::assertEquals($old, $manager->initialize(StartupMode::RESUME));
                     // 原地址已移出配置。先连一个不监听的本地端口，再由 NEXT 选择副本。
                     $switch = clone $config;
                     $switch->setPort(1);
                     $switch->setStandby([$config->address()]);
                     $reader = new MysqlCdc($switch);
                     $attempts = [];
-                    $reader->setOnDisconnect(static function (DisconnectEvent $event) use (&$attempts): ReconnectAction {
+                    $reader->setOnDisconnect(static function (DisconnectEvent $event) use (&$attempts, $switch): ReconnectAction {
+                        self::assertSame($switch->address(), $event->getAddress());
                         $attempts[] = $event->getAttempts();
                         return ReconnectAction::NEXT;
                     });
@@ -195,12 +204,27 @@ final class GtidFailoverTest extends MySqlTestCase
                     self::assertSame($executed, $next->gtidSet);
                     self::assertSame([], $reader->getPendingXaTransactions());
                     self::assertEquals($next, (new MysqlCdc($config))->initialize(StartupMode::RESUME));
+                    // S370。主地址仍不可达，原实例和重建后的实例均须按断点选择 B。
+                    self::assertEquals($next, $reader->initialize());
+                    self::assertEquals($next, (new MysqlCdc($switch))->initialize(StartupMode::RESUME));
+                    // A 也可达时，必须优先采用已确认的 B。
+                    $onPrimary = clone $this->config;
+                    $onPrimary->setStandby([$config->address()]);
+                    $original = new MysqlCdc($onPrimary);
+                    self::assertEquals($next, $original->initialize());
+                    $this->checkManagementAfterSwitch($reader, $next, $sql, $replica, $name);
+                    self::assertSame(1, $switch->getPort());
+                    self::assertSame([1], $attempts, '管理入口不能调用订阅重连决策');
                     $replica->query('FLUSH BINARY LOGS');
                     $sql->query("INSERT INTO {$name} VALUES (4,40)");
-                    $reader->setOnTransaction(static function (Transaction $tx) use ($reader): void {
-                        self::assertSame(40, $tx->getEvents()[0]->getAfter()['amount']);
-                        $reader->stop();
+                    $amounts = [];
+                    $reader->setOnTransaction(static function (Transaction $tx) use ($reader, &$amounts): void {
+                        $amounts[] = $tx->getEvents()[0]->getAfter()['amount'];
+                        if (end($amounts) === 40) {
+                            $reader->stop();
+                        }
                     })->subscribe();
+                    self::assertSame([330, 40], $amounts);
                     self::assertSame([1], $attempts, '重启应优先选择最后确认的地址');
                     $rotated = $reader->getCheckpoint();
                     self::assertNotSame($next->file, $rotated->file);
@@ -214,6 +238,14 @@ final class GtidFailoverTest extends MySqlTestCase
                     $returned = $cdc->getCheckpoint();
                     self::assertSame($base->serverUuid, $returned->serverUuid);
                     self::assertSame(self::executed($sql), $returned->gtidSet);
+                    // S374。断点地址仍列为备用时，两种重置均须在配置的主地址建立起点。
+                    self::assertSame(0, (int) $replica->query(
+                        "SELECT WAIT_FOR_EXECUTED_GTID_SET('{$returned->gtidSet}', 10) AS done")[0]['done']);
+                    self::assertNotNull($returned->lastGtid);
+                    $reset = $manager->reset(afterGtid: $returned->lastGtid);
+                    self::assertSame($next->serverUuid, $reset->serverUuid);
+                    self::assertSame($returned->lastGtid, $reset->lastGtid);
+                    self::assertSame($returned->serverUuid, $original->reset()->serverUuid);
                 } finally {
                     if ($pending) {
                         $sql->query("XA ROLLBACK '{$name}'");
@@ -226,6 +258,55 @@ final class GtidFailoverTest extends MySqlTestCase
         } finally {
             $this->removeCheckpoint();
         }
+    }
+
+    /** S370 至 S373。沿用换源前的配置，读出三组，先跳到第二组，再跳到第三组。 */
+    private function checkManagementAfterSwitch(
+        MysqlCdc $reader, Checkpoint $confirmed, Connection $sql, Connection $replica, string $name,
+    ): void {
+        // 从配置移除 B 后，若当前主地址实际为 A，不得用 B 的位置读取 A。
+        $primary = new MysqlCdc($this->config);
+        try {
+            $primary->initialize(StartupMode::RESUME);
+            self::fail('管理入口不能跨 UUID 恢复');
+        } catch (CheckpointException $error) {
+            self::assertSame(CheckpointError::SERVER_CHANGED, $error->reason);
+            self::assertStringContainsString($this->config->getHost() . ':' . $this->config->getPort(), $error->getMessage());
+            self::assertStringContainsString($confirmed->serverUuid, $error->getMessage());
+            self::assertStringContainsString($sql->query('SELECT @@server_uuid AS uuid')[0]['uuid'], $error->getMessage());
+        }
+        self::assertEquals($confirmed, $primary->getCheckpoint());
+        $fresh = $reader->syncSchema();
+        self::assertEquals(BinlogPosition::from($confirmed), BinlogPosition::from($fresh));
+        self::assertSame($confirmed->sourceAddress, $fresh->sourceAddress);
+        self::assertSame($confirmed->gtidSet, $fresh->gtidSet);
+        $sets = [];
+        foreach ([31 => 310, 32 => 320, 33 => 330] as $id => $amount) {
+            $sql->query("INSERT INTO {$name} VALUES ({$id}, {$amount})");
+            $sets[$id] = self::executed($sql);
+        }
+        self::assertSame(0, (int) $replica->query("SELECT WAIT_FOR_EXECUTED_GTID_SET('{$sets[33]}', 10) AS done")[0]['done']);
+        $groups = [];
+        foreach ($reader->events(StartupMode::RESUME) as $event) {
+            self::assertFalse($event->type->isHeartbeat(), '未读到完整的三笔写入');
+            if ($event->type->isNamedGtid()) {
+                $groups[] = [(string) GtidIdentifier::fromGtid($event->data), $event->startPosition()];
+                if (count($groups) === 3) {
+                    break;
+                }
+            }
+        }
+        self::assertCount(3, $groups);
+        self::assertSame(['id' => 31, 'amount' => 310], $reader->rows()->current()->after);
+        self::assertEquals($fresh, $reader->getCheckpoint());
+        $before32 = $reader->seekToGtid($groups[1][0]);
+        self::assertSame($sets[31], $before32->gtidSet);
+        self::assertSame($groups[1][1], $before32->position);
+        $before33 = $reader->seekToPosition($fresh->file, $groups[2][1]);
+        self::assertSame($sets[32], $before33->gtidSet);
+        self::assertSame($groups[2][1], $before33->position);
+        self::assertSame($fresh->sourceAddress, $before33->sourceAddress);
+        self::assertEquals($before33, $reader->getCheckpoint());
     }
 
     private static function executed(Connection $sql): string

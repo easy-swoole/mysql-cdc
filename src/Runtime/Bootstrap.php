@@ -32,7 +32,19 @@ final class Bootstrap
 
     public static function initialize(Config $config, CheckpointStore $store, StartupMode $mode): StreamStart
     {
-        return self::open($config, $store, self::load($config, $store, $mode), allowSwitch: false);
+        $snapshot = self::loadForManagement($config, $store, $mode);
+        return self::open($config, $store, $snapshot, allowSwitch: false);
+    }
+
+    /** 只选一次地址。后续检查、复制和扫描均沿用本次操作的配置副本。 */
+    private static function loadForManagement(
+        Config $config, CheckpointStore $store, StartupMode $mode,
+    ): ?StartupSnapshot {
+        $snapshot = self::load($config, $store, $mode);
+        if ($snapshot !== null && $config->isGtidMode()) {
+            (new SubscriptionSources())->select($config, $snapshot->checkpoint);
+        }
+        return $snapshot;
     }
 
     public static function open(
@@ -57,7 +69,7 @@ final class Bootstrap
 
     public static function syncSchema(Config $config, CheckpointStore $store): Checkpoint
     {
-        $old = self::load($config, $store, StartupMode::RESUME);
+        $old = self::loadForManagement($config, $store, StartupMode::RESUME);
         $fresh = SourceInspector::inspect($config, true,
             static function (Connection $db, array $source, Config $client) use ($old): Checkpoint {
                 SourceInspector::resume($client, $db, $source, $old, false);

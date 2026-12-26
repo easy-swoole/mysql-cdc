@@ -319,7 +319,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
     {
         $old = $this->start('a', self::A . ':1-100');
         $this->store->initialize($old, true);
-        $config = new Config(['host' => 'a', 'port' => 3306, 'standby' => [
+        $config = new Config(['host' => 'a', 'port' => 3306, 'gtidMode' => true, 'standby' => [
             ['host' => 'b', 'port' => 3306], ['host' => 'c', 'port' => 3306],
         ]]);
         $sources = new SubscriptionSources();

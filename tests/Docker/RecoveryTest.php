@@ -105,6 +105,7 @@ final class RecoveryTest extends MySqlTestCase
                     $cdc->setOnTransaction(static fn() => self::fail('首次建点前不应交付'))
                         ->setOnDisconnect(function (DisconnectEvent $event) use ($id, $cdc, &$sql, &$attempts): bool {
                             self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
+                            self::assertSame($this->config->address(), $event->getAddress());
                             $attempts[] = $event->getAttempts();
                             self::assertLessThanOrEqual(2, count($attempts));
                             self::assertNull($cdc->getCheckpoint());
@@ -191,6 +192,7 @@ final class RecoveryTest extends MySqlTestCase
         })
         ->setOnDisconnect(function (DisconnectEvent $event) use ($cdc, $sql, &$ends, &$faults): bool {
             $faults[] = [$event->getAttempts(), $event->getPhase()];
+            self::assertSame($this->config->address(), $event->getAddress());
             self::assertCount(1, $faults, $event->getException()->getMessage());
             $state = $cdc->getState();
             self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
@@ -263,6 +265,7 @@ final class RecoveryTest extends MySqlTestCase
         })
         ->setOnDisconnect(function (DisconnectEvent $event) use ($cdc, &$sql): bool {
             self::assertSame(DisconnectPhase::SUBSCRIBE, $event->getPhase(), $event->getException()->getMessage());
+            self::assertSame($this->config->address(), $event->getAddress());
             self::assertCount(1, $cdc->getPendingXaTransactions());
             $sql->close();
             $sql = $this->reconnectSql();

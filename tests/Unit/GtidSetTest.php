@@ -93,9 +93,19 @@ final class GtidSetTest extends TestCase
         }
     }
 
-    public function testOnlyNextMayBypassLaggingCandidatesWithinOneRound(): void
+    public function testFileModeOnlySelectsPrimary(): void
     {
         $config = new Config(['host' => 'a', 'port' => 3306]);
+        $config->setStandby([['host' => 'b', 'port' => 3306]]);
+        $sources = new SubscriptionSources();
+        $sources->select($config, null);
+        self::assertSame(['host' => 'a', 'port' => 3306], $sources->address());
+        self::assertFalse($sources->next());
+    }
+
+    public function testOnlyNextMayBypassLaggingCandidatesWithinOneRound(): void
+    {
+        $config = new Config(['host' => 'a', 'port' => 3306, 'gtidMode' => true]);
         $config->setStandby([['host' => 'b', 'port' => 3306], ['host' => 'c', 'port' => 3306]]);
         $sources = new SubscriptionSources();
         $sources->select($config, null);

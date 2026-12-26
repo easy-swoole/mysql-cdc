@@ -153,7 +153,8 @@ final class ReplicationConnection
         $row = ResultDecoder::parseTextRow($this->read(), $columns);
         $this->expectEof();
         if ($row['uuid'] !== $uuid) {
-            throw new RuntimeException('复制连接与断点所属 MySQL 实例不一致');
+            throw new RuntimeException("复制连接 {$this->config->getHost()}:{$this->config->getPort()} 身份不一致，"
+                . "预期 UUID {$uuid}，实际 UUID {$row['uuid']}");
         }
         $checksum = match ($row['checksum']) {
             'CRC32' => Checksum::CRC32,

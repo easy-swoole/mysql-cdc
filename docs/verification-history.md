@@ -6,7 +6,7 @@
 
 | 查找方向 | 记录 |
 |---|---|
-| 当前格式的早期回归 | [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
+| 当前格式的早期回归 | [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
 | 旧索引方案 | [v10 与 GIPK](#key-part-results) · [分权](#index-lifecycle-results) · [压缩表](#compressed-probe-results) · [临时表](#index-probe-results) |
 | 字段、DDL 和事务边界 | [成员和结构](#member-results) · [异常与确认](#contract-results) · [展开限制](#boundary-results) · [默认值](#ddl-default-results) |
 | 消费与观测 | [换源与载荷](#handoff-results) · [命名](#interface-results) · [生命周期](#lifecycle-results) · [扩展事件](#extended-results) · [运行指标](#metrics-results) |
@@ -17,6 +17,27 @@
 ## v11 断点与 v7 XA 载荷
 
 `acc59ad` 之后的主键方案只保存真实主键。v10 断点和 v6 待决 XA 载荷不兼容，旧索引探测、逐表并发采集和自动唯一键定位均已退出当前验收。当前范围见 [历史结构与主键](../RFC.md#schema-contract)和[显式定位列](../RFC.md#locator)。
+
+<a id="evolution-results"></a>
+
+### 结构演进与订阅边界 · S359 至 S369
+
+代码提交 `726e741`，测试时工作区基于 `e16720f`。两版环境、恢复与组复制合计 **9,828 次测试执行，139,913 次断言**。两个版本运行了重复用例，合计数不能用作独立用例数或 S 系列得分。专项负载未纳入这组合计，完成度见[规模与故障](../RFC.md#workload-evidence)。
+
+PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。两版各用一对隔离的 Docker GTID 主备执行 unit、integration、compatibility，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复和三节点单主组复制另建独立容器。下表各项均通过，无跳过。
+
+| 环境与套件 | 测试数 | 断言数 |
+|---|---:|---:|
+| MySQL 8.0.46 unit、integration、compatibility | 4,911 | 69,835 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,911 | 69,838 |
+| [Docker 恢复](../tests/Docker/RecoveryTest.php) 两版合计 | 4 | 206 |
+| [三节点组复制](../tests/Docker/GroupReplicationTest.php) 两版合计 | 2 | 34 |
+
+- S359、S360。[字符集转换](../tests/Integration/SchemaDecoderTest.php)在非严格模式下逐表确认 DDL，重开后读回 16,383 和 16,384 个四字节字符。断点类型分别为 varchar(16383) 和 mediumtext。[真实历史](../tests/Integration/HistoryTest.php)验证已存在子表的可选建表仍交付，下一行保持旧列。实际新增约束的拒绝见[级联单测](../tests/Unit/RollbackTest.php)。
+- S361 至 S363。[两个 SQLite 连接](../tests/Unit/CheckpointStoreTest.php)在检查存在性后插入 clear，旧快照仍能读取原分支，新查询为空。[订阅重试](../tests/Unit/SubscriptionRetryTest.php)以构造流精确交错停止和读包异常，核对真实文件头与心跳的计量。Docker 恢复测试另覆盖断开、重连、重启和待决 XA。
+- S364 至 S366。[合并确认](../tests/Unit/CheckpointBatchTest.php)和[跳转](../tests/Unit/SeekTest.php)用 SQLite 触发器禁止结构写入，并检查工作库是否创建结构表。真实订阅 ADD INDEX、跳转跨越 RENAME INDEX 后，DROP INDEX 和 ADD COLUMN FIRST 的混合语句正常演进，重启首行为 amount=12、id=1、n=9。未执行大规模吞吐测量。
+- S367、S368。[换源](../tests/Unit/GtidRecoveryTest.php)分别核对失败次数、已处理位置和落盘位置。[视图组](../tests/Unit/ViewChangeTest.php)覆盖重复、夹杂、截断和心跳。三节点集群采集期间成员重加入，8.0.46 实际收到 1 个 VIEW_CHANGE，8.4.13 收到 0 个。两版均检查行交付、GTID、确认位置和并发 DDL 拒绝。
+- S369。[载荷测试](../tests/Unit/TransactionPayloadTest.php)用取下一事件即失败的迭代器验证普通、匿名、标签组头提前拒绝。双版本实际跳到含 8,192 字节文本的目标组之前，1,024 字节限额在正式订阅时按声明拒绝。调整至声明长度后完整交付，报告的物理跨度与声明一致。
 
 <a id="position-results"></a>
 

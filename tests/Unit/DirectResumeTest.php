@@ -14,6 +14,7 @@ use EasySwoole\MysqlCdc\CheckpointProgress;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\DisconnectPhase;
+use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
@@ -32,6 +33,50 @@ use PHPUnit\Framework\Attributes\TestWith;
 
 final class DirectResumeTest extends ReplicaTestCase
 {
+    /** S372。旧地址仍在配置时不能绕过故障，移除后允许通过同 UUID 的新地址恢复。 */
+    public function testManagementOnlyUsesOneConfiguredAddress(): void
+    {
+        $this->withSource([['sameSource' => true]], function (Config $config): void {
+            $config->setGtidMode(true);
+            $offline = ['host' => '127.0.0.1', 'port' => 1];
+            $old = $this->store->load();
+            $saved = new Checkpoint($old->serverUuid, $old->database, $old->file, $old->position, $old->tables,
+                $old->schemaMetadata, 0, gtidSet: '', sourceAddress: $offline);
+            $this->store->initialize($saved, true);
+            $this->store->close();
+            $config->setStandby([$offline]);
+            $cdc = (new MysqlCdc($config))->setOnDisconnect(static fn() => self::fail('管理操作不触发重连'));
+            try {
+                $cdc->initialize(StartupMode::RESUME);
+                self::fail('不能跳过仍在配置中的断点地址');
+            } catch (BootstrapException $error) {
+                self::assertNotNull($error->getPrevious());
+            }
+            self::assertEquals($saved, $cdc->getCheckpoint());
+            $config->setStandby([]);
+            self::assertEquals($saved, $cdc->initialize());
+            self::assertEquals($saved, $cdc->getCheckpoint());
+        });
+    }
+
+    /** S373。查询与复制使用同一 VIP，第二次连接已指向不同节点。 */
+    public function testReplicaIdentityChangesBetweenInspectionAndDump(): void
+    {
+        $this->withSource([null, [self::START, 1234, [], 'changed', 'uuid' => 'other']], function (Config $config): void {
+            $cdc = new MysqlCdc($config);
+            $before = $cdc->getCheckpoint();
+            try {
+                $cdc->events()->current();
+                self::fail('不允许在另一个节点发起文件复制');
+            } catch (\RuntimeException $error) {
+                self::assertStringContainsString($config->getHost() . ':' . $config->getPort(), $error->getMessage());
+                self::assertStringContainsString('预期 UUID source', $error->getMessage());
+                self::assertStringContainsString('实际 UUID other', $error->getMessage());
+            }
+            self::assertEquals($before, $cdc->getCheckpoint());
+        });
+    }
+
     /** S225。在回调外保留对象，验证连接释放不依赖对象析构。 */
     #[TestWith([false])]
     #[TestWith([true])]

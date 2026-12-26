@@ -86,7 +86,7 @@ final class SubscriptionRetry
     {
         $phase = $this->transport->classify($error, $phase);
         if ($phase !== null) {
-            $this->failure = new DisconnectEvent($error, ++$this->attempts, $phase);
+            $this->failure = new DisconnectEvent($error, ++$this->attempts, $phase, $this->sources->address());
         }
         throw $error;
     }

@@ -90,9 +90,7 @@ final class SubscriptionRunner
             $this->checkpointSeen($snapshot->checkpoint);
         }
         while (!$this->session->isStopping()) {
-            if ($config->isGtidMode()) {
-                $this->sources->select($config, $snapshot?->checkpoint);
-            }
+            $this->sources->select($config, $snapshot?->checkpoint);
             try {
                 $start = Bootstrap::open($config, $this->store, $snapshot, allowSwitch: true, transport: $this->transport);
                 if (!$snapshot) {

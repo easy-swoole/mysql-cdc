@@ -57,7 +57,7 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
         self::send($socket, 0, $hello);
         self::read($socket);
         self::send($socket, 2, self::OK);
-        $metadata = $stream === null || isset($stream['executed']);
+        $metadata = $stream === null || isset($stream['executed']) || isset($stream['sameSource']);
         $version = $stream['version'] ?? '8.4.0';
         $legacy = $version === '8.0.25';
         if ($metadata) {
@@ -72,6 +72,8 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
                 self::assertSame("\x03SELECT @@GLOBAL.gtid_mode AS mode, @@GLOBAL.{$updates} AS log_updates",
                     self::read($socket));
                 self::sendRow($socket, ['mode' => 'ON', 'log_updates' => '1']);
+            }
+            if (isset($stream['executed'])) {
                 self::assertStringStartsWith("\x03SELECT @@GLOBAL.gtid_executed", self::read($socket));
                 if (isset($stream['duringCheck'])) {
                     $stream['duringCheck']();
@@ -87,6 +89,10 @@ abstract class ReplicaTestCase extends SubscriptionTestCase
         }
         self::assertStringStartsWith("\x03SELECT @@server_uuid", self::read($socket));
         self::sendRow($socket, ['uuid' => $stream['uuid'] ?? 'source', 'checksum' => 'NONE', 'version' => $version]);
+        if (($stream[3] ?? null) === 'changed') {
+            self::assertSame('', $socket->recv(1, 2), 'UUID 不符时应关闭连接，不能发起复制');
+            return;
+        }
         $prefix = $legacy ? 'master' : 'source';
         self::assertMatchesRegularExpression("/^\x03SET @{$prefix}_binlog_checksum = 'NONE', @{$prefix}_heartbeat_period = [1-9][0-9]*$/D",
             self::read($socket));

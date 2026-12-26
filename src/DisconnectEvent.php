@@ -9,10 +9,12 @@ use Throwable;
 /** 同一次订阅中，源端传输中断后的重连决策。 */
 final class DisconnectEvent
 {
+    /** @param array{host:string,port:int} $address */
     public function __construct(
         private readonly Throwable $exception,
         private readonly int $attempts,
         private readonly DisconnectPhase $phase,
+        private readonly array $address,
     ) {
     }
 
@@ -30,5 +32,11 @@ final class DisconnectEvent
     public function getPhase(): DisconnectPhase
     {
         return $this->phase;
+    }
+
+    /** @return array{host:string,port:int} 故障发生时尝试连接的配置地址。 */
+    public function getAddress(): array
+    {
+        return $this->address;
     }
 }

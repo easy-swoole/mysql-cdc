@@ -7,7 +7,7 @@ namespace EasySwoole\MysqlCdc\Runtime;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\Config;
 
-/** @internal 单次订阅的候选列表。只选择地址，不建立或持有连接。 */
+/** @internal 每次操作独立选址。管理入口只初选一次，订阅在重试期间保留候选进度。 */
 final class SubscriptionSources
 {
     private array $addresses = [];
@@ -19,7 +19,7 @@ final class SubscriptionSources
     {
         if (!$this->addresses) {
             $this->addresses[] = $config->address();
-            foreach ($config->getStandby() as $node) {
+            foreach ($config->isGtidMode() ? $config->getStandby() : [] as $node) {
                 $address = ['host' => $node['host'], 'port' => $node['port']];
                 if (!in_array($address, $this->addresses, true)) {
                     $this->addresses[] = $address;
@@ -27,9 +27,15 @@ final class SubscriptionSources
             }
             $this->index = array_search($checkpoint?->sourceAddress, $this->addresses, true) ?: 0;
         }
-        $address = $this->addresses[$this->index];
+        $address = $this->address();
         $config->setHost($address['host']);
         $config->setPort($address['port']);
+    }
+
+    /** @return array{host:string,port:int} 本次连接尝试的地址，可能与持久化断点不同。 */
+    public function address(): array
+    {
+        return $this->addresses[$this->index];
     }
 
     public function next(bool $lagging = false): bool
