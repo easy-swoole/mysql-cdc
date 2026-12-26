@@ -6,6 +6,8 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\SourceChangedEvent;
+use EasySwoole\MysqlCdc\SourceChangeType;
 use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\SubscriptionState;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
@@ -24,7 +26,9 @@ final class SubscriptionMonitor
     private ?array $connectingAddress = null;
     private ?SourceInfo $activeSource = null;
     private ?SourceInfo $durableSource = null;
-    private int $sourceChanges = 0;
+    private ?SourceInfo $lastActiveSource = null;
+    private int $activeSourceChanges = 0;
+    private int $durableSourceChanges = 0;
     private ?int $lastSourceTimestamp = null;
     private ?int $lastCommitTimestamp = null;
     private ?int $lastTransactionLag = null;
@@ -43,10 +47,17 @@ final class SubscriptionMonitor
         $this->connectingAddress = $address;
     }
 
-    public function streaming(SourceInfo $source): void
+    public function streaming(SourceInfo $source): ?SourceChangedEvent
     {
+        // 首次恢复以断点为基准。重连不能用较早的确认源覆盖上一个活动源。
+        $previous = $this->lastActiveSource ?? $this->durableSource;
         $this->connectingAddress = null;
-        $this->activeSource = $source;
+        $this->lastActiveSource = $this->activeSource = $source;
+        if ($previous === null || $previous->serverUuid === $source->serverUuid) {
+            return null;
+        }
+        ++$this->activeSourceChanges;
+        return new SourceChangedEvent(SourceChangeType::ACTIVE, $previous, $source);
     }
 
     public function connecting(callable $connect): void
@@ -126,7 +137,7 @@ final class SubscriptionMonitor
         $this->status = SubscriptionStatus::RECONNECTING;
         $this->connectingAddress = null;
         $this->activeSource = null;
-        [$this->durableSource, $this->sourceChanges] = $this->confirmedSource();
+        [$this->durableSource, $this->durableSourceChanges] = $this->confirmedSource();
         $this->durable = $this->tracker?->durablePosition() ?? $this->durable;
         $this->checkpointDuration = $this->tracker?->checkpointDuration() ?? $this->checkpointDuration;
         $this->tracker = null;
@@ -140,10 +151,10 @@ final class SubscriptionMonitor
     {
         $source = $this->tracker?->committedSource();
         if ($source === null) {
-            return [$this->durableSource, $this->sourceChanges];
+            return [$this->durableSource, $this->durableSourceChanges];
         }
         $changed = $this->durableSource !== null && $source->serverUuid !== $this->durableSource->serverUuid;
-        return [$source, $this->sourceChanges + (int) $changed];
+        return [$source, $this->durableSourceChanges + (int) $changed];
     }
 
     public function snapshot(bool $stopping = false, int $attempts = 0): SubscriptionState
@@ -169,7 +180,8 @@ final class SubscriptionMonitor
             connectingAddress: $this->connectingAddress,
             activeSource: $this->activeSource,
             durableSource: $source,
-            sourceChangeCount: $changes,
+            activeSourceChanges: $this->activeSourceChanges,
+            durableSourceChanges: $changes,
         );
     }
 }

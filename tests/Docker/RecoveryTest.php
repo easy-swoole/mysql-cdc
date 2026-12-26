@@ -10,6 +10,7 @@ use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\SourceChangeType;
 use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\SubscriptionState;
@@ -91,7 +92,8 @@ final class RecoveryTest extends MySqlTestCase
         self::assertNull($state->getConnectingAddress());
         self::assertEquals($active, $state->getActiveSource());
         self::assertNull($state->getDurableSource());
-        self::assertSame(0, $state->getSourceChangeCount());
+        self::assertSame(0, $state->getSourceChangeCount(SourceChangeType::ACTIVE));
+        self::assertSame(0, $state->getSourceChangeCount(SourceChangeType::DURABLE));
     }
 
     #[TestWith(['8.0'])]
@@ -109,6 +111,7 @@ final class RecoveryTest extends MySqlTestCase
         try {
             $this->runInCoroutine(function () use ($id): void {
                 $cdc = new MysqlCdc($this->config);
+                $cdc->setOnSourceChanged(static fn() => self::fail('文件模式首次建点、同源重连和重启均不通知换源'));
                 $sql = null;
                 $timeout = Timer::after(120000, $cdc->stop(...));
                 try {

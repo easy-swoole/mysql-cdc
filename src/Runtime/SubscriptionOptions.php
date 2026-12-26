@@ -16,6 +16,7 @@ final class SubscriptionOptions
         public readonly Closure $onTransaction,
         public readonly ?Closure $onMissingXa,
         public readonly ?Closure $onDisconnect,
+        public readonly ?Closure $onSourceChanged,
     ) {
     }
 }

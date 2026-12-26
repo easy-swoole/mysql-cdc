@@ -6,7 +6,7 @@
 
 | 查找方向 | 记录 |
 |---|---|
-| 当前格式的早期回归 | [管理选址与断线地址](#source-address-results) · [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
+| 当前格式的历次回归 | [订阅源状态](#source-state-results) · [管理选址与断线地址](#source-address-results) · [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
 | 旧索引方案 | [v10 与 GIPK](#key-part-results) · [分权](#index-lifecycle-results) · [压缩表](#compressed-probe-results) · [临时表](#index-probe-results) |
 | 字段、DDL 和事务边界 | [成员和结构](#member-results) · [异常与确认](#contract-results) · [展开限制](#boundary-results) · [默认值](#ddl-default-results) |
 | 消费与观测 | [换源与载荷](#handoff-results) · [命名](#interface-results) · [生命周期](#lifecycle-results) · [扩展事件](#extended-results) · [运行指标](#metrics-results) |
@@ -17,6 +17,24 @@
 ## v11 断点与 v7 XA 载荷
 
 `acc59ad` 之后的主键方案只保存真实主键。v10 断点和 v6 待决 XA 载荷不兼容，旧索引探测、逐表并发采集和自动唯一键定位均已退出当前验收。当前范围见 [历史结构与主键](../RFC.md#schema-contract)和[显式定位列](../RFC.md#locator)。
+
+<a id="source-state-results"></a>
+
+### 订阅运行状态与换源计数 · S378 至 S385
+
+代码提交 `aaa77be`，测试时工作区基于 `f74d302`，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。每版使用独立的 Docker GTID 主备，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建独立容器。
+
+| 环境与套件 | 测试数 | 断言数 |
+|---|---:|---:|
+| MySQL 8.0.46 unit、integration、compatibility | 4,925 | 70,302 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,925 | 70,305 |
+| Docker 恢复，两版合计 | 4 | 326 |
+
+合计 **9,854 次测试执行，140,933 次断言**，全部通过，无跳过。两版包含相同用例，合计数不能当作独立场景数。另以 TLS `verify_ca` 复跑主备专项，两版各通过 2 项、162 次断言，未重复计入表中。
+
+- S378、S379。[主备专项](../tests/Integration/GtidFailoverTest.php)验证首次 AUTO 经 NEXT 在备用地址建点时重连 1 次、换源 0 次。B 只有心跳时，状态仍为 INITIALIZING，活动源为 B、已确认源为 A。首笔 XA 终态、DDL 和第三笔回调内保留的快照分别显示 0、1、1 次。重新订阅后从 0 次开始。
+- S380 至 S384。[构造流及 SQLite 测试](../tests/Unit/GtidRecoveryTest.php)覆盖批量、同 UUID 换地址、同 VIP 换 UUID、首次提交失败、XA 准备、空组心跳刷新及停止尾刷。A → B 未落盘 → C 确认计 1 次。A → B → B → A 均已确认，中间不采样，最终计 2 次。
+- S378、S381、S385。[回环测试](../tests/Unit/SubscriptionRunnerTest.php)检查握手、跳过落后节点和断线决策中的源信息。[容器恢复](../tests/Docker/RecoveryTest.php)在文件模式下核对断流、重连、重启和退出后的快照。
 
 <a id="source-address-results"></a>
 

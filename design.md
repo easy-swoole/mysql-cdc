@@ -734,13 +734,14 @@ enum TransactionStatus: string
 
 [公开签名和示例](RFC.md#subscription-callbacks) · [验收 S192 至 S197](RFC.md#subscription-callback-cases)
 
-**实例注册。** [MysqlCdc](src/MysqlCdc.php) 分别保存事务处理、缺失 XA 决策和断线决策。三个 setter 接收 callable，内部使用 `Closure::fromCallable()` 统一保存，返回 `$this`，声明返回类型 `static`。每种回调只有一个位置，后一次设置覆盖前一次。`setOnMissingXa(null)` 和 `setOnDisconnect(null)` 清除对应注册。回调不进入 Config 或 SQLite，不引入监听器列表或事件分发器。
+**实例注册。** [MysqlCdc](src/MysqlCdc.php) 分别保存事务处理、缺失 XA 决策、断线决策和换源通知。各 setter 接收 callable，内部使用 `Closure::fromCallable()` 统一保存，返回 `$this`，声明返回类型 `static`。每种回调只有一个位置，后一次设置覆盖前一次。`setOnMissingXa(null)`、`setOnDisconnect(null)` 和 `setOnSourceChanged(null)` 清除对应注册。回调不进入 Config 或 SQLite，不引入监听器列表或事件分发器。
 
-**一次订阅。** `subscribe(StartupMode $mode = StartupMode::AUTO): void` 进入时先检查 `setOnTransaction()` 是否已注册。缺失则抛 `LogicException`，不取锁、不打开存储或连接、不进入重连决策。随后在首次可能让出协程前复制配置，并把三个回调引用和配置保存在本次订阅的 [SubscriptionOptions](src/Runtime/SubscriptionOptions.php) 中。固定的是回调选择，闭包引用的业务对象仍可自行更新状态。
+**一次订阅。** `subscribe(StartupMode $mode = StartupMode::AUTO): void` 进入时先检查 `setOnTransaction()` 是否已注册。缺失则抛 `LogicException`，不取锁、不打开存储或连接、不进入重连决策。随后在首次可能让出协程前复制配置，并把回调引用和配置保存在本次订阅的 [SubscriptionOptions](src/Runtime/SubscriptionOptions.php) 中。固定的是回调选择，闭包引用的业务对象仍可自行更新状态。
 
 | 调用位置 | 使用的回调 | 生命周期 |
 |---|---|---|
 | `SubscriptionSession::subscribe()` | 本次固定的事务回调、缺失 XA 决策 | 所有重连尝试复用，交付及确认遵循[事务契约](#transaction-status) |
+| `SubscriptionRunner` 与 `SubscriptionSession` | 本次固定的[换源通知](#source-notification) | 在活动源变化或已确认源变化后同步调用 |
 | `SubscriptionRetry::decide()` | 本次固定的断线决策 | 仅源端传输故障可调用。选择其他候选时也沿用同一决策 |
 | `Seek::run()` | 只使用本次跳转显式传入的缺失 XA 决策 | 仅该次跳转有效。跳转入口不接收业务回调，不读取或覆盖实例注册 |
 | 管理操作及只读入口 | 不使用订阅回调 | 复用启动和扫描逻辑，错误直接交给调用方 |
@@ -1171,7 +1172,7 @@ flowchart TD
 - `SourceInspector` 对独立操作保持 `allowSwitch=false`。源端配置和 `serverId` 检查通过后，若实际 UUID 与断点不同，报 `SERVER_CHANGED`。`ReplicationConnection` 在发送复制命令前再次核对实际 UUID。两处身份错误都列出配置端点和预期、实际 UUID。独立操作不进入订阅重试，不为选址单独写库，不改变刷新或跳转时的地址字段。
 - `SubscriptionRetry` 仅在识别出源端传输故障时把当前尝试的 host、port 按值写入 `DisconnectEvent`。初始连接、扫描与复制流共用这一来源，避免从原始配置或上次提交推测故障地址。候选落后而转向下一节点时，后续错误归属下一节点。选源、异常分类和用户决策分别由现有对象处理。
 
-`onSourceChanged` 仍是[待决事项](RFC.md#open)。此处不引入换源通知、动态地址解析回调、探活任务或额外的持久化字段。
+[换源通知](#source-notification)只报告已经发生的变化。选址和断线决策保持独立，不引入动态地址解析回调、探活任务或额外的持久化字段。
 
 <a id="source-state"></a>
 
@@ -1183,13 +1184,13 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["加载断点 A，累计次数不变"] --> B["选定候选 B，显示尝试地址"]
+    A["加载最近断点，保留前一活动源和两项计数"] --> B["选定候选 B，显示尝试地址"]
     B --> C["检查源端，建立常驻复制流并复核 UUID"]
-    C -->|首个有效复制事件，含心跳| D["清空尝试地址，活动源 B，确认源 A"]
+    C -->|首个有效复制事件，含心跳| D["活动源 B，确认源 A。活动 UUID 改变则通知 ACTIVE"]
     D -->|只有心跳或未提交| D
     D -->|首次写入成功| E{"确认 UUID 改变？"}
-    E -->|是| F["确认源 B，次数加一"]
-    E -->|否| G["更新确认地址，次数不变"]
+    E -->|是| F["更新确认源，计数并通知 DURABLE"]
+    E -->|否| G["更新确认地址，DURABLE 次数不变"]
     C -->|传输中断| H["清空尝试地址和活动源，保留确认源及次数"]
     D -->|传输中断| H
     F -->|传输中断| H
@@ -1197,10 +1198,44 @@ flowchart TD
     H -->|允许重连| A
 ```
 
-1. `SubscriptionRunner` 每次选址后登记尝试地址，包括 NEXT 授权后跳过落后节点。`SubscriptionRetry::watch()` 只观察常驻复制流，在首个有效事件到达时登记活动源。此时复制连接已独立核对 UUID。启动时的元数据连接及扫描均不能激活源。
+1. `SubscriptionRunner` 每次选址后登记尝试地址，包括 NEXT 授权后跳过落后节点。`SubscriptionRetry::watch()` 只观察常驻复制流。由 Runner 在首个有效事件到达时发布活动源。此时复制连接已独立核对 UUID。启动时的元数据连接及扫描均不能激活源。
 2. 复制流开始、收到首个未覆盖 GTID、首组处理成功、首次落盘是四个不同的时点。换源可在 INITIALIZING 空闲等待，活动源已可见。原有状态枚举、重试计数和 `GtidHandoff` 的交接条件不变。
 3. 每个 `CheckpointTracker` 只处理一个来源。`savePosition()` 在 `advance()` 成功后才记录本轮已提交源，覆盖批量、心跳到期、DDL、XA、轮转和正常尾刷。`SubscriptionMonitor` 以恢复时的确认源为基准，每轮最多计一次 UUID 变化。文件模式没有持久化地址，已确认源为空。
-4. 断线决策前保存本轮的落盘位置、确认源与累计次数，再释放跟踪器并清空两项连接信息。状态采样不改变计数。重连加载已有断点时不重复计次。订阅退出后释放本次监控，已返回的快照不随之变化。
+4. 断线决策前保存本轮的落盘位置、确认源与两项累计次数，再释放跟踪器并清空对外的连接信息。状态采样不改变计数。重连加载已有断点时不重复计次。订阅退出后释放本次监控，已返回的快照不随之变化。
+
+<a id="source-notification"></a>
+
+### 换源通知与故障边界
+
+[事件契约](RFC.md#source-changed) · [S386 至 S395](RFC.md#source-notification-cases)
+
+`SourceChangeType` 区分两条独立的 UUID 变化记录。`SourceChangedEvent` 只保留类型及两个 `SourceInfo`，不持有连接、断点或业务数据。订阅运行期间没有定时任务和事件队列。
+
+```mermaid
+sequenceDiagram
+    participant R as 订阅
+    participant M as 运行状态
+    participant S as SQLite
+    participant U as 调用者
+    R->>M: 从已确认的 A 建立两项基准
+    R->>M: B 复制流首次有效响应
+    M->>M: 更新活动源和 ACTIVE 次数
+    R->>U: ACTIVE A → B
+    R->>U: 交付 B 的事务，未刷盘即断线
+    R->>M: 清除对外活动源，记住上次活动源 B
+    R->>M: C 复制流首次有效响应
+    M->>M: 更新活动源和 ACTIVE 次数
+    R->>U: ACTIVE B → C
+    R->>U: 交付 C 的事务
+    R->>S: 原子确认 C 的位置及恢复状态
+    S-->>R: 提交成功
+    R->>M: 更新确认源和 DURABLE 次数
+    R->>U: DURABLE A → C
+```
+
+- **活动变化。** 显式订阅首次恢复时以已确认源为比较基准。之后在同一订阅内保留上一活动源，重试加载旧断点不能覆盖它。同 UUID 改地址只更新基准。`SubscriptionRunner` 让受监控的常驻流停在首个响应，先更新活动源及计数，再在传输异常捕获范围外调用处理器，最后把含首事件的同一生成器交给原消费路径。不得额外读包或重复计量。
+- **确认变化。** 每轮至多首次提交可能换源。`SubscriptionSession` 在有跨源通知时登记一次性提交后处理。`CheckpointTracker` 仅在正式库写入成功并更新已确认位置、来源、耗时及批次后触发，停止尾刷同样适用。已确认次数始终按实际提交计算，不依赖通知是否注册、是否返回或是否采样。SQLite 存储层不调用用户代码。
+- **停止与失败。** 通知同步执行，仍持有订阅锁。ACTIVE 中停止时不交付首组，DURABLE 中停止时不预读下一包。业务回调已请求停止时，成功确认仍会通知。任一通知抛错均传播原异常，不进入传输重试路径。提交后的异常不撤销进度。退出后不保留通知进度。
 
 <a id="reconnect"></a>
 

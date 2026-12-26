@@ -10,7 +10,6 @@ use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\ReconnectAction;
-use EasySwoole\MysqlCdc\SourceInfo;
 use Generator;
 use Throwable;
 
@@ -47,18 +46,13 @@ final class SubscriptionRetry
     }
 
     /** @param iterable<Event> $events 仅在真实输入上计量，交还换源首组时不重复计数。 */
-    public function watch(iterable $events, SourceInfo $source, bool $handoff = false): Generator
+    public function watch(iterable $events, bool $handoff = false): Generator
     {
         $this->phase = DisconnectPhase::INITIALIZE;
         $started = false;
         $awaitProgress = !$handoff;
         try {
             foreach ($events as $event) {
-                // 首个复制响应已经过身份和协议检查。换源等待新 GTID 时也能观察到活动源。
-                if ($source !== null) {
-                    $this->monitor->streaming($source);
-                    $source = null;
-                }
                 $type = $event->type;
                 if (!$started && $type === EventType::FORMAT_DESCRIPTION) {
                     $started = true;

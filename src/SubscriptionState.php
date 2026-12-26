@@ -31,7 +31,8 @@ final class SubscriptionState
         private readonly ?array $connectingAddress = null,
         private readonly ?SourceInfo $activeSource = null,
         private readonly ?SourceInfo $durableSource = null,
-        private readonly int $sourceChangeCount = 0,
+        private readonly int $activeSourceChanges = 0,
+        private readonly int $durableSourceChanges = 0,
     ) {
     }
 
@@ -58,10 +59,13 @@ final class SubscriptionState
         return $this->durableSource;
     }
 
-    /** 本次订阅成功提交的源 UUID 变化次数。 */
-    public function getSourceChangeCount(): int
+    /** 本次订阅内指定类型的 UUID 变化次数，跨重连累计。 */
+    public function getSourceChangeCount(SourceChangeType $type): int
     {
-        return $this->sourceChangeCount;
+        return match ($type) {
+            SourceChangeType::ACTIVE => $this->activeSourceChanges,
+            SourceChangeType::DURABLE => $this->durableSourceChanges,
+        };
     }
 
     public function getLastHeartbeatTime(): ?int

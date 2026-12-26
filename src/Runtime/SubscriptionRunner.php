@@ -135,13 +135,28 @@ final class SubscriptionRunner
             $durable = $snapshot->checkpoint;
             $id = $this->options->serverId;
             $heartbeat = $config->subscriptionHeartbeat();
-            $source = SourceInfo::fromAddress($start->address, $start->sourceUuid);
+            $covered = $start->changesSource() ? $snapshot->gtidSet() : null;
+            $stream = $covered === null
+                ? $connection->events($durable, $id, $heartbeat)
+                : $connection->dump($start->sourceUuid, '', 4, $id, $heartbeat, $covered);
+            $events = $this->retry->watch($stream, handoff: $covered !== null);
+
+            // valid() 停在首个响应，不跳过首事件。用户通知在 watch 的传输异常捕获范围外执行。
+            if (!$events->valid() || $stopping()) {
+                return;
+            }
+            $change = $this->monitor->streaming(SourceInfo::fromAddress($start->address, $start->sourceUuid));
+            $notify = $this->options->onSourceChanged;
+            if ($change !== null && $notify !== null) {
+                $notify($change);
+                if ($stopping()) {
+                    return;
+                }
+            }
+
             $onFirstGroup = null;
-            if ($start->changesSource()) {
-                $covered = $snapshot->gtidSet();
-                $stream = $connection->dump($start->sourceUuid, '', 4, $id, $heartbeat, $covered);
-                $handoff = GtidHandoff::open($start->sourceUuid, $covered, $this->retry->watch($stream, $source, handoff: true),
-                    $history, $stopping);
+            if ($covered !== null) {
+                $handoff = GtidHandoff::open($start->sourceUuid, $covered, $events, $history, $stopping);
                 if ($handoff === null) {
                     return;
                 }
@@ -149,11 +164,9 @@ final class SubscriptionRunner
                 $this->retry->subscribed();
                 $onFirstGroup = $this->retry->progress(...);
                 $snapshot = $snapshot->withPosition($position, $start->address);
-            } else {
-                $events = $this->retry->watch($connection->events($durable, $id, $heartbeat), $source);
             }
             $this->session->subscribe($snapshot, $events, $this->store, $this->options->onTransaction,
-                $this->options->onMissingXa, $start, $onFirstGroup);
+                $this->options->onMissingXa, $start, $onFirstGroup, $notify);
         } finally {
             $connection->close();
         }

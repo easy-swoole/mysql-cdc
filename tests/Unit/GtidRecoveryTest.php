@@ -29,6 +29,8 @@ use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
+use EasySwoole\MysqlCdc\SourceChangedEvent;
+use EasySwoole\MysqlCdc\SourceChangeType;
 use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
@@ -358,6 +360,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             self::assertSame($uuid, $config->getHost());
             $session = new SubscriptionSession(batchSize: 3, monitor: $monitor);
             $before = $retry->attempts();
+            $monitor->streaming(SourceInfo::fromAddress($config->address(), $uuid));
             $input = (static function () use ($events, $stage, $retry, $monitor, $before, $uuid) {
                 yield from $events;
                 // S367。首个空组已处理即可重置失败次数，批量落盘前仍保留旧源。
@@ -366,7 +369,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 self::assertSame('a', $state->getDurablePosition()->serverUuid);
                 self::assertEquals(new SourceInfo($uuid, 3306, $uuid), $state->getActiveSource());
                 self::assertEquals(new SourceInfo('a', 3306, 'a'), $state->getDurableSource());
-                self::assertSame(0, $state->getSourceChangeCount());
+                self::assertSame(0, $state->getSourceChangeCount(SourceChangeType::DURABLE));
                 if ($stage === 'complete') {
                     self::assertSame($uuid, $state->getProcessedPosition()->serverUuid);
                     self::assertSame(1, $state->getPendingTransactionCount());
@@ -375,7 +378,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             })();
             try {
                 [$position, $stream] = GtidHandoff::open($uuid, GtidSet::parse($old->gtidSet),
-                    $retry->watch($input, SourceInfo::fromAddress($config->address(), $uuid), handoff: true),
+                    $retry->watch($input, handoff: true),
                     $session->history, $session->isStopping(...));
                 $retry->subscribed();
                 self::assertSame(SubscriptionStatus::SUBSCRIBING, $monitor->snapshot()->getStatus());
@@ -444,7 +447,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $retry = new SubscriptionRetry($monitor, new TransportFailure($monitor->connecting(...)),
                 new SubscriptionSources());
             $monitor->restored($old);
-            $stream = $retry->watch([$rotate, $format, $previous, ...$body], new SourceInfo('b', 3306, 'b'), handoff: true);
+            $monitor->streaming(new SourceInfo('b', 3306, 'b'));
+            $stream = $retry->watch([$rotate, $format, $previous, ...$body], handoff: true);
             [$position, $events] = GtidHandoff::open('b', GtidSet::parse($old->gtidSet), $stream,
                 $session->history, $session->isStopping(...));
             $retry->subscribed();
@@ -456,7 +460,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $state = $monitor->snapshot();
             self::assertSame('b', $state->getDurablePosition()->serverUuid);
             self::assertSame('b', $state->getDurableSource()->serverUuid);
-            self::assertSame(1, $state->getSourceChangeCount());
+            self::assertSame(1, $state->getSourceChangeCount(SourceChangeType::DURABLE));
             self::assertSame(1 + count($body), $state->getReceivedEvents());
             self::assertSame(strlen($previous->raw) + array_sum(array_map(static fn(Event $e) => strlen($e->raw), $body)),
                 $state->getReceivedBytes());
@@ -500,7 +504,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         }
     }
 
-    /** S380、S382。首组 GTID 属于 A，活动节点用复制连接的身份，计数只看已提交的 UUID。 */
+    /** S380、S382、S388。活动源先改变，第二笔提交后才通知已确认源变化。 */
     #[TestWith(['b', 'b', 1])]
     #[TestWith(['alias', 'a', 0])]
     #[TestWith(['a', 'b', 1])]
@@ -514,7 +518,14 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $source = new SourceInfo($host, 3306, $uuid);
         $address = ['host' => $host, 'port' => 3306];
         $start = new StreamStart(StartupSnapshot::from($old), $uuid, $address);
-        $monitor->streaming($source);
+        $active = $monitor->streaming($source);
+        $order = [];
+        if ($active !== null) {
+            self::assertSame(SourceChangeType::ACTIVE, $active->getType());
+            self::assertEquals(new SourceInfo('a', 3306, 'a'), $active->getPrevious());
+            self::assertSame($source, $active->getCurrent());
+            $order[] = $active->getType();
+        }
         $events = [];
         foreach ([1, 2, 3] as $id) {
             array_push($events, $this->gtid($id), $this->query('BEGIN'));
@@ -524,19 +535,53 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $states = [];
         $session = new SubscriptionSession(batchSize: 2, intervalMs: 60000, monitor: $monitor);
         $session->subscribe($this->startAt($start), $events, $this->store,
-            static function (Transaction $tx) use ($monitor, &$states): void {
+            static function (Transaction $tx) use ($monitor, &$states, &$order): void {
+                $order[] = $tx->getEvents()[0]->getAfter()['id'];
                 $states[] = $monitor->snapshot();
                 self::assertSame($tx->getServerUuid(), $monitor->snapshot()->getActiveSource()->serverUuid);
-            }, start: $start);
+            }, start: $start, onSourceChanged: function (SourceChangedEvent $event) use ($monitor, $source, &$order): void {
+                $order[] = $event->getType();
+                self::assertEquals(new SourceInfo('a', 3306, 'a'), $event->getPrevious());
+                self::assertEquals($source, $event->getCurrent());
+                $state = $monitor->snapshot();
+                self::assertSame(1, $state->getSourceChangeCount(SourceChangeType::DURABLE));
+                self::assertEquals($this->store->loadPosition(), $state->getDurablePosition());
+                self::assertSame(0, $state->getPendingTransactionCount());
+            });
+        self::assertSame($changes ? [SourceChangeType::ACTIVE, 1, 2, SourceChangeType::DURABLE, 3] : [1, 2, 3], $order);
         self::assertCount(3, $states);
         foreach ($states as $index => $state) {
             self::assertEquals($source, $state->getActiveSource());
+            self::assertSame($changes, $state->getSourceChangeCount(SourceChangeType::ACTIVE));
             self::assertEquals($index < 2 ? new SourceInfo('a', 3306, 'a') : $source, $state->getDurableSource());
             self::assertSame($state->getDurableSource()->serverUuid, $state->getDurablePosition()->serverUuid);
-            self::assertSame($index < 2 ? 0 : $changes, $state->getSourceChangeCount());
+            self::assertSame($index < 2 ? 0 : $changes, $state->getSourceChangeCount(SourceChangeType::DURABLE));
         }
         self::assertSame($address, $this->store->load()->sourceAddress);
-        self::assertSame($changes, $monitor->snapshot()->getSourceChangeCount());
+        self::assertSame($changes, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE));
+    }
+
+    /** S389、S390。活动地址已变更，B 未确认就回到 A，确认源仍使用旧地址。 */
+    public function testActiveSourceUsesLastAliasWhenSwitchingBackBeforeCommit(): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $old = $this->start('a', '');
+        $monitor->restored($old);
+        $alias = new SourceInfo('vip', 3307, 'a');
+        $other = new SourceInfo('vip', 3307, 'b');
+        self::assertNull($monitor->streaming($alias));
+        $monitor->disconnected();
+        $monitor->restored($old);
+        $out = $monitor->streaming($other);
+        $monitor->disconnected();
+        $monitor->restored($old);
+        $back = $monitor->streaming($alias);
+        self::assertEquals(new SourceChangedEvent(SourceChangeType::ACTIVE, $alias, $other), $out);
+        self::assertEquals(new SourceChangedEvent(SourceChangeType::ACTIVE, $other, $alias), $back);
+        $state = $monitor->snapshot();
+        self::assertSame(2, $state->getSourceChangeCount(SourceChangeType::ACTIVE));
+        self::assertSame(0, $state->getSourceChangeCount(SourceChangeType::DURABLE));
+        self::assertEquals(new SourceInfo('a', 3306, 'a'), $state->getDurableSource());
     }
 
     /** 模拟交接完成后的物理起点。同源改地址时仍从旧断点读取。 */
@@ -548,7 +593,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             : $start->snapshot;
     }
 
-    /** S381、S383。A → B 未提交 → C 只计一次。A → B → B → A 计两次，中间不采样。 */
+    /** S381、S383、S389、S395。中间不采样，活动变化可多于确认变化。 */
     #[TestWith([false])]
     #[TestWith([true])]
     public function testConfirmedChangesAccumulateWithoutPolling(bool $interrupt): void
@@ -556,6 +601,11 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $monitor = new SubscriptionMonitor();
         $this->store->initialize($this->start('a', ''), true);
         $nodes = $interrupt ? ['b', 'c'] : ['b', 'b', 'a'];
+        $order = [];
+        $notify = static function (SourceChangedEvent $change) use (&$order): bool {
+            $order[] = [$change->getType(), $change->getPrevious()->serverUuid, $change->getCurrent()->serverUuid];
+            return false;
+        };
         $next = 1;
         foreach ($nodes as $i => $uuid) {
             if ($i > 0) {
@@ -564,7 +614,10 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $snapshot = $this->store->loadSnapshot();
             $monitor->restored($snapshot->checkpoint);
             $start = new StreamStart($snapshot, $uuid, ['host' => $uuid, 'port' => 3306]);
-            $monitor->streaming(new SourceInfo($uuid, 3306, $uuid));
+            $change = $monitor->streaming(new SourceInfo($uuid, 3306, $uuid));
+            if ($change !== null) {
+                $notify($change);
+            }
             $this->position = $snapshot->checkpoint->position;
             $abort = $interrupt && $i === 0;
             $events = (function () use ($next, $abort) {
@@ -577,7 +630,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             })();
             try {
                 (new SubscriptionSession(monitor: $monitor))->subscribe($this->startAt($start), $events,
-                    $this->store, null, start: $start);
+                    $this->store, null, start: $start, onSourceChanged: $notify);
                 ++$next;
             } catch (ReplicationEndedException) {
                 self::assertTrue($abort);
@@ -587,10 +640,16 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         }
         $state = $monitor->snapshot();
         $last = $interrupt ? 'c' : 'a';
+        $active = SourceChangeType::ACTIVE;
+        $durable = SourceChangeType::DURABLE;
+        self::assertSame($interrupt
+            ? [[$active, 'a', 'b'], [$active, 'b', 'c'], [$durable, 'a', 'c']]
+            : [[$active, 'a', 'b'], [$durable, 'a', 'b'], [$active, 'b', 'a'], [$durable, 'b', 'a']], $order);
         self::assertNull($state->getActiveSource());
         self::assertEquals(new SourceInfo($last, 3306, $last), $state->getDurableSource());
-        self::assertSame($interrupt ? 1 : 2, $state->getSourceChangeCount());
-        self::assertSame($state->getSourceChangeCount(), $monitor->snapshot()->getSourceChangeCount());
+        self::assertSame(2, $state->getSourceChangeCount($active));
+        self::assertSame($interrupt ? 1 : 2, $state->getSourceChangeCount($durable));
+        self::assertSame($state->getSourceChangeCount($durable), $monitor->snapshot()->getSourceChangeCount($durable));
     }
 
     /** S384。首次落盘可以发生在没有业务回调的路径上，也可以由停止时的尾刷触发。 */
@@ -615,7 +674,7 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             } else {
                 yield $this->query('BEGIN');
                 yield $this->query('COMMIT');
-                self::assertSame(0, $monitor->snapshot()->getSourceChangeCount());
+                self::assertSame(0, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE));
                 if ($kind === 'stop') {
                     $session->stop();
                     return;
@@ -623,11 +682,20 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 usleep(1020000);
                 yield self::event(EventType::HEARTBEAT, self::FILE, $this->position);
             }
-            self::assertSame(1, $monitor->snapshot()->getSourceChangeCount(), '必须在流结束之前确认');
+            self::assertSame(1, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE), '必须在流结束之前确认');
         })();
-        $session->subscribe($this->startAt($start), $stream, $this->store, static fn() => self::fail(), start: $start);
+        $calls = 0;
+        $session->subscribe($this->startAt($start), $stream, $this->store, static fn() => self::fail(), start: $start,
+            onSourceChanged: static function (SourceChangedEvent $event) use ($monitor, &$calls): void {
+                ++$calls;
+                self::assertSame(SourceChangeType::DURABLE, $event->getType());
+                self::assertSame('a', $event->getPrevious()->serverUuid);
+                self::assertSame('b', $event->getCurrent()->serverUuid);
+                self::assertSame(1, $monitor->snapshot()->getSourceChangeCount($event->getType()));
+            });
+        self::assertSame(1, $calls);
         self::assertSame('b', $this->store->load()->serverUuid);
-        self::assertSame(1, $monitor->snapshot()->getSourceChangeCount());
+        self::assertSame(1, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE));
         self::assertSame('b', $monitor->snapshot()->getDurableSource()->serverUuid);
     }
 
@@ -645,13 +713,14 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             (new SubscriptionSession(monitor: $monitor))->subscribe($candidate,
                 [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
                 $this->store, null,
-                start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress));
+                start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress),
+                onSourceChanged: static fn() => self::fail('首次写入失败不能通知 DURABLE'));
             self::fail('未模拟存储中断');
         } catch (CheckpointException $e) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $e->reason);
         }
         self::assertEquals(new SourceInfo('a', 3306, 'a'), $monitor->snapshot()->getDurableSource());
-        self::assertSame(0, $monitor->snapshot()->getSourceChangeCount());
+        self::assertSame(0, $monitor->snapshot()->getSourceChangeCount(SourceChangeType::DURABLE));
         $this->store->close();
         self::assertEquals($old, $this->store->load());
     }

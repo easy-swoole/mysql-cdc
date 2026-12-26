@@ -25,6 +25,7 @@ class MysqlCdc
     private ?Closure $onTransaction = null;
     private ?Closure $onMissingXa = null;
     private ?Closure $onDisconnect = null;
+    private ?Closure $onSourceChanged = null;
     private bool $running = false;
     private ?SubscriptionRunner $subscription = null;
 
@@ -182,12 +183,20 @@ class MysqlCdc
         return $this;
     }
 
+    /** @param null|callable(SourceChangedEvent):void $callback 活动源或已确认源变化后同步通知。 */
+    public function setOnSourceChanged(?callable $callback): static
+    {
+        $this->onSourceChanged = $callback === null ? null : Closure::fromCallable($callback);
+        return $this;
+    }
+
     /** 在首次可能让出协程前固定本次订阅的回调，重连期间不重新取值。 */
     public function subscribe(StartupMode $mode = StartupMode::AUTO): void
     {
         $callback = $this->onTransaction ?? throw new \LogicException('订阅前必须通过 setOnTransaction() 注册事务回调');
         $config = clone $this->config;
-        $options = new SubscriptionOptions($config, self::serverId($config), $callback, $this->onMissingXa, $this->onDisconnect);
+        $options = new SubscriptionOptions($config, self::serverId($config), $callback,
+            $this->onMissingXa, $this->onDisconnect, $this->onSourceChanged);
         $store = new CheckpointStore($config->getSqlitePath());
         $lock = $this->acquire($store);
         try {

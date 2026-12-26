@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Runtime;
 
+use Closure;
 use EasySwoole\MysqlCdc\Binlog\BinlogHistory;
 use EasySwoole\MysqlCdc\Binlog\Event;
 use EasySwoole\MysqlCdc\Binlog\Payload\TransactionPayload;
@@ -18,6 +19,9 @@ use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
+use EasySwoole\MysqlCdc\SourceChangedEvent;
+use EasySwoole\MysqlCdc\SourceChangeType;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Transaction;
@@ -73,9 +77,18 @@ final class SubscriptionSession
     public function subscribe(
         Checkpoint|StartupSnapshot $checkpoint, iterable $events, CheckpointStore $store,
         ?callable $callback, ?callable $onMissingXa = null, ?StreamStart $start = null, ?callable $onFirstGroup = null,
+        ?Closure $onSourceChanged = null,
     ): CheckpointTracker {
         $snapshot = StartupSnapshot::from($checkpoint);
-        $tracker = $this->begin($snapshot, $store, ConsumptionMode::SUBSCRIBE, $start);
+        $onFirstCommit = null;
+        if ($onSourceChanged !== null && $start?->changesSource()) {
+            $old = $start->snapshot->checkpoint;
+            $previous = SourceInfo::fromAddress($old->sourceAddress, $old->serverUuid);
+            $onFirstCommit = static function (SourceInfo $current) use ($previous, $onSourceChanged): void {
+                $onSourceChanged(new SourceChangedEvent(SourceChangeType::DURABLE, $previous, $current));
+            };
+        }
+        $tracker = $this->begin($snapshot, $store, ConsumptionMode::SUBSCRIBE, $start, $onFirstCommit);
         $stream = $this->history->verified($snapshot->checkpoint, $events);
         return $this->consumeStream($snapshot, $stream, $tracker, $onMissingXa, $callback, $onFirstGroup);
     }
@@ -99,11 +112,12 @@ final class SubscriptionSession
     /** XA 恢复与确认使用本轮同一个正式库或跳转工作库。 */
     private function begin(
         StartupSnapshot $snapshot, CheckpointStore $store, ConsumptionMode $mode, ?StreamStart $start = null,
+        ?Closure $onFirstCommit = null,
     ): CheckpointTracker {
         $this->store = $store;
         // 换源首组完成前，读取位置属于候选节点，已确认位置仍属于原节点。
         return new CheckpointTracker($snapshot, $store, $this->batchSize, $this->intervalMs,
-            $mode, $start?->snapshot->checkpoint, $start?->address);
+            $mode, $start?->snapshot->checkpoint, $start?->address, $onFirstCommit);
     }
 
     private function consumeStream(
@@ -129,6 +143,9 @@ final class SubscriptionSession
             $tracker->observe($physical);
             if ($boundary !== null) {
                 $tracker->rotate($boundary->file, $boundary->position);
+                if ($this->stopping) {
+                    break;
+                }
             }
             $inner = $payload->accept($physical);
             if ($inner === null) {
@@ -151,6 +168,9 @@ final class SubscriptionSession
             }
             if ($tx === null) {
                 $tracker->flushIfDue();
+                if ($this->stopping) {
+                    break;
+                }
                 continue;
             }
             $this->consume($tx, $tracker, $callback, $onMissingXa);

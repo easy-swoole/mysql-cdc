@@ -7,18 +7,23 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\Gtid\GtidSet;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Config;
 use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
+use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\ReconnectAction;
+use EasySwoole\MysqlCdc\SourceChangedEvent;
+use EasySwoole\MysqlCdc\SourceChangeType;
 use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\ReplicaTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use EasySwoole\Mysqli\Exception\TimeoutException;
 use PHPUnit\Framework\Attributes\TestWith;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
@@ -63,11 +68,18 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
         return $old;
     }
 
-    private function candidateGroup(): array
+    private function candidateGroup(int $position = 900, int $gno = 2): array
     {
-        $this->position = 900;
-        return [$this->nextEvent(EventType::GTID, "\0" . str_repeat("\xaa", 16) . pack('P', 2)),
-            $this->query('BEGIN'), ...$this->insert('t', 42), $this->query('COMMIT')];
+        $this->position = $position;
+        return [$this->nextEvent(EventType::GTID, "\0" . str_repeat("\xaa", 16) . pack('P', $gno)),
+            $this->query('BEGIN'), ...$this->insert('t', 40 + $gno), $this->query('COMMIT')];
+    }
+
+    private static function candidateStream(Checkpoint $old, string $uuid, array $events, ?string $fault = null): array
+    {
+        $command = ReplicationConnection::gtidCommand(GtidSet::parse($old->gtidSet), 1234);
+        return [['uuid' => $uuid, 'executed' => self::SID . ':1-3'],
+            [4, 1234, $events, $fault, 'uuid' => $uuid, 'command' => $command]];
     }
 
     /** S377。事件只暴露故障当次的地址，调用方修改返回数组不影响事件。 */
@@ -131,8 +143,7 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
     {
         $old = $this->checkpointAtA();
         $events = $delivered ? $this->candidateGroup() : [self::event(EventType::HEARTBEAT, self::FILE, 157)];
-        $command = ReplicationConnection::gtidCommand(GtidSet::parse($old->gtidSet), 1234);
-        $script = [['uuid' => 'b', 'executed' => self::SID . ':1-2'], [4, 1234, $events, 'uuid' => 'b', 'command' => $command]];
+        $script = self::candidateStream($old, 'b', $events);
         $this->withSource($script, function (Config $config) use ($old, $delivered): void {
             $b = $config->address();
             $config->setStandby([$b]);
@@ -152,7 +163,8 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
                 self::assertNull($state->getActiveSource());
                 self::assertNull($state->getConnectingAddress());
                 self::assertEquals(SourceInfo::fromAddress($old->sourceAddress, 'a'), $state->getDurableSource());
-                self::assertSame(0, $state->getSourceChangeCount());
+                self::assertSame(count($faults), $state->getSourceChangeCount(SourceChangeType::ACTIVE));
+                self::assertSame(0, $state->getSourceChangeCount(SourceChangeType::DURABLE));
                 $faults[] = $event;
                 return count($faults) === 1 ? ReconnectAction::NEXT : ReconnectAction::STOP;
             });
@@ -169,6 +181,145 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
             self::assertSame($delivered ? 1 : 2, $faults[1]->getAttempts());
             self::assertSame($delivered ? [42] : [], $rows);
             self::assertEquals($old, $cdc->getCheckpoint());
+        });
+    }
+
+    /** S389、S394。同一地址先接入 B，重连 B 后切至 C。订阅中清除注册只影响下次订阅。 */
+    public function testSourceNotificationsAreFixedAcrossReconnects(): void
+    {
+        $old = $this->checkpointAtA();
+        $group = $this->candidateGroup();
+        $script = [
+            ...self::candidateStream($old, 'b', $group),
+            ...self::candidateStream($old, 'b', [self::event(EventType::HEARTBEAT, self::FILE, 157)]),
+            ...self::candidateStream($old, 'c', $group),
+        ];
+        $this->withSource($script, function (Config $config): void {
+            $config->setGtidMode(true);
+            $config->setCheckpointBatchSize(2);
+            $config->setCheckpointInterval(60000);
+            $cdc = new MysqlCdc($config);
+            $seen = $changes = [];
+            $cdc->setOnSourceChanged(static fn() => self::fail('旧注册已覆盖'))
+                ->setOnSourceChanged(static function (SourceChangedEvent $event) use ($cdc, &$changes): bool {
+                    $state = $cdc->getState();
+                    $changes[] = [$event->getType(), $event->getPrevious()->serverUuid, $event->getCurrent()->serverUuid,
+                        $state->getSourceChangeCount(SourceChangeType::ACTIVE),
+                        $state->getSourceChangeCount(SourceChangeType::DURABLE)];
+                    self::assertSame($cdc, $cdc->setOnSourceChanged(null));
+                    return false;
+                })->setOnDisconnect(static function (DisconnectEvent $event) use ($cdc): bool {
+                    self::assertInstanceOf(ReplicationEndedException::class, $event->getException());
+                    self::assertSame('a', $cdc->getCheckpoint()->serverUuid);
+                    return $cdc->getState()->getReconnectCount() < 2;
+                })->setOnTransaction(static function (Transaction $tx) use ($cdc, &$seen): void {
+                    $seen[] = $tx->getServerUuid();
+                    if ($tx->getServerUuid() === 'c') {
+                        $cdc->stop();
+                    }
+                })->subscribe();
+            self::assertSame(['b', 'c'], $seen);
+            self::assertSame([
+                [SourceChangeType::ACTIVE, 'a', 'b', 1, 0],
+                [SourceChangeType::ACTIVE, 'b', 'c', 2, 0],
+                [SourceChangeType::DURABLE, 'a', 'c', 2, 1],
+            ], $changes);
+            self::assertSame('c', $cdc->getCheckpoint()->serverUuid);
+        });
+    }
+
+    /** S391。身份检查通过但复制请求被拒绝，尚未收到有效事件。 */
+    public function testRejectedDumpDoesNotActivateCandidate(): void
+    {
+        $old = $this->checkpointAtA();
+        $this->withSource(self::candidateStream($old, 'b', [], 'purge'), function (Config $config) use ($old): void {
+            $config->setGtidMode(true);
+            $cdc = new MysqlCdc($config);
+            try {
+                $cdc->setOnTransaction(static fn() => self::fail())
+                    ->setOnSourceChanged(static fn() => self::fail('首次响应为错误时不能通知换源'))
+                    ->subscribe();
+                self::fail('复制请求应被拒绝');
+            } catch (CheckpointException $error) {
+                self::assertSame(CheckpointError::BINLOG_PURGED, $error->reason);
+            }
+            self::assertEquals($old, $cdc->getCheckpoint());
+        });
+    }
+
+    /** S391、S392。ACTIVE 后故意放置损坏的格式描述，停止或抛错时都不能读到第二包。 */
+    #[TestWith([SourceChangeType::ACTIVE, false])]
+    #[TestWith([SourceChangeType::ACTIVE, true])]
+    #[TestWith([SourceChangeType::DURABLE, false])]
+    #[TestWith([SourceChangeType::DURABLE, true])]
+    public function testStopOrThrowInSourceNotification(SourceChangeType $type, bool $throws): void
+    {
+        $old = $this->checkpointAtA();
+        $first = $this->candidateGroup();
+        $after = $this->position;
+        $second = $this->candidateGroup($after, 3);
+        $active = $type === SourceChangeType::ACTIVE;
+        $script = self::candidateStream($old, 'b', [...$first, ...$second], $active ? 'crc' : null);
+        if ($active) {
+            array_push($script, ...self::candidateStream($old, 'b', $first));
+        } else {
+            $script[] = ['sameSource' => true, 'uuid' => 'b'];
+            $script[] = [$after, 1234, $second, 'uuid' => 'b'];
+        }
+        $this->withSource($script, function (Config $config) use ($old, $after, $type, $active, $throws): void {
+            $config->setGtidMode(true);
+            $cdc = new MysqlCdc($config);
+            $fault = $throws ? new TimeoutException('通知处理器超时') : null;
+            $rows = $types = [];
+            $cdc->setOnDisconnect(static fn() => self::fail('通知异常不得进入断线决策'))
+                ->setOnTransaction(static function (Transaction $tx) use ($cdc, &$rows): void {
+                    $rows[] = $id = $tx->getEvents()[0]->getAfter()['id'];
+                    if ($id === 43) {
+                        $cdc->stop();
+                    }
+                })->setOnSourceChanged(static function (SourceChangedEvent $event) use (
+                    $cdc, $type, $old, $after, $fault, &$types,
+                ): void {
+                    $types[] = $event->getType();
+                    $state = $cdc->getState();
+                    self::assertEquals(SourceInfo::fromAddress($old->sourceAddress, 'a'), $event->getPrevious());
+                    self::assertEquals(SourceInfo::fromAddress($cdc->getConfig()->address(), 'b'), $event->getCurrent());
+                    self::assertEquals($event->getCurrent(), $state->getActiveSource());
+                    self::assertSame(1, $state->getSourceChangeCount(SourceChangeType::ACTIVE));
+                    $committed = $event->getType() === SourceChangeType::DURABLE;
+                    self::assertSame((int) $committed, $state->getSourceChangeCount(SourceChangeType::DURABLE));
+                    self::assertSame($committed ? $after : $old->position, $cdc->getCheckpoint()->position);
+                    self::assertSame($committed ? 'b' : 'a', $state->getDurableSource()->serverUuid);
+                    if ($event->getType() === $type) {
+                        if ($fault) {
+                            throw $fault;
+                        }
+                        $cdc->stop();
+                    }
+                });
+            try {
+                $cdc->subscribe();
+                self::assertNull($fault);
+            } catch (TimeoutException $error) {
+                self::assertSame($fault, $error);
+            }
+            self::assertSame(SubscriptionStatus::IDLE, $cdc->getState()->getStatus());
+            if ($active) {
+                self::assertSame([SourceChangeType::ACTIVE], $types);
+                self::assertSame([], $rows);
+                self::assertEquals($old, $cdc->getCheckpoint());
+                $cdc->setOnSourceChanged(null)->setOnTransaction(static function () use ($cdc): void {
+                    self::assertSame(1, $cdc->getState()->getSourceChangeCount(SourceChangeType::ACTIVE));
+                    $cdc->stop();
+                })->subscribe();
+                self::assertSame('b', $cdc->getCheckpoint()->serverUuid);
+                return;
+            }
+            self::assertSame([42], $rows);
+            self::assertSame($after, $cdc->getCheckpoint()->position);
+            $cdc->subscribe();
+            self::assertSame([42, 43], $rows);
+            self::assertSame([SourceChangeType::ACTIVE, SourceChangeType::DURABLE], $types);
         });
     }
 
@@ -217,7 +368,8 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
                                     self::assertSame($address, $state->getConnectingAddress());
                                     self::assertNull($state->getActiveSource());
                                     self::assertSame('a', $state->getDurableSource()->serverUuid);
-                                    self::assertSame(0, $state->getSourceChangeCount());
+                                    self::assertSame(0, $state->getSourceChangeCount(SourceChangeType::ACTIVE));
+                                    self::assertSame(0, $state->getSourceChangeCount(SourceChangeType::DURABLE));
                                     $this->respond($socket, $stream + ['version' => $version]);
                                 } finally {
                                     $socket->close();

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Runtime;
 
+use Closure;
 use EasySwoole\MysqlCdc\Binlog\Event as BinlogEvent;
 use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
@@ -41,6 +42,7 @@ final class CheckpointTracker
         private readonly int $intervalMs,
         public readonly ConsumptionMode $mode,
         ?Checkpoint $durable = null, ?array $address = null,
+        private ?Closure $onFirstCommit = null,
     ) {
         $start = $snapshot->checkpoint;
         $set = $snapshot->gtidSet();
@@ -181,5 +183,11 @@ final class CheckpointTracker
         $this->processed = $position;
         $this->businessCount = $this->emptyCount = 0;
         $this->deadline = 0;
+        // 写入已提交，内存进度与批次也已更新。通知错误不能回滚或重试本次提交。
+        if ($this->onFirstCommit !== null) {
+            $notify = $this->onFirstCommit;
+            $this->onFirstCommit = null;
+            $notify($this->committedSource);
+        }
     }
 }

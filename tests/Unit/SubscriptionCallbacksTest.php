@@ -32,7 +32,7 @@ final class SubscriptionCallbacksTest extends ReplicaTestCase
         $this->withSource([null, [self::START, 1234, $events]], function (Config $config): void {
             $cdc = new MysqlCdc($config);
             $fail = static fn() => self::fail();
-            self::assertSame($cdc, $cdc->setOnMissingXa($fail)->setOnDisconnect($fail));
+            self::assertSame($cdc, $cdc->setOnMissingXa($fail)->setOnDisconnect($fail)->setOnSourceChanged($fail));
             foreach ([$cdc, new MysqlCdc(new Config())] as $instance) {
                 try {
                     $instance->subscribe(StartupMode::RESUME);
@@ -57,7 +57,7 @@ final class SubscriptionCallbacksTest extends ReplicaTestCase
         });
     }
 
-    /** S194。两个可选决策均可清除，不能泄漏到另一个实例。 */
+    /** S194。可选决策和通知均可清除，不能泄漏到另一个实例。 */
     public function testClearOptionalDecisions(): void
     {
         $xa = $this->query("XA COMMIT X'61',X'',1");
@@ -66,7 +66,7 @@ final class SubscriptionCallbacksTest extends ReplicaTestCase
                 $cdc = new MysqlCdc($config);
                 $fail = static fn() => self::fail();
                 $cdc->setOnTransaction($fail)->setOnMissingXa($fail)->setOnDisconnect($fail)
-                    ->setOnMissingXa(null)->setOnDisconnect(null);
+                    ->setOnSourceChanged($fail)->setOnMissingXa(null)->setOnDisconnect(null)->setOnSourceChanged(null);
                 try {
                     $cdc->subscribe();
                     self::fail();
