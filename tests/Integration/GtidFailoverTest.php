@@ -13,7 +13,10 @@ use EasySwoole\MysqlCdc\DisconnectEvent;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\ReconnectAction;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\SubscriptionState;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\Mysqli\Protocol\Connection;
@@ -47,9 +50,27 @@ final class GtidFailoverTest extends MySqlTestCase
                     self::assertSame($executed, $cdc->syncSchema()->gtidSet);
                     $cdc->clear();
                     self::assertNull($cdc->getCheckpoint());
-                    self::idle($cdc);
+                    $state = self::idle($cdc);
                     $checkpoint = $cdc->getCheckpoint();
                     self::assertSame($executed, $checkpoint->gtidSet);
+                    $source = new SourceInfo($this->config->getHost(), $this->config->getPort(), $checkpoint->serverUuid);
+                    self::assertSources($state, $source, $source, 0);
+                    // S378。首次 AUTO 在备用地址建点，重连一次，尚未发生已确认源的切换。
+                    $cdc->clear();
+                    $offline = clone $this->config;
+                    $offline->setPort(1);
+                    $offline->setStandby([$this->config->address()]);
+                    $reader = new MysqlCdc($offline);
+                    $reader->setOnDisconnect(static function (DisconnectEvent $event) use ($reader, $offline): ReconnectAction {
+                        self::assertSame($offline->address(), $event->getAddress());
+                        self::assertSources($reader->getState(), null, null, 0);
+                        return ReconnectAction::NEXT;
+                    });
+                    $state = self::idle($reader);
+                    self::assertSame(1, $state->getReconnectCount());
+                    self::assertSources($state, $source, $source, 0);
+                    $checkpoint = $reader->getCheckpoint();
+                    self::assertSame($this->config->address(), $checkpoint->sourceAddress);
                     $this->config->setGtidMode(false);
                     try {
                         (new MysqlCdc($this->config))->initialize();
@@ -67,12 +88,23 @@ final class GtidFailoverTest extends MySqlTestCase
         }
     }
 
-    private static function idle(MysqlCdc $cdc): void
+    private static function assertSources(
+        SubscriptionState $state, ?SourceInfo $active, ?SourceInfo $durable, int $changes,
+    ): void {
+        self::assertNull($state->getConnectingAddress());
+        self::assertEquals($active, $state->getActiveSource());
+        self::assertEquals($durable, $state->getDurableSource());
+        self::assertSame($durable?->serverUuid, $state->getDurablePosition()?->serverUuid);
+        self::assertSame($changes, $state->getSourceChangeCount());
+    }
+
+    private static function idle(MysqlCdc $cdc): SubscriptionState
     {
-        $heartbeat = null;
-        $timer = Timer::tick(50, static function (int $id) use ($cdc, &$heartbeat): void {
-            $heartbeat = $cdc->getState()->getLastHeartbeatTime();
-            if ($heartbeat !== null) {
+        $snapshot = null;
+        $timer = Timer::tick(50, static function (int $id) use ($cdc, &$snapshot): void {
+            $state = $cdc->getState();
+            if ($state->getLastHeartbeatTime() !== null) {
+                $snapshot = $state;
                 Timer::clear($id);
                 $cdc->stop();
             }
@@ -80,7 +112,10 @@ final class GtidFailoverTest extends MySqlTestCase
         $timeout = Timer::after(10000, $cdc->stop(...));
         try {
             $cdc->setOnTransaction(static fn() => self::fail('空闲期间不应交付事务'))->subscribe();
-            self::assertNotNull($heartbeat);
+            self::assertNotNull($snapshot, '未收到空闲心跳');
+            self::assertSame(SubscriptionStatus::IDLE, $cdc->getState()->getStatus());
+            self::assertSources($cdc->getState(), null, null, 0);
+            return $snapshot;
         } finally {
             foreach ([$timer, $timeout] as $id) {
                 if (Timer::exists($id)) {
@@ -140,7 +175,13 @@ final class GtidFailoverTest extends MySqlTestCase
                         '空闲换源要求主备 GTID 集合相等，请检查副本是否有独立初始化或本地写入');
                     $config->setTimeout(2);
                     $idle = new MysqlCdc($config);
-                    self::idle($idle);
+                    // S379。仅收到心跳时已能识别 B，断点仍属于 A。
+                    $a = new SourceInfo($this->config->getHost(), $this->config->getPort(), $old->serverUuid);
+                    $replicaUuid = $replica->query('SELECT @@server_uuid AS uuid')[0]['uuid'];
+                    $b = new SourceInfo($config->getHost(), $port, $replicaUuid);
+                    $waiting = self::idle($idle);
+                    self::assertSame(SubscriptionStatus::INITIALIZING, $waiting->getStatus());
+                    self::assertSources($waiting, $b, $a, 0);
                     self::assertEquals($old, $idle->getCheckpoint());
                     // S375。管理实例配置 B 为主、A 为备。空闲换源和回调中断后仍应从 A 恢复。
                     $onReplica = clone $config;
@@ -170,15 +211,17 @@ final class GtidFailoverTest extends MySqlTestCase
                     $switch->setStandby([$config->address()]);
                     $reader = new MysqlCdc($switch);
                     $attempts = [];
-                    $reader->setOnDisconnect(static function (DisconnectEvent $event) use (&$attempts, $switch): ReconnectAction {
-                        self::assertSame($switch->address(), $event->getAddress());
+                    $reader->setOnDisconnect(static function (DisconnectEvent $event) use ($reader, $a, &$attempts): ReconnectAction {
+                        self::assertSame($reader->getConfig()->address(), $event->getAddress());
+                        self::assertSources($reader->getState(), null, $a, 0);
                         $attempts[] = $event->getAttempts();
                         return ReconnectAction::NEXT;
                     });
-                    $rows = [];
+                    $rows = $states = [];
                     $timer = Timer::after(10000, $reader->stop(...));
                     try {
-                        $reader->setOnTransaction(static function (Transaction $tx) use ($reader, &$rows, $old): void {
+                        $reader->setOnTransaction(static function (Transaction $tx) use ($reader, &$rows, &$states, $old): void {
+                            $states[] = $reader->getState();
                             if (!$rows) {
                                 self::assertEquals($old, $reader->getCheckpoint());
                                 self::assertEquals(BinlogPosition::from($old), $reader->getCheckpointPosition());
@@ -195,6 +238,12 @@ final class GtidFailoverTest extends MySqlTestCase
                         }
                     }
                     self::assertSame([['id' => 1, 'n' => 10], 'ddl', ['id' => 3, 'amount' => 30]], $rows);
+                    // 首笔 XA 终态确认后才切换。退出后重读三份历史快照，DDL 再次提交不能重复计次。
+                    self::assertSources($states[0], $b, $a, 0);
+                    self::assertSources($states[1], $b, $b, 1);
+                    self::assertSources($states[2], $b, $b, 1);
+                    self::assertSame(SubscriptionStatus::IDLE, $reader->getState()->getStatus());
+                    self::assertSources($reader->getState(), null, null, 0);
                     self::assertSame([1], $attempts);
                     self::assertSame(1, $switch->getPort());
                     $next = $reader->getCheckpoint();
@@ -218,7 +267,8 @@ final class GtidFailoverTest extends MySqlTestCase
                     $replica->query('FLUSH BINARY LOGS');
                     $sql->query("INSERT INTO {$name} VALUES (4,40)");
                     $amounts = [];
-                    $reader->setOnTransaction(static function (Transaction $tx) use ($reader, &$amounts): void {
+                    $reader->setOnTransaction(static function (Transaction $tx) use ($reader, $b, &$amounts): void {
+                        self::assertSources($reader->getState(), $b, $b, 0);
                         $amounts[] = $tx->getEvents()[0]->getAfter()['amount'];
                         if (end($amounts) === 40) {
                             $reader->stop();

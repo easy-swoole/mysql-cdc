@@ -8,6 +8,7 @@ use EasySwoole\MysqlCdc\Binlog\Event as BinlogEvent;
 use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointProgress;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\Transaction;
@@ -29,6 +30,7 @@ final class CheckpointTracker
     private ?int $checkpointDuration = null;
     private readonly string $uuid;
     private readonly ?array $address;
+    private ?SourceInfo $committedSource = null;
     private readonly ?GtidProgress $progress;
     private readonly int $caseMode;
 
@@ -66,6 +68,12 @@ final class CheckpointTracker
     public function processedPosition(): BinlogPosition
     {
         return new BinlogPosition($this->file, $this->processed, $this->progress ? $this->uuid : null);
+    }
+
+    /** 只表示本轮实际提交过的源，首次提交前继续使用恢复时的源。 */
+    public function committedSource(): ?SourceInfo
+    {
+        return $this->committedSource;
     }
 
     /** 最近一次成功写入的耗时，含 SQLite 提交，单位微秒。 */
@@ -166,6 +174,9 @@ final class CheckpointTracker
         $this->store->advance($this->durable, $next, $transaction, $this->caseMode);
         $this->checkpointDuration = intdiv(hrtime(true) - $started, 1000);
         $this->durable = $next->position;
+        if ($this->address !== null) {
+            $this->committedSource ??= SourceInfo::fromAddress($this->address, $this->uuid);
+        }
         $this->file = $file;
         $this->processed = $position;
         $this->businessCount = $this->emptyCount = 0;

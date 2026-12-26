@@ -6,6 +6,7 @@ namespace EasySwoole\MysqlCdc\Runtime;
 
 use EasySwoole\MysqlCdc\BinlogPosition;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\SubscriptionState;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Transaction;
@@ -20,6 +21,10 @@ final class SubscriptionMonitor
     private int $reconnects = 0;
     private ?CheckpointTracker $tracker = null;
     private ?BinlogPosition $durable = null;
+    private ?array $connectingAddress = null;
+    private ?SourceInfo $activeSource = null;
+    private ?SourceInfo $durableSource = null;
+    private int $sourceChanges = 0;
     private ?int $lastSourceTimestamp = null;
     private ?int $lastCommitTimestamp = null;
     private ?int $lastTransactionLag = null;
@@ -31,6 +36,18 @@ final class SubscriptionMonitor
     private ?int $callbackDuration = null;
     private ?int $checkpointDuration = null;
     private int $spilledTransactions = 0;
+
+    /** @param array{host:string,port:int} $address */
+    public function attempting(array $address): void
+    {
+        $this->connectingAddress = $address;
+    }
+
+    public function streaming(SourceInfo $source): void
+    {
+        $this->connectingAddress = null;
+        $this->activeSource = $source;
+    }
 
     public function connecting(callable $connect): void
     {
@@ -46,6 +63,8 @@ final class SubscriptionMonitor
     {
         $this->durable = new BinlogPosition($checkpoint->file, $checkpoint->position,
             $checkpoint->gtidSet !== null ? $checkpoint->serverUuid : null);
+        $this->durableSource = $checkpoint->sourceAddress === null ? null
+            : SourceInfo::fromAddress($checkpoint->sourceAddress, $checkpoint->serverUuid);
     }
 
     public function track(CheckpointTracker $tracker): void
@@ -105,14 +124,32 @@ final class SubscriptionMonitor
     public function disconnected(): void
     {
         $this->status = SubscriptionStatus::RECONNECTING;
+        $this->connectingAddress = null;
+        $this->activeSource = null;
+        [$this->durableSource, $this->sourceChanges] = $this->confirmedSource();
         $this->durable = $this->tracker?->durablePosition() ?? $this->durable;
         $this->checkpointDuration = $this->tracker?->checkpointDuration() ?? $this->checkpointDuration;
         $this->tracker = null;
     }
 
+    /**
+     * 一轮复制只可能确认一个源。采样只读，断线释放跟踪器时才合入累计次数。
+     * @return array{?SourceInfo, int}
+     */
+    private function confirmedSource(): array
+    {
+        $source = $this->tracker?->committedSource();
+        if ($source === null) {
+            return [$this->durableSource, $this->sourceChanges];
+        }
+        $changed = $this->durableSource !== null && $source->serverUuid !== $this->durableSource->serverUuid;
+        return [$source, $this->sourceChanges + (int) $changed];
+    }
+
     public function snapshot(bool $stopping = false, int $attempts = 0): SubscriptionState
     {
         $durable = $this->tracker?->durablePosition() ?? $this->durable;
+        [$source, $changes] = $this->confirmedSource();
         return new SubscriptionState(
             $stopping ? SubscriptionStatus::STOPPING : $this->status,
             $this->heartbeatTime, $this->eventTime, $this->transactionTime,
@@ -129,6 +166,10 @@ final class SubscriptionMonitor
             callbackDuration: $this->callbackDuration,
             checkpointDuration: $this->tracker?->checkpointDuration() ?? $this->checkpointDuration,
             spilledTransactions: $this->spilledTransactions,
+            connectingAddress: $this->connectingAddress,
+            activeSource: $this->activeSource,
+            durableSource: $source,
+            sourceChangeCount: $changes,
         );
     }
 }

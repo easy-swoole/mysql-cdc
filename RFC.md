@@ -826,12 +826,36 @@ $config->setMaxUncompressedTransactionBytes(256 * 1024 * 1024); // 单个载荷�
 | 方法 | 含义 |
 |---|---|
 | `getStatus()` | SubscriptionStatus 枚举，IDLE、CONNECTING、INITIALIZING、SUBSCRIBING、PROCESSING、RECONNECTING、STOPPING |
+| `getConnectingAddress(): ?array` | 正在尝试的配置地址，只有 `host` 和整型 `port`。从选定地址到常驻复制流首个有效响应，含握手、源端检查和启动扫描 |
+| `getActiveSource(): ?SourceInfo` | 当前常驻复制流的源。文件和 GTID 模式均可查询，断开后清空 |
+| `getDurableSource(): ?SourceInfo` | GTID 断点最后确认的节点及配置地址。无断点或文件模式返回 null |
+| `getSourceChangeCount(): int` | 本次 `subscribe()` 内已成功提交的源 UUID 切换次数。跨重连累计，与重连次数独立 |
 | `getLastHeartbeatTime()`、`getLastEventTime()`、`getLastTransactionTime()` | 本地 Unix 秒，分别为收到心跳、收到实际物理事件及完成事务处理的时间。未发生时为空，不用源端事件时间推测连接健康 |
 | `getProcessedPosition()`、`getDurablePosition()` | 可空的 BinlogPosition，含 file、position。GTID 模式还提供 serverUuid，换源过程中两个位置可能属于不同节点，不能直接比较偏移。回调内不提前计入当前事务。断线后丢弃未落盘批次，等待时处理位置退回落盘位置 |
 | `getPendingTransactionCount()` | 已处理未落盘的普通事务笔数，包含空事务，不含待决 XA |
 | `getReconnectCount()`、`getReconnectAttempts()` | 本次订阅实际开始的重连总数及当前连续失败次数。回调决定重连前尚未计入下一轮 |
 
 `Checkpoint::$gtidSet` 是已确认的规范化 GTID 集合字符串，空字符串表示有效空集。`Checkpoint::$sourceAddress` 为已确认地址，含 `host`、`port` 两个键。文件模式下这两个属性均为 `null`。换源成功后只有首次持久化才发布新地址、UUID 和对应位置。
+
+<a id="source-state"></a>
+
+#### 运维查询当前源与已确认源
+
+一次取出同一时刻的状态。`SourceInfo` 只有只读字段 `string $host`、`int $port`、`string $serverUuid`。地址来自本次配置或已确认断点，UUID 标识实际 MySQL 节点。使用 VIP 时仍显示配置的 VIP，不能用地址变化或事务 GTID 的来源推断换源。
+
+```php
+$state = $cdc->getState();
+$connecting = $state->getConnectingAddress();
+$active = $state->getActiveSource();
+$durable = $state->getDurableSource();
+$changes = $state->getSourceChangeCount();
+```
+
+例如 A 已确认，B 接管复制。B 返回首个有效复制事件后即为活动源，若一直只有心跳，`getStatus()` 可以仍为 INITIALIZING。B 首笔回调内以及批量确认前，活动源为 B，已确认源为 A，次数为 0。B 的断点首次提交成功后，两者均为 B，次数为 1。见 [S378 至 S385](#source-state-cases)。
+
+- 尝试地址与活动源互斥。短连接检查和有限扫描不产生活动源。进入 `onDisconnect` 前两者均清空，故障地址由 `DisconnectEvent::getAddress()` 提供。已确认源和计数保留至本次订阅结束。
+- 首次建点、恢复已有断点、同 UUID 重连不计换源。同 UUID 改地址在确认后更新已确认地址。相同地址背后的 UUID 改变时，按成功确认的 UUID 计数。无需发生业务回调，也无需调用者定期采样。
+- 文件模式不保存历史地址，确认节点 UUID 可用 `getCheckpointPosition()?->serverUuid` 查询。进程外读取断点只能观察持久化结果。运行状态仅供观测，不增加连接、持久化记录或定时任务。
 
 `Checkpoint::$lastGtid` 对应落盘位置前最后一个完整日志组。XA 准备和终态分别取各自的 GTID，不能用准备标识代替结束标识。匿名组清空，心跳、轮转和结构刷新保留。首次快照及普通 reset 未知时为 null。`reset(afterGtid:)` 采用已核验目标，`seekToGtid()` 采用目标前最后一组，不提前登记目标。仅供诊断，不能推导已消费 GTID 集合或替代文件、历史、结构和 XA 恢复。
 
@@ -936,7 +960,7 @@ flowchart LR
 
 ### 按场景查找用例
 
-编号沿用原清单，按主题可跨段查找。同一个场景只计一次。S80 未分配。[S310 至 S327](#index-probe-cases) 和 [S334、S335、S337、S339](#key-parts) 保留退役说明，不计入通过数或计划数。当前有 **354 个有效 S 编号**，另有 [V01 至 V10](#capacity) 的独立负载方案。
+编号沿用原清单，按主题可跨段查找。同一个场景只计一次。S80 未分配。[S310 至 S327](#index-probe-cases) 和 [S334、S335、S337、S339](#key-parts) 保留退役说明，不计入通过数或计划数。当前有 **362 个有效 S 编号**，另有 [V01 至 V10](#capacity) 的独立负载方案。
 
 | 主题 | 可从这些用例开始 |
 |---|---|
@@ -946,7 +970,7 @@ flowchart LR
 | XA、回滚、事务边界 | [S21 至 S24](#rollback-cases) · [S81 至 S90](#review-xa) · [S248 至 S259](#lifecycle-cases) · [S280 至 S291](#boundary-cases) |
 | 跳转、确认和 SQLite | [S73 至 S79](#phase3-cases) · [S91 至 S100](#scan-cases) · [S111 至 S120](#checkpoint-cases) · [空间回收](#vacuum-cases) · [S210 至 S218](#seek-cost-cases) · [S359 至 S369](#evolution-cases) |
 | 重连、换源和入口 | [S121 至 S130](#disconnect-cases) · [S163 至 S185](#failover-cases) · [S192 至 S197](#subscription-callback-cases) · [S198 至 S209](#refactor-cases) · [S292 至 S301](#contract-cases) · [S370 至 S377](#source-address-cases) |
-| 运行状态、过滤和资源 | [S131 至 S144](#runtime-cases) · [S145 至 S158](#buffer-cases) · [S219 至 S226](#access-cases) · [S227 至 S235](#metrics-cases) |
+| 运行状态、过滤和资源 | [S131 至 S144](#runtime-cases) · [S145 至 S158](#buffer-cases) · [S219 至 S226](#access-cases) · [S227 至 S235](#metrics-cases) · [S378 至 S385](#source-state-cases) |
 
 <a id="verification"></a>
 
@@ -1019,7 +1043,8 @@ flowchart LR
 | [S343 至 S350](#schema-contract-cases) | <a id="primary-results"></a>[v11 单元和双版本验证](docs/verification-history.md#primary-results) | 新增定位类型时核对正反向值和未触及行 |
 | [S351 至 S358](#final-boundaries) | <a id="position-results"></a>[空间回放、轻量读取与物理边界](docs/verification-history.md#position-results) | MySQL 双版本和离线边界验证通过，未生成超过 4 GiB 的真实文件 |
 | [S359 至 S369](#evolution-cases) | [双版本、重启与组复制验证](docs/verification-history.md#evolution-results) | [设计与写入条件](design.md#evolution)。8.4.13 该次重加入未产生视图事件 |
-| [S370 至 S377](#source-address-cases) | [双版本主备、断线恢复与模拟连接](#source-address-results) | [管理选址与断线归因](design.md#source-address) |
+| [S370 至 S377](#source-address-cases) | [双版本主备、断线恢复与模拟连接](docs/verification-history.md#source-address-results) | [管理选址与断线归因](design.md#source-address) |
+| [S378 至 S385](#source-state-cases) | [双版本主备及运行状态验证](#source-state-results) | [运行中的源与确认次数](design.md#source-state) |
 
 <a id="basic-cases"></a>
 
@@ -2662,6 +2687,23 @@ ALTER TABLE t DROP INDEX a;
 | S376 连续候选 | A 建连失败返回 NEXT，B 缺少已确认 GTID，C 建连失败返回 RETRY，再次失败停止 | 三次断线事件的地址依次为 A、C、C，连续次数为 1、2、3。B 落后不产生断线事件，不发复制命令。首个事件地址始终为 A |
 | S377 地址快照 | 分别制造 CONNECT、INITIALIZE、SUBSCRIBE 故障，包含主机相同但端口不同的候选。修改返回的地址数组再读取 | 每次仅返回对应尝试的 host 和整型 port，原数组内容不变，不包含账号、口令或证书。异常对象和阶段保持不变 |
 
+<a id="source-state-cases"></a>
+
+### S378 至 S385　运行中的源与确认次数
+
+默认使用 GTID 模式。A、B、C 表示不同的 MySQL UUID。下表用 `尝试地址 / 活动源 / 已确认源 / 换源次数` 表示同一份状态快照，`–` 表示 null。
+
+| 编号 | 输入与动作 | 必须观察到的结果 |
+|---|---|---|
+| S378 选址与建连 | 从 A 的断点恢复，A 建连失败，NEXT 后 B 落后，改试 C。另测首次 AUTO 在主地址或获准 NEXT 后的备用地址建点 | 建连分别显示相应地址，短连接检查时活动源为空。C 建连期间为 `C / – / A / 0`，落后节点不留在当前地址。首次建点前已确认源为空，建点后为实际成功的节点，次数 0 |
+| S379 空闲换源 | A 已确认，B 通过复制身份校验并开始发心跳，长时间无新组 | `– / B / A / 0`，即使仍在 INITIALIZING 也能取得 B 的地址、UUID。心跳不推进断点，重连失败计数规则不变 |
+| S380 批量确认 | B 首笔回调返回，批量阈值为 2，依次交付三笔 | 前两次回调内均为 `– / B / A / 0`，第三次为 `– / B / B / 1`。已确认源与已确认位置 UUID 相同，保持早先快照不变 |
+| S381 未确认就断开 | B 已交付未落盘即断线，或首次 SQLite 写入失败。再从 A 的断点接续至 C 并确认 | 断线决策内为 `– / – / A / 0`，故障事件仍报告 B。写入失败保留 A 且不计次。C 提交后为 `– / C / C / 1` |
+| S382 身份与地址 | 同 UUID 由地址 B 改为 B′，另测相同 VIP 背后从 A 变 B | 前者活动地址先改变，提交后已确认地址跟进，次数不变。后者地址不变，提交后次数加 1。按复制节点 UUID 判断 |
+| S383 连续换源 | 同次订阅 A → B → A，两次都确认，中间不读取状态。包含同源重连及反复采样 | 最终为 `– / A / A / 2`。重复读取、候选尝试和同源重连不增加次数。退出后 IDLE，重新订阅从 A、0 次开始 |
+| S384 不同提交路径 | 分别由 XA 准备、空组到期刷新或正常停止时的尾批刷新首次确认 B | 无需等下一次业务回调。提交后内部监控为 B、1 次。停止尾刷用内部快照验证，`subscribe()` 返回后用 `getCheckpoint()` 核对 B，公开运行状态已回到 IDLE |
+| S385 文件模式与快照 | 使用文件模式，握手、复制、断线重连、退出时采样，修改返回的地址数组 | 活动源包含完整地址与 UUID，已确认源一直为空，次数 0。修改返回数组不影响内部或旧快照。只公开 host、port、serverUuid，退出后新快照各源字段为空 |
+
 <a id="capacity"></a>
 
 ## 13. 规模与故障验收
@@ -2788,13 +2830,13 @@ php -d serialize_precision=6 -d precision=5 vendor/bin/phpunit --testsuite integ
 vendor/bin/phpunit tests/Workload/ReplayTest.php
 vendor/bin/phpunit tests/Workload/FieldVolumeTest.php
 
-# S168、S173 至 S175、S179、S181、S370 至 S375。另设 CDC_REPLICA_PORT 指向同源隔离副本，
+# S168、S173 至 S175、S179、S181、S370 至 S375、S378 至 S380。另设 CDC_REPLICA_PORT 指向同源隔离副本，
 # 空闲换源用例要求副本追平后两端 GTID 集合相等。独立建库产生的副本本地 GTID 也会影响该条件。
 # CDC_SUBSCRIBER_USER 和 CDC_SUBSCRIBER_PASSWORD 指定受限读账号
 vendor/bin/phpunit tests/Integration/GtidFailoverTest.php
 
-# S372 至 S377。回环连接模拟地址失效、UUID 变化、候选落后及各阶段断线
-vendor/bin/phpunit tests/Unit/DirectResumeTest.php tests/Unit/SubscriptionRunnerTest.php
+# S372 至 S385。回环连接验证选址与断线，构造流验证活动源和确认时点
+vendor/bin/phpunit tests/Unit/DirectResumeTest.php tests/Unit/SubscriptionRunnerTest.php tests/Unit/GtidRecoveryTest.php
 
 # V06。独立三节点单主组复制集群，CDC_TEST_PORT 是主节点，
 # CDC_MGR_MEMBER_PORT 是允许测试离组再加入的从节点
@@ -2816,7 +2858,7 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ### 待决事项　是否提供 `onSourceChanged` 通知
 
-暂不提供换源通知。A 已确认，B 已交付但未落盘又断线，最终 C 首次确认时，连接经历 A → B → C，持久化的源只发生 A → C。需另行讨论通知语义、时机和通知失败的处理。[管理选址](#management-address)与断点恢复均不依赖通知。
+暂不提供换源通知。A 已确认，B 已交付但未落盘又断线，最终 C 首次确认时，连接经历 A → B → C，持久化的源只发生 A → C。[运行状态](#source-state)记录 1 次换源，不保存切换历史。需另行讨论通知时机和通知失败的处理。[管理选址](#management-address)与断点恢复均不依赖通知。
 
 ### 部署与支持边界
 
@@ -2841,24 +2883,25 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 
 ## 15. 当前验证基线
 
-<a id="source-address-results"></a>
+<a id="source-state-results"></a>
 
-### 管理选址与断线地址 · S370 至 S377
+### 订阅运行状态与换源计数 · S378 至 S385
 
-基于 `361e0fb` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。每版使用独立的 Docker GTID 主备，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建独立容器。
+基于 `f74d302` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。每版使用独立的 Docker GTID 主备，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建独立容器。
 
 | 环境与套件 | 测试数 | 断言数 |
 |---|---:|---:|
-| MySQL 8.0.46 unit、integration、compatibility | 4,917 | 70,062 |
-| MySQL 8.4.13 unit、integration、compatibility | 4,917 | 70,065 |
-| Docker 恢复，两版合计 | 4 | 214 |
+| MySQL 8.0.46 unit、integration、compatibility | 4,925 | 70,302 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,925 | 70,305 |
+| Docker 恢复，两版合计 | 4 | 326 |
 
-以上共执行 **9,838 次测试，140,341 次断言**，全部通过，无跳过。两个版本重复执行相同用例，不能据此计算独立场景数。额外开启 TLS `verify_ca` 复跑主备专项，两版各通过 2 项、83 次断言，未重复计入表中。
+合计 **9,854 次测试执行，140,933 次断言**，全部通过，无跳过。两版包含相同用例，合计数不能当作独立场景数。另以 TLS `verify_ca` 复跑主备专项，两版各通过 2 项、162 次断言，未重复计入表中。
 
-- S370、S371、S374。[主备实测](tests/Integration/GtidFailoverTest.php)在 A 不可达及 A、B 同时可达时均优先恢复到已确认的 B。读流未改变断点。刷新后依次跳到第 32、33 号行所在组之前，继续订阅得到 `amount=330` 和轮转后的 `40`。切回 A 后再将 B 配为主地址，指定 GTID 重置落在 B，随后以 A 为主地址直接重置落在 A。
-- S372、S373。[回环协议测试](tests/Unit/DirectResumeTest.php)验证地址不可达时直接失败、移除后同 UUID 可恢复、复制连接 UUID 改变时未发复制命令。真实主备移除 B 后，A 返回的 UUID 与断点不同，管理操作报 `SERVER_CHANGED`。
-- S375 至 S377。真实主备在 B 仅收到心跳或回调失败后仍能从 A 恢复。[订阅测试](tests/Unit/SubscriptionRunnerTest.php)模拟 B 已交付但未确认时断线，以及跳过落后节点后的 A、C、C 三次失败。[存储故障测试](tests/Unit/GtidRecoveryTest.php)验证换源首次提交失败后保留旧断点。[容器恢复](tests/Docker/RecoveryTest.php)核对建连、复制流断开和 MySQL 重启时的故障地址及待决 XA 恢复。
+- S378、S379。[主备专项](tests/Integration/GtidFailoverTest.php)验证首次 AUTO 经 NEXT 在备用地址建点时重连 1 次、换源 0 次。B 只有心跳时，状态仍为 INITIALIZING，活动源为 B、已确认源为 A。首笔 XA 终态、DDL 和第三笔回调内保留的快照分别显示 0、1、1 次。重新订阅后从 0 次开始。
+- S380 至 S384。[构造流及 SQLite 测试](tests/Unit/GtidRecoveryTest.php)覆盖批量、同 UUID 换地址、同 VIP 换 UUID、首次提交失败、XA 准备、空组心跳刷新及停止尾刷。A → B 未落盘 → C 确认计 1 次。A → B → B → A 均已确认，中间不采样，最终计 2 次。
+- S378、S381、S385。[回环测试](tests/Unit/SubscriptionRunnerTest.php)检查握手、跳过落后节点和断线决策中的源信息。[容器恢复](tests/Docker/RecoveryTest.php)在文件模式下核对断流、重连、重启和退出后的快照。
 
+<a id="source-address-results"></a>
 <a id="evolution-results"></a>
 
-上次[结构演进、订阅边界与三节点组复制实测](docs/verification-history.md#evolution-results)已归档。本轮未重跑三节点组复制和[规模与故障矩阵](#workload-evidence)。
+[管理选址与断线地址](docs/verification-history.md#source-address-results)及[结构演进与三节点组复制](docs/verification-history.md#evolution-results)的前次实测已归档。本轮未重跑三节点组复制和[规模与故障矩阵](#workload-evidence)。

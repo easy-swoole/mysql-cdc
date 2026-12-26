@@ -20,6 +20,7 @@ use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\Mysqli\Exception\Exception as MySqlException;
@@ -38,6 +39,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
     private TransportFailure $transport;
     private SubscriptionRetry $retry;
     private SubscriptionMonitor $monitor;
+    private SourceInfo $source;
 
     protected function setUp(): void
     {
@@ -46,6 +48,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $this->transport = new TransportFailure($this->monitor->connecting(...));
         $sources = new SubscriptionSources();
         $sources->select(new Config(['host' => 'mysql-a', 'port' => 3307]), null);
+        $this->source = SourceInfo::fromAddress($sources->address(), $this->initial->serverUuid);
         $this->retry = new SubscriptionRetry($this->monitor, $this->transport, $sources);
     }
 
@@ -59,7 +62,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             $this->nextEvent(EventType::ROTATE, pack('P', 4) . 'log.2'),
             $decoder->decode(hex2bin($lines[13])), $decoder->decode(hex2bin($lines[14]))];
         $stream = $this->retry->watch([...$prefix, ...$physical,
-            self::event(EventType::ROTATE, pack('P', 4) . 'log.3', 0)]);
+            self::event(EventType::ROTATE, pack('P', 4) . 'log.3', 0)], $this->source);
         foreach ($stream as $i => $event) {
             if ($i === 2) {
                 self::assertSame(0, $this->monitor->snapshot()->getReceivedEvents());
@@ -81,7 +84,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $events = [$decoder->decode(hex2bin($lines[0])), $decoder->decode(hex2bin($lines[1])),
             self::event(EventType::ROTATE, pack('P', 4) . 'log.2', $this->position, 0x20), $format,
             self::event(EventType::HEARTBEAT, 'log.2', $format->nextPosition)];
-        foreach ($this->retry->watch($events) as $i => $event) {
+        foreach ($this->retry->watch($events, $this->source) as $i => $event) {
             $state = $this->monitor->snapshot();
             if ($i === 2) {
                 self::assertNull($state->getLastEventTime());
@@ -116,7 +119,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             throw $fault;
         })();
         try {
-            iterator_to_array($this->retry->watch($source));
+            iterator_to_array($this->retry->watch($source, $this->source));
             self::fail();
         } catch (Throwable $error) {
             self::assertSame($fault, $error);
@@ -202,7 +205,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         })();
         $calls = 0;
         try {
-            $session->subscribe($base, $this->retry->watch($source), $this->store, static function () use (&$calls): void {
+            $session->subscribe($base, $this->retry->watch($source, $this->source), $this->store, static function () use (&$calls): void {
                 ++$calls;
             });
             self::fail('源端 EOF 必须交给重连决策');
@@ -290,7 +293,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         })();
         $seen = [];
         try {
-            $session->subscribe($base, $this->retry->watch($stream), $this->store, function () use (&$seen): void {
+            $session->subscribe($base, $this->retry->watch($stream, $this->source), $this->store, function () use (&$seen): void {
                 $seen[] = $this->monitor->snapshot();
             });
             self::fail('必须遇到传输中断');
@@ -399,7 +402,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         $throw = static fn() => throw $fault;
         $input = [$this->query($missing ? "XA ROLLBACK X'61',X'',1" : 'CREATE TABLE t (id INT)')];
         try {
-            $this->session->subscribe($this->initial, $this->retry->watch($input), $this->store, $throw, $throw);
+            $this->session->subscribe($this->initial, $this->retry->watch($input, $this->source), $this->store, $throw, $throw);
             self::fail();
         } catch (MySqlException $error) {
             self::assertSame($fault, $error);
@@ -418,7 +421,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
             throw new TimeoutException('read');
         })();
         try {
-            (new SubscriptionSession())->subscribe($start, $this->retry->watch($stream), $this->store,
+            (new SubscriptionSession())->subscribe($start, $this->retry->watch($stream, $this->source), $this->store,
                 static fn() => self::fail('半笔事务不能交付'));
             self::fail();
         } catch (TimeoutException $error) {
@@ -426,7 +429,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         }
         self::assertSame([$start->position], $this->writes());
         $rows = [];
-        (new SubscriptionSession())->subscribe($this->store->load(), $this->retry->watch($events), $this->store,
+        (new SubscriptionSession())->subscribe($this->store->load(), $this->retry->watch($events, $this->source), $this->store,
             static function ($tx) use (&$rows): void {
                 $rows[] = $tx->getEvents()[0]->getAfter();
             });
@@ -496,7 +499,7 @@ final class SubscriptionRetryTest extends SubscriptionTestCase
         self::assertSame(SubscriptionStatus::INITIALIZING, $this->monitor->snapshot()->getStatus());
         $lines = file(__DIR__ . '/../fixtures/binlog/mysql80-crc32.hex', FILE_IGNORE_NEW_LINES);
         $format = (new EventDecoder(Checksum::CRC32))->decode(hex2bin($lines[13]));
-        iterator_to_array($this->retry->watch([$format, self::event(EventType::HEARTBEAT, 'log.1', 157)]));
+        iterator_to_array($this->retry->watch([$format, self::event(EventType::HEARTBEAT, 'log.1', 157)], $this->source));
         $state = $this->monitor->snapshot();
         self::assertSame(SubscriptionStatus::SUBSCRIBING, $state->getStatus());
         self::assertNotNull($state->getLastHeartbeatTime());

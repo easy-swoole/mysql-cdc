@@ -12,6 +12,7 @@ use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\Protocol\TransportFailure;
 use EasySwoole\MysqlCdc\ReconnectAction;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupMode;
 use EasySwoole\MysqlCdc\Storage\CheckpointStore;
 use EasySwoole\MysqlCdc\SubscriptionState;
@@ -91,6 +92,7 @@ final class SubscriptionRunner
         }
         while (!$this->session->isStopping()) {
             $this->sources->select($config, $snapshot?->checkpoint);
+            $this->monitor->attempting($this->sources->address());
             try {
                 $start = Bootstrap::open($config, $this->store, $snapshot, allowSwitch: true, transport: $this->transport);
                 if (!$snapshot) {
@@ -133,11 +135,12 @@ final class SubscriptionRunner
             $durable = $snapshot->checkpoint;
             $id = $this->options->serverId;
             $heartbeat = $config->subscriptionHeartbeat();
+            $source = SourceInfo::fromAddress($start->address, $start->sourceUuid);
             $onFirstGroup = null;
             if ($start->changesSource()) {
                 $covered = $snapshot->gtidSet();
                 $stream = $connection->dump($start->sourceUuid, '', 4, $id, $heartbeat, $covered);
-                $handoff = GtidHandoff::open($start->sourceUuid, $covered, $this->retry->watch($stream, handoff: true),
+                $handoff = GtidHandoff::open($start->sourceUuid, $covered, $this->retry->watch($stream, $source, handoff: true),
                     $history, $stopping);
                 if ($handoff === null) {
                     return;
@@ -147,7 +150,7 @@ final class SubscriptionRunner
                 $onFirstGroup = $this->retry->progress(...);
                 $snapshot = $snapshot->withPosition($position, $start->address);
             } else {
-                $events = $this->retry->watch($connection->events($durable, $id, $heartbeat));
+                $events = $this->retry->watch($connection->events($durable, $id, $heartbeat), $source);
             }
             $this->session->subscribe($snapshot, $events, $this->store, $this->options->onTransaction,
                 $this->options->onMissingXa, $start, $onFirstGroup);

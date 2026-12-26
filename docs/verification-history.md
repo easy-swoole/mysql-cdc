@@ -6,7 +6,7 @@
 
 | 查找方向 | 记录 |
 |---|---|
-| 当前格式的早期回归 | [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
+| 当前格式的早期回归 | [管理选址与断线地址](#source-address-results) · [结构演进与订阅边界](#evolution-results) · [物理边界与轻量读取](#position-results) · [v11 主键和批量采集](#primary-results) |
 | 旧索引方案 | [v10 与 GIPK](#key-part-results) · [分权](#index-lifecycle-results) · [压缩表](#compressed-probe-results) · [临时表](#index-probe-results) |
 | 字段、DDL 和事务边界 | [成员和结构](#member-results) · [异常与确认](#contract-results) · [展开限制](#boundary-results) · [默认值](#ddl-default-results) |
 | 消费与观测 | [换源与载荷](#handoff-results) · [命名](#interface-results) · [生命周期](#lifecycle-results) · [扩展事件](#extended-results) · [运行指标](#metrics-results) |
@@ -17,6 +17,24 @@
 ## v11 断点与 v7 XA 载荷
 
 `acc59ad` 之后的主键方案只保存真实主键。v10 断点和 v6 待决 XA 载荷不兼容，旧索引探测、逐表并发采集和自动唯一键定位均已退出当前验收。当前范围见 [历史结构与主键](../RFC.md#schema-contract)和[显式定位列](../RFC.md#locator)。
+
+<a id="source-address-results"></a>
+
+### 管理选址与断线地址 · S370 至 S377
+
+代码提交 `f74d302`，测试时工作区基于 `361e0fb`，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。每版使用独立的 Docker GTID 主备，含受限订阅账号、gh-ost 和 pt-online-schema-change。恢复测试另建独立容器。
+
+| 环境与套件 | 测试数 | 断言数 |
+|---|---:|---:|
+| MySQL 8.0.46 unit、integration、compatibility | 4,917 | 70,062 |
+| MySQL 8.4.13 unit、integration、compatibility | 4,917 | 70,065 |
+| Docker 恢复，两版合计 | 4 | 214 |
+
+以上共执行 **9,838 次测试，140,341 次断言**，全部通过，无跳过。两个版本重复执行相同用例，不能据此计算独立场景数。额外开启 TLS `verify_ca` 复跑主备专项，两版各通过 2 项、83 次断言，未重复计入表中。
+
+- S370、S371、S374。[主备实测](../tests/Integration/GtidFailoverTest.php)在 A 不可达及 A、B 同时可达时均优先恢复到已确认的 B。读流未改变断点。刷新后依次跳到第 32、33 号行所在组之前，继续订阅得到 `amount=330` 和轮转后的 `40`。切回 A 后再将 B 配为主地址，指定 GTID 重置落在 B，随后以 A 为主地址直接重置落在 A。
+- S372、S373。[回环协议测试](../tests/Unit/DirectResumeTest.php)验证地址不可达时直接失败、移除后同 UUID 可恢复、复制连接 UUID 改变时未发复制命令。真实主备移除 B 后，A 返回的 UUID 与断点不同，管理操作报 `SERVER_CHANGED`。
+- S375 至 S377。真实主备在 B 仅收到心跳或回调失败后仍能从 A 恢复。[订阅测试](../tests/Unit/SubscriptionRunnerTest.php)模拟 B 已交付但未确认时断线，以及跳过落后节点后的 A、C、C 三次失败。[存储故障测试](../tests/Unit/GtidRecoveryTest.php)验证换源首次提交失败后保留旧断点。[容器恢复](../tests/Docker/RecoveryTest.php)核对建连、复制流断开和 MySQL 重启时的故障地址及待决 XA 恢复。
 
 <a id="evolution-results"></a>
 

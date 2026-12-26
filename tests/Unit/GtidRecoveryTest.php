@@ -29,6 +29,7 @@ use EasySwoole\MysqlCdc\Runtime\SubscriptionMonitor;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionRetry;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Runtime\SubscriptionSources;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupSnapshot;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
@@ -363,6 +364,9 @@ final class GtidRecoveryTest extends SubscriptionTestCase
                 self::assertSame($stage === 'complete' ? 0 : $before, $retry->attempts());
                 $state = $monitor->snapshot();
                 self::assertSame('a', $state->getDurablePosition()->serverUuid);
+                self::assertEquals(new SourceInfo($uuid, 3306, $uuid), $state->getActiveSource());
+                self::assertEquals(new SourceInfo('a', 3306, 'a'), $state->getDurableSource());
+                self::assertSame(0, $state->getSourceChangeCount());
                 if ($stage === 'complete') {
                     self::assertSame($uuid, $state->getProcessedPosition()->serverUuid);
                     self::assertSame(1, $state->getPendingTransactionCount());
@@ -371,7 +375,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             })();
             try {
                 [$position, $stream] = GtidHandoff::open($uuid, GtidSet::parse($old->gtidSet),
-                    $retry->watch($input, handoff: true), $session->history, $session->isStopping(...));
+                    $retry->watch($input, SourceInfo::fromAddress($config->address(), $uuid), handoff: true),
+                    $session->history, $session->isStopping(...));
                 $retry->subscribed();
                 self::assertSame(SubscriptionStatus::SUBSCRIBING, $monitor->snapshot()->getStatus());
                 self::assertSame($before, $retry->attempts());
@@ -438,7 +443,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             $session = new SubscriptionSession(monitor: $monitor);
             $retry = new SubscriptionRetry($monitor, new TransportFailure($monitor->connecting(...)),
                 new SubscriptionSources());
-            $stream = $retry->watch([$rotate, $format, $previous, ...$body], handoff: true);
+            $monitor->restored($old);
+            $stream = $retry->watch([$rotate, $format, $previous, ...$body], new SourceInfo('b', 3306, 'b'), handoff: true);
             [$position, $events] = GtidHandoff::open('b', GtidSet::parse($old->gtidSet), $stream,
                 $session->history, $session->isStopping(...));
             $retry->subscribed();
@@ -449,6 +455,8 @@ final class GtidRecoveryTest extends SubscriptionTestCase
             // 自动定位已读取首个 GTID，交还连续流时不能二次计量。
             $state = $monitor->snapshot();
             self::assertSame('b', $state->getDurablePosition()->serverUuid);
+            self::assertSame('b', $state->getDurableSource()->serverUuid);
+            self::assertSame(1, $state->getSourceChangeCount());
             self::assertSame(1 + count($body), $state->getReceivedEvents());
             self::assertSame(strlen($previous->raw) + array_sum(array_map(static fn(Event $e) => strlen($e->raw), $body)),
                 $state->getReceivedBytes());
@@ -492,6 +500,137 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         }
     }
 
+    /** S380、S382。首组 GTID 属于 A，活动节点用复制连接的身份，计数只看已提交的 UUID。 */
+    #[TestWith(['b', 'b', 1])]
+    #[TestWith(['alias', 'a', 0])]
+    #[TestWith(['a', 'b', 1])]
+    public function testSourceIdentityFollowsCommittedBatch(string $host, string $uuid, int $changes): void
+    {
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store, null);
+        $old = $this->start('a', '', $this->store->load());
+        $this->store->initialize($old, true);
+        $monitor = new SubscriptionMonitor();
+        $monitor->restored($old);
+        $source = new SourceInfo($host, 3306, $uuid);
+        $address = ['host' => $host, 'port' => 3306];
+        $start = new StreamStart(StartupSnapshot::from($old), $uuid, $address);
+        $monitor->streaming($source);
+        $events = [];
+        foreach ([1, 2, 3] as $id) {
+            array_push($events, $this->gtid($id), $this->query('BEGIN'));
+            array_push($events, ...$this->insert('t', $id));
+            $events[] = $this->query('COMMIT');
+        }
+        $states = [];
+        $session = new SubscriptionSession(batchSize: 2, intervalMs: 60000, monitor: $monitor);
+        $session->subscribe($this->startAt($start), $events, $this->store,
+            static function (Transaction $tx) use ($monitor, &$states): void {
+                $states[] = $monitor->snapshot();
+                self::assertSame($tx->getServerUuid(), $monitor->snapshot()->getActiveSource()->serverUuid);
+            }, start: $start);
+        self::assertCount(3, $states);
+        foreach ($states as $index => $state) {
+            self::assertEquals($source, $state->getActiveSource());
+            self::assertEquals($index < 2 ? new SourceInfo('a', 3306, 'a') : $source, $state->getDurableSource());
+            self::assertSame($state->getDurableSource()->serverUuid, $state->getDurablePosition()->serverUuid);
+            self::assertSame($index < 2 ? 0 : $changes, $state->getSourceChangeCount());
+        }
+        self::assertSame($address, $this->store->load()->sourceAddress);
+        self::assertSame($changes, $monitor->snapshot()->getSourceChangeCount());
+    }
+
+    /** 模拟交接完成后的物理起点。同源改地址时仍从旧断点读取。 */
+    private function startAt(StreamStart $start): StartupSnapshot
+    {
+        $old = $start->snapshot->checkpoint;
+        return $start->changesSource()
+            ? $start->snapshot->withPosition(new BinlogPosition($old->file, $old->position, $start->sourceUuid), $start->address)
+            : $start->snapshot;
+    }
+
+    /** S381、S383。A → B 未提交 → C 只计一次。A → B → B → A 计两次，中间不采样。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testConfirmedChangesAccumulateWithoutPolling(bool $interrupt): void
+    {
+        $monitor = new SubscriptionMonitor();
+        $this->store->initialize($this->start('a', ''), true);
+        $nodes = $interrupt ? ['b', 'c'] : ['b', 'b', 'a'];
+        $next = 1;
+        foreach ($nodes as $i => $uuid) {
+            if ($i > 0) {
+                $monitor->retrying();
+            }
+            $snapshot = $this->store->loadSnapshot();
+            $monitor->restored($snapshot->checkpoint);
+            $start = new StreamStart($snapshot, $uuid, ['host' => $uuid, 'port' => 3306]);
+            $monitor->streaming(new SourceInfo($uuid, 3306, $uuid));
+            $this->position = $snapshot->checkpoint->position;
+            $abort = $interrupt && $i === 0;
+            $events = (function () use ($next, $abort) {
+                yield $this->gtid($next);
+                yield $this->query('BEGIN');
+                yield $this->query('COMMIT');
+                if ($abort) {
+                    throw new ReplicationEndedException();
+                }
+            })();
+            try {
+                (new SubscriptionSession(monitor: $monitor))->subscribe($this->startAt($start), $events,
+                    $this->store, null, start: $start);
+                ++$next;
+            } catch (ReplicationEndedException) {
+                self::assertTrue($abort);
+                self::assertSame('a', $this->store->load()->serverUuid);
+            }
+            $monitor->disconnected();
+        }
+        $state = $monitor->snapshot();
+        $last = $interrupt ? 'c' : 'a';
+        self::assertNull($state->getActiveSource());
+        self::assertEquals(new SourceInfo($last, 3306, $last), $state->getDurableSource());
+        self::assertSame($interrupt ? 1 : 2, $state->getSourceChangeCount());
+        self::assertSame($state->getSourceChangeCount(), $monitor->snapshot()->getSourceChangeCount());
+    }
+
+    /** S384。首次落盘可以发生在没有业务回调的路径上，也可以由停止时的尾刷触发。 */
+    #[TestWith(['prepare'])]
+    #[TestWith(['heartbeat'])]
+    #[TestWith(['stop'])]
+    public function testSourceConfirmationWithoutAnotherCallback(string $kind): void
+    {
+        $old = $this->start('a', '');
+        $this->store->initialize($old, true);
+        $start = new StreamStart(StartupSnapshot::from($old), 'b', ['host' => 'b', 'port' => 3306]);
+        $monitor = new SubscriptionMonitor();
+        $monitor->restored($old);
+        $monitor->streaming(new SourceInfo('b', 3306, 'b'));
+        $session = new SubscriptionSession(monitor: $monitor);
+        $stream = (function () use ($kind, $session, $monitor) {
+            yield $this->gtid(1);
+            if ($kind === 'prepare') {
+                yield $this->query("XA START X'61',X'',1");
+                yield $this->query("XA END X'61',X'',1");
+                yield $this->nextEvent(EventType::XA_PREPARE, pack('CVVV', 0, 1, 1, 0) . 'a');
+            } else {
+                yield $this->query('BEGIN');
+                yield $this->query('COMMIT');
+                self::assertSame(0, $monitor->snapshot()->getSourceChangeCount());
+                if ($kind === 'stop') {
+                    $session->stop();
+                    return;
+                }
+                usleep(1020000);
+                yield self::event(EventType::HEARTBEAT, self::FILE, $this->position);
+            }
+            self::assertSame(1, $monitor->snapshot()->getSourceChangeCount(), '必须在流结束之前确认');
+        })();
+        $session->subscribe($this->startAt($start), $stream, $this->store, static fn() => self::fail(), start: $start);
+        self::assertSame('b', $this->store->load()->serverUuid);
+        self::assertSame(1, $monitor->snapshot()->getSourceChangeCount());
+        self::assertSame('b', $monitor->snapshot()->getDurableSource()->serverUuid);
+    }
+
     public function testStorageFailurePreservesOriginalAddressSetAndSchema(): void
     {
         $old = $this->start('a', '');
@@ -500,14 +639,19 @@ final class GtidRecoveryTest extends SubscriptionTestCase
         $candidate = $this->start('b', '');
         (new PDO('sqlite:' . $this->store->path))->exec("CREATE TRIGGER block BEFORE UPDATE ON cdc_checkpoint
             BEGIN SELECT RAISE(ABORT, '拒绝首次换源提交'); END");
+        $monitor = new SubscriptionMonitor();
+        $monitor->restored($old);
         try {
-            $this->session->subscribe($candidate, [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
+            (new SubscriptionSession(monitor: $monitor))->subscribe($candidate,
+                [$this->gtid(1), $this->query('CREATE TABLE t (id INT)')],
                 $this->store, null,
                 start: new StreamStart(StartupSnapshot::from($old), $candidate->serverUuid, $candidate->sourceAddress));
             self::fail('未模拟存储中断');
         } catch (CheckpointException $e) {
             self::assertSame(CheckpointError::STORAGE_ERROR, $e->reason);
         }
+        self::assertEquals(new SourceInfo('a', 3306, 'a'), $monitor->snapshot()->getDurableSource());
+        self::assertSame(0, $monitor->snapshot()->getSourceChangeCount());
         $this->store->close();
         self::assertEquals($old, $this->store->load());
     }

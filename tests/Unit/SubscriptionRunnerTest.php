@@ -15,6 +15,8 @@ use EasySwoole\MysqlCdc\Exception\ReplicationEndedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
 use EasySwoole\MysqlCdc\Protocol\ReplicationConnection;
 use EasySwoole\MysqlCdc\ReconnectAction;
+use EasySwoole\MysqlCdc\SourceInfo;
+use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\ReplicaTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -33,8 +35,20 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
         $this->withSource([], function (Config $config): void {
             $config->setMaxConnectTime(0.1);
             $cdc = new MysqlCdc($config);
-            Timer::after(2, $cdc->stop(...));
+            $connecting = null;
+            Timer::after(2, static function () use ($cdc, &$connecting): void {
+                $connecting = $cdc->getState();
+                $cdc->stop();
+            });
             $cdc->setOnTransaction(static fn() => self::fail())->subscribe();
+            self::assertSame(SubscriptionStatus::CONNECTING, $connecting->getStatus());
+            $address = $connecting->getConnectingAddress();
+            self::assertSame($config->address(), $address);
+            $address['port'] = 0;
+            self::assertSame($config->address(), $connecting->getConnectingAddress());
+            self::assertNull($connecting->getActiveSource());
+            self::assertNull($connecting->getDurableSource());
+            self::assertNull($cdc->getState()->getConnectingAddress());
             self::assertSame(self::START, $cdc->getCheckpoint()->position);
         });
     }
@@ -129,9 +143,16 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
             $cdc = new MysqlCdc($config);
             $faults = [];
             $rows = [];
-            $cdc->setOnTransaction(static function (Transaction $tx) use (&$rows): void {
+            $cdc->setOnTransaction(static function (Transaction $tx) use ($cdc, $b, &$rows): void {
+                $active = $cdc->getState()->getActiveSource();
+                self::assertSame($b + ['serverUuid' => 'b'], get_object_vars($active));
                 $rows[] = $tx->getEvents()[0]->getAfter()['id'];
-            })->setOnDisconnect(static function (DisconnectEvent $event) use (&$faults): ReconnectAction {
+            })->setOnDisconnect(static function (DisconnectEvent $event) use ($cdc, $old, &$faults): ReconnectAction {
+                $state = $cdc->getState();
+                self::assertNull($state->getActiveSource());
+                self::assertNull($state->getConnectingAddress());
+                self::assertEquals(SourceInfo::fromAddress($old->sourceAddress, 'a'), $state->getDurableSource());
+                self::assertSame(0, $state->getSourceChangeCount());
                 $faults[] = $event;
                 return count($faults) === 1 ? ReconnectAction::NEXT : ReconnectAction::STOP;
             });
@@ -163,6 +184,10 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
         $d = $old->gtidSet;
         $cdc = null;
         $b = ['uuid' => 'b', 'executed' => $lagging ? '' : $d, 'duringCheck' => static function () use (&$cdc, $stop): void {
+            $state = $cdc->getState();
+            self::assertSame($cdc->getConfig()->getStandby()[0], $state->getConnectingAddress());
+            self::assertNull($state->getActiveSource());
+            self::assertSame('a', $state->getDurableSource()->serverUuid);
             if ($stop) {
                 $cdc->stop();
             }
@@ -181,13 +206,18 @@ final class SubscriptionRunnerTest extends ReplicaTestCase
                 if (!$stop) {
                     $events = $this->candidateGroup();
                     $command = ReplicationConnection::gtidCommand(GtidSet::parse($d), 1234);
-                    Coroutine::create(function () use ($listener, $events, $command, &$failure, $version): void {
+                    Coroutine::create(function () use ($listener, $events, $command, &$failure, $version, $cdc, $address): void {
                         try {
                             foreach ([['uuid' => 'c', 'executed' => self::SID . ':1-2'],
                                 [4, 1234, $events, 'uuid' => 'c', 'command' => $command]] as $stream) {
                                 $socket = $listener->accept(2);
                                 self::assertInstanceOf(Socket::class, $socket);
                                 try {
+                                    $state = $cdc->getState();
+                                    self::assertSame($address, $state->getConnectingAddress());
+                                    self::assertNull($state->getActiveSource());
+                                    self::assertSame('a', $state->getDurableSource()->serverUuid);
+                                    self::assertSame(0, $state->getSourceChangeCount());
                                     $this->respond($socket, $stream + ['version' => $version]);
                                 } finally {
                                     $socket->close();

@@ -28,12 +28,40 @@ final class SubscriptionState
         private readonly ?int $callbackDuration = null,
         private readonly ?int $checkpointDuration = null,
         private readonly int $spilledTransactions = 0,
+        private readonly ?array $connectingAddress = null,
+        private readonly ?SourceInfo $activeSource = null,
+        private readonly ?SourceInfo $durableSource = null,
+        private readonly int $sourceChangeCount = 0,
     ) {
     }
 
     public function getStatus(): SubscriptionStatus
     {
         return $this->status;
+    }
+
+    /** @return null|array{host:string,port:int} 本轮选址后到常驻复制流首个有效响应前的地址。 */
+    public function getConnectingAddress(): ?array
+    {
+        return $this->connectingAddress;
+    }
+
+    /** 当前复制流的实际来源，包含仅有心跳的换源候选。 */
+    public function getActiveSource(): ?SourceInfo
+    {
+        return $this->activeSource;
+    }
+
+    /** 最近确认的 GTID 断点来源。文件模式未保存历史地址。 */
+    public function getDurableSource(): ?SourceInfo
+    {
+        return $this->durableSource;
+    }
+
+    /** 本次订阅成功提交的源 UUID 变化次数。 */
+    public function getSourceChangeCount(): int
+    {
+        return $this->sourceChangeCount;
     }
 
     public function getLastHeartbeatTime(): ?int

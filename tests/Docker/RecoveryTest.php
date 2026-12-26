@@ -10,7 +10,9 @@ use EasySwoole\MysqlCdc\DisconnectPhase;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\SubscriptionLockedException;
 use EasySwoole\MysqlCdc\MysqlCdc;
+use EasySwoole\MysqlCdc\SourceInfo;
 use EasySwoole\MysqlCdc\StartupMode;
+use EasySwoole\MysqlCdc\SubscriptionState;
 use EasySwoole\MysqlCdc\SubscriptionStatus;
 use EasySwoole\MysqlCdc\Tests\Support\MySqlTestCase;
 use EasySwoole\MysqlCdc\Transaction;
@@ -83,6 +85,15 @@ final class RecoveryTest extends MySqlTestCase
         $sql->query('KILL CONNECTION ' . (int) $dump[0]['Id']);
     }
 
+    /** S385。文件断点不持久化地址，只有活动复制流提供源信息。 */
+    private static function assertFileSource(SubscriptionState $state, ?SourceInfo $active): void
+    {
+        self::assertNull($state->getConnectingAddress());
+        self::assertEquals($active, $state->getActiveSource());
+        self::assertNull($state->getDurableSource());
+        self::assertSame(0, $state->getSourceChangeCount());
+    }
+
     #[TestWith(['8.0'])]
     #[TestWith(['8.4'])]
     public function testLiveReconnect(string $version): void
@@ -106,6 +117,7 @@ final class RecoveryTest extends MySqlTestCase
                         ->setOnDisconnect(function (DisconnectEvent $event) use ($id, $cdc, &$sql, &$attempts): bool {
                             self::assertSame(DisconnectPhase::CONNECT, $event->getPhase());
                             self::assertSame($this->config->address(), $event->getAddress());
+                            self::assertFileSource($cdc->getState(), null);
                             $attempts[] = $event->getAttempts();
                             self::assertLessThanOrEqual(2, count($attempts));
                             self::assertNull($cdc->getCheckpoint());
@@ -172,12 +184,15 @@ final class RecoveryTest extends MySqlTestCase
         for ($i = 1; $i <= 5; ++$i) {
             $sql->query("INSERT INTO t VALUES ({$i}, {$i})");
         }
+        $uuid = $sql->query('SELECT @@server_uuid AS uuid')[0]['uuid'];
+        $source = new SourceInfo($this->config->getHost(), $this->config->getPort(), $uuid);
         $seen = $ends = $faults = [];
-        $cdc->setOnTransaction(function (Transaction $tx) use ($sql, $cdc, &$seen, &$ends): void {
+        $cdc->setOnTransaction(static function (Transaction $tx) use ($sql, $cdc, $source, &$seen, &$ends): void {
             $key = $tx->getEvents()[0]->getAfter()['id'];
             $seen[] = $key;
             $state = $cdc->getState();
             self::assertSame(SubscriptionStatus::PROCESSING, $state->getStatus());
+            self::assertFileSource($state, $source);
             self::assertSame(count($seen) > 5 ? 1 : 0, $state->getReconnectCount());
             self::assertSame(0, $state->getReconnectAttempts());
             self::assertNotNull($state->getLastEventTime());
@@ -188,6 +203,7 @@ final class RecoveryTest extends MySqlTestCase
             if ($key === 6) {
                 $cdc->stop();
                 self::assertSame(SubscriptionStatus::STOPPING, $cdc->getState()->getStatus());
+                self::assertFileSource($cdc->getState(), $source);
             }
         })
         ->setOnDisconnect(function (DisconnectEvent $event) use ($cdc, $sql, &$ends, &$faults): bool {
@@ -196,6 +212,7 @@ final class RecoveryTest extends MySqlTestCase
             self::assertCount(1, $faults, $event->getException()->getMessage());
             $state = $cdc->getState();
             self::assertSame(SubscriptionStatus::RECONNECTING, $state->getStatus());
+            self::assertFileSource($state, null);
             self::assertSame(0, $state->getPendingTransactionCount());
             self::assertSame(1, $state->getReconnectAttempts());
             self::assertSame(0, $state->getReconnectCount());
@@ -216,6 +233,7 @@ final class RecoveryTest extends MySqlTestCase
         })->subscribe();
         self::assertSame([[1, DisconnectPhase::SUBSCRIBE]], $faults);
         self::assertSame(SubscriptionStatus::IDLE, $cdc->getState()->getStatus());
+        self::assertFileSource($cdc->getState(), null);
         self::assertSame([1, 2, 3, 4, 5, 4, 5, 6], $seen);
         self::assertSame($ends[6], $cdc->initialize(StartupMode::RESUME)->position);
     }
@@ -266,6 +284,7 @@ final class RecoveryTest extends MySqlTestCase
         ->setOnDisconnect(function (DisconnectEvent $event) use ($cdc, &$sql): bool {
             self::assertSame(DisconnectPhase::SUBSCRIBE, $event->getPhase(), $event->getException()->getMessage());
             self::assertSame($this->config->address(), $event->getAddress());
+            self::assertFileSource($cdc->getState(), null);
             self::assertCount(1, $cdc->getPendingXaTransactions());
             $sql->close();
             $sql = $this->reconnectSql();
