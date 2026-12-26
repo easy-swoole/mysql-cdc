@@ -24,21 +24,26 @@ final class ValueEncoder
         if ($locator && ($base === Type::JSON || $base->isSpatial())) {
             throw new SqlGenerationException('UNSUPPORTED_VALUE', $event, $column->name);
         }
-        if ($value === null || is_int($value) || (is_float($value) && is_finite($value))) {
+        if ($value === null) {
+            return ['?', null];
+        }
+        if ($base === Type::ENUM || $base === Type::SET) {
+            $numbers = $locator ? $event->beforeMembers : $event->afterMembers;
+            $number = $numbers[$column->name] ?? null;
+            if ($number === null || ($base === Type::ENUM && $number === 0)) {
+                throw new SqlGenerationException('UNSUPPORTED_VALUE', $event, $column->name);
+            }
+            $expression = $base === Type::SET && count($type->members) === 64
+                ? self::UINT64 : 'CAST(? AS UNSIGNED)';
+            return [$expression, (string) $number];
+        }
+        if (is_int($value) || (is_float($value) && is_finite($value))) {
             return ['?', $value];
         }
         if (!is_string($value)) {
             throw new SqlGenerationException('UNSUPPORTED_VALUE', $event, $column->name);
         }
-        if ($base === Type::ENUM || $base === Type::SET) {
-            $numbers = $locator ? $event->beforeMembers : $event->afterMembers;
-            $number = $numbers[$column->name] ?? self::memberNumber($base, $type->members, $value);
-            if ($number !== null && !($base === Type::ENUM && $number === 0)) {
-                $expression = $base === Type::SET && count($type->members) === 64
-                    ? self::UINT64 : 'CAST(? AS UNSIGNED)';
-                return [$expression, (string) $number];
-            }
-        } elseif ($type->isBinary() || $base->isSpatial()) {
+        if ($type->isBinary() || $base->isSpatial()) {
             // 空间值保留 MySQL 内部的 SRID 前缀和 WKB，避免按坐标轴顺序重新解释。
             return ['UNHEX(?)', strtoupper(bin2hex($value))];
         } elseif ($type->isCharacter()) {
@@ -58,26 +63,5 @@ final class ValueEncoder
             return ['?', $value];
         }
         throw new SqlGenerationException('UNSUPPORTED_VALUE', $event, $column->name);
-    }
-
-    private static function memberNumber(Type $base, array $members, string $value): ?string
-    {
-        if ($base === Type::ENUM) {
-            $index = array_search($value, $members, true);
-            return $value === '' || $index === false || count(array_keys($members, $value, true)) !== 1
-                ? null : (string) ($index + 1);
-        }
-        if ($value === '') {
-            return in_array('', $members, true) ? null : '0';
-        }
-        $mask = 0;
-        foreach (explode(',', $value) as $member) {
-            $indexes = array_keys($members, $member, true);
-            if (count($indexes) !== 1) {
-                return null;
-            }
-            $mask |= 1 << $indexes[0];
-        }
-        return sprintf('%u', $mask);
     }
 }

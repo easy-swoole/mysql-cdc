@@ -31,7 +31,7 @@ final class TransactionAssembler
     private readonly TransactionBoundary $boundary;
     /** @var list<ChangeEvent> 与 changes 共享同一批 DDL 对象。 */
     private array $ddlEvents = [];
-    private ?array $schemaMetadata = null;
+    private ?array $schemaHeader = null;
     private readonly EventBuffer $changes;
     private int $eventCount = 0;
 
@@ -82,7 +82,7 @@ final class TransactionAssembler
 
     public function accept(
         Event $event, string $file, ChangeEvent|QueryKind|XaCommand|null $query = null,
-        ?array $schemaMetadata = null,
+        ?array $schemaHeader = null,
     ): ?Transaction {
         $end = $this->boundary->accept($event, $file, $query);
         if ($event->type->isGroupHeader()) {
@@ -94,8 +94,8 @@ final class TransactionAssembler
                 $declaredEnd ?? $event->nextPosition, declared: $declaredEnd !== null);
         } elseif ($event->type === EventType::QUERY) {
             $this->start ??= self::position($event);
-            if ($schemaMetadata !== null) {
-                $this->schemaMetadata = $schemaMetadata;
+            if ($schemaHeader !== null) {
+                $this->schemaHeader = $schemaHeader;
             }
             if ($query instanceof ChangeEvent) {
                 $this->countEvent($file);
@@ -139,8 +139,8 @@ final class TransactionAssembler
         $transaction = new Transaction($metadata, $this->changes->finish(), $this->ddlEvents,
             $result instanceof XaPhase ? $result : null, $xaId,
             status: $result instanceof TransactionStatus ? $result : TransactionStatus::COMMITTED,
-            schemaMetadata: $this->schemaMetadata);
-        $this->schemaMetadata = null;
+            schemaHeader: $this->schemaHeader);
+        $this->schemaHeader = null;
         $this->group = null;
         $this->start = $this->gtid = null;
         $this->eventCount = 0;

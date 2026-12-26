@@ -769,6 +769,113 @@ final class HistoryTest extends MySqlTestCase
         }, 'id INT PRIMARY KEY, v TEXT');
     }
 
+    /** S428。用真实日志同时验证同类型列换序、正式库写入范围和发布失败重试。 */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSeekPublishesOnlyReorderedTable(bool $gtid): void
+    {
+        $this->config->setGtidMode($gtid);
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t) use ($gtid): void {
+            if ($gtid && $sql->query('SELECT @@gtid_mode AS mode')[0]['mode'] !== 'ON') {
+                self::markTestSkipped('需要 GTID');
+            }
+            $sql->query("CREATE TABLE {$t}_fixed (id INT PRIMARY KEY)");
+            try {
+                $old = $cdc->initialize();
+                $db = new PDO('sqlite:' . $this->config->getSqlitePath());
+                $db->exec("CREATE TABLE touched (name TEXT);
+                    CREATE TRIGGER same_count BEFORE UPDATE OF schema_json ON cdc_checkpoint
+                    BEGIN SELECT RAISE(ABORT,'不应改写结构头'); END;
+                    CREATE TRIGGER fail_publish BEFORE UPDATE ON cdc_schema
+                    BEGIN SELECT RAISE(ABORT,'模拟定义发布失败'); END");
+                foreach (['INSERT' => 'new', 'UPDATE' => 'new', 'DELETE' => 'old'] as $op => $row) {
+                    $db->exec("CREATE TRIGGER track_{$op} AFTER {$op} ON cdc_schema
+                        BEGIN INSERT INTO touched VALUES ({$row}.table_name); END");
+                }
+                $sql->query("ALTER TABLE {$t} ADD INDEX ix(code(08)), ALGORITHM=INPLACE, LOCK=NONE");
+                $sql->query("ALTER TABLE {$t} RENAME COLUMN a TO left_n");
+                $sql->query("ALTER TABLE {$t} CHANGE b right_n INT AFTER id");
+                $logs = $sql->query('SHOW BINARY LOGS');
+                $target = end($logs);
+                $start = (int) $target['File_size'];
+                $sql->query("INSERT INTO {$t}(id,left_n,right_n,code) VALUES(7,11,29,'cdc')");
+                if ($gtid) {
+                    foreach ($cdc->events(StartupMode::RESUME) as $raw) {
+                        if ($raw->type === EventType::GTID && $raw->startPosition() === $start) {
+                            $id = $raw->data->identifier();
+                            break;
+                        }
+                    }
+                    self::assertNotEmpty($id);
+                    $seek = static fn(MysqlCdc $reader) => $reader->seekToGtid($id);
+                } else {
+                    $seek = static fn(MysqlCdc $reader) => $reader->seekToPosition($target['Log_name'], $start);
+                }
+                try {
+                    $seek($cdc);
+                    self::fail('发布失败不能确认跳转');
+                } catch (CheckpointException $error) {
+                    self::assertSame(CheckpointError::STORAGE_ERROR, $error->reason);
+                }
+                self::assertEquals($old, (new MysqlCdc($this->config))->getCheckpoint());
+                $db->exec('DROP TRIGGER fail_publish');
+                $next = $seek(new MysqlCdc($this->config));
+                self::assertSame([$t], $db->query('SELECT name FROM touched')->fetchAll(PDO::FETCH_COLUMN));
+                self::assertSame($start, $next->position);
+                self::assertSame(['id', 'right_n', 'left_n', 'code'], array_column($next->tables[$t], 'COLUMN_NAME'));
+                self::assertSame($old->tables[$t . '_fixed'], $next->tables[$t . '_fixed']);
+                $reader = new MysqlCdc($this->config);
+                self::assertEquals($next, $reader->getCheckpoint());
+                $row = self::next($reader)->getEvents()[0];
+                self::assertSame(['id' => 7, 'right_n' => 29, 'left_n' => 11, 'code' => 'cdc'], $row->getAfter());
+                self::assertSame([7, 29, 11, '636463'], $row->toSql()->parameters);
+            } finally {
+                $sql->query("DROP TABLE IF EXISTS {$t}_fixed");
+            }
+        }, 'id INT PRIMARY KEY, a INT, b INT, code VARCHAR(20)');
+    }
+
+    /** S429。即便没有基表增量，工作库的视图名也必须发布到下一次恢复。 */
+    public function testHeaderOnlySeekProtectsConditionalCreate(): void
+    {
+        $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {
+            $v = $t . '_report';
+            try {
+                $old = $cdc->initialize();
+                $db = new PDO('sqlite:' . $this->config->getSqlitePath());
+                foreach (['INSERT', 'UPDATE', 'DELETE'] as $op) {
+                    $db->exec("CREATE TRIGGER reject_{$op} BEFORE {$op} ON cdc_schema
+                        BEGIN SELECT RAISE(ABORT,'视图不能改写基表'); END");
+                }
+                $sql->query("CREATE VIEW {$v} AS SELECT 1 AS n");
+                $logs = $sql->query('SHOW BINARY LOGS');
+                $start = end($logs);
+                $sql->query("CREATE TABLE IF NOT EXISTS {$v}(dummy INT)");
+                $sql->query("DROP VIEW {$v}");
+                $sql->query("CREATE TABLE IF NOT EXISTS {$v}(id INT)");
+                $logs = $sql->query('SHOW BINARY LOGS');
+                $target = end($logs);
+                $sql->query("INSERT INTO {$v} VALUES(7)");
+                $header = $cdc->seekToPosition($start['Log_name'], (int) $start['File_size']);
+                self::assertTrue($header->schemaMetadata['views'][$v]);
+                self::assertSame($old->tables, $header->tables);
+                foreach (['INSERT', 'UPDATE', 'DELETE'] as $op) {
+                    $db->exec("DROP TRIGGER reject_{$op}");
+                }
+                $reader = new MysqlCdc($this->config);
+                self::assertEquals($header, $reader->getCheckpoint());
+                $next = $reader->seekToPosition($target['Log_name'], (int) $target['File_size']);
+                self::assertArrayNotHasKey($v, $next->schemaMetadata['views'] ?? []);
+                $reader = new MysqlCdc($this->config);
+                self::assertEquals($next, $reader->getCheckpoint());
+                self::assertSame(['id' => 7], self::next($reader)->getEvents()[0]->getAfter());
+            } finally {
+                $sql->query("DROP VIEW IF EXISTS {$v}");
+                $sql->query("DROP TABLE IF EXISTS {$v}");
+            }
+        }, 'id INT PRIMARY KEY');
+    }
+
     public function testSecondaryIndexesOnlyMovePositionUntilMixedAlter(): void
     {
         $this->withTable(function (Connection $sql, MysqlCdc $cdc, string $t): void {

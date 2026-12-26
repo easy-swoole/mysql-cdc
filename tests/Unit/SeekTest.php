@@ -116,7 +116,7 @@ final class SeekTest extends SubscriptionTestCase
             $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
             $stage->close();
             $db = new PDO('sqlite:' . $stage->path);
-            self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema'")->fetchColumn());
+            self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema_delta'")->fetchColumn());
             $this->store->publish($base, $next, $stage->path);
             $this->store->close();
             self::assertEquals($next, $this->store->load());
@@ -133,7 +133,7 @@ final class SeekTest extends SubscriptionTestCase
         }
     }
 
-    /** S366。目标组的 DROP 只复核边界。纯索引前缀不建结构表，混合 ALTER 才触发复制。 */
+    /** S366。目标组的 DROP 只复核边界。纯索引前缀不建结构表，混合 ALTER 才写入增量。 */
     #[TestWith([false])]
     #[TestWith([true])]
     #[TestWith([true, true])]
@@ -162,10 +162,10 @@ final class SeekTest extends SubscriptionTestCase
                 GtidIdentifier::fromGtid($head->data)));
             $events = (static function () use ($prefix, $change, $head, $last, $truncated, $db) {
                 yield $prefix;
-                self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema'")->fetchColumn());
+                self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema_delta'")->fetchColumn());
                 if ($change !== null) {
                     yield $change;
-                    self::assertSame(1, $db->query('SELECT COUNT(*) FROM cdc_schema')->fetchColumn());
+                    self::assertSame(1, $db->query('SELECT COUNT(*) FROM cdc_schema_delta')->fetchColumn());
                 }
                 yield $head;
                 if (!$truncated) {
@@ -191,6 +191,96 @@ final class SeekTest extends SubscriptionTestCase
             self::assertSame($mixed ? ['id', 'amount'] : ['id'], array_column($saved->tables['t'], 'COLUMN_NAME'));
         } finally {
             unset($events, $db);
+            $stage->close();
+            $lock->release();
+        }
+    }
+
+    /** S425。正式库和工作库分别计数，连续改列只更新一条定义。 */
+    public function testThousandTablesOnlyWriteOneDefinition(): void
+    {
+        $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT PRIMARY KEY)')], $this->store);
+        $one = $this->store->load();
+        $names = array_map(static fn(int $i) => 't' . $i, range(1, 1000));
+        $base = new Checkpoint('source', 'test', self::FILE, $this->position,
+            array_fill_keys($names, $one->tables['t']),
+            ['collation' => $one->schemaMetadata['collation'],
+                'tables' => array_fill_keys($names, $one->schemaMetadata['tables']['t'])], 0);
+        $this->store->initialize($base, true);
+        $official = new PDO('sqlite:' . $this->store->path);
+        $official->exec('CREATE TABLE touched (op TEXT, name TEXT)');
+        foreach (['INSERT' => 'new', 'UPDATE' => 'new', 'DELETE' => 'old'] as $op => $row) {
+            $official->exec("CREATE TRIGGER track_{$op} AFTER {$op} ON cdc_schema
+                BEGIN INSERT INTO touched VALUES ('{$op}', {$row}.table_name); END");
+        }
+        $lock = new SubscriptionLock($this->store->path);
+        $stage = new CheckpointStore($lock->createWorkFile());
+        try {
+            $stage->stage($this->store->path);
+            $db = new PDO('sqlite:' . $stage->path);
+            $events = (function () use ($db) {
+                yield $this->query('CREATE VIEW v AS SELECT id FROM t1');
+                yield $this->query('ALTER TABLE t9 ADD INDEX ix(id), LOCK=NONE');
+                yield $this->query('DROP TABLE IF EXISTS v');
+                self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master
+                    WHERE name IN ('cdc_schema', 'cdc_schema_delta')")->fetchColumn());
+                yield $this->query('ALTER TABLE t9 RENAME COLUMN id TO n');
+                yield $this->query('ALTER TABLE t9 ADD amount INT FIRST');
+            })();
+            $tracker = $this->session->seek($base, $events, $stage);
+            self::assertSame(['t9'], $db->query('SELECT table_name FROM cdc_schema_delta')->fetchAll(PDO::FETCH_COLUMN));
+            self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema'")->fetchColumn());
+            $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
+            self::assertSame(['amount', 'n'], array_column($next->tables['t9'], 'COLUMN_NAME'));
+            self::assertSame('id', $base->tables['t9'][0]['COLUMN_NAME']);
+            self::assertSame(['v' => true], $next->schemaMetadata['views']);
+            $stage->close();
+            $this->store->publish($base, $next, $stage->path);
+            self::assertSame([['UPDATE', 't9']], $official->query('SELECT * FROM touched')->fetchAll(PDO::FETCH_NUM));
+            self::assertEquals($next, $this->store->load());
+        } finally {
+            unset($db, $official);
+            $stage->close();
+            $lock->release();
+        }
+    }
+
+    /** S426。逐组应用改名，只有工作库的同名记录可折叠。 */
+    #[TestWith([[], ['a' => 'right_n', 'b' => 'left_n']])]
+    #[TestWith([['DROP TABLE b', 'CREATE TABLE b(fresh INT PRIMARY KEY)'], ['a' => 'right_n', 'b' => 'fresh']])]
+    #[TestWith([['DROP TABLE a,b'], []])]
+    #[TestWith([['DROP DATABASE test'], [], true])]
+    #[TestWith([['DROP DATABASE test', 'CREATE DATABASE test', 'CREATE TABLE a(id INT PRIMARY KEY)'], ['a' => 'id']])]
+    public function testSeekFoldsRenamesAndDeletions(array $tail, array $columns, bool $dropped = false): void
+    {
+        $this->session->subscribe($this->initial, [
+            $this->query('CREATE TABLE a(left_n INT PRIMARY KEY)'),
+            $this->query('CREATE TABLE b(right_n INT PRIMARY KEY)'),
+            $this->query('CREATE VIEW v AS SELECT 1'),
+        ], $this->store);
+        $base = $this->store->load();
+        $lock = new SubscriptionLock($this->store->path);
+        $stage = new CheckpointStore($lock->createWorkFile());
+        try {
+            $stage->stage($this->store->path);
+            $events = [$this->query('RENAME TABLE a TO tmp, b TO a, tmp TO b'), ...array_map($this->query(...), $tail)];
+            $tracker = $this->session->seek($base, $events, $stage);
+            $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
+            self::assertSame(array_keys($columns), array_keys($next->tables));
+            self::assertSame($dropped, $next->schemaMetadata['dropped'] ?? false);
+            self::assertSame(in_array('DROP DATABASE test', $tail, true) ? [] : ['v' => true],
+                $next->schemaMetadata['views'] ?? []);
+            foreach ($columns as $name => $column) {
+                self::assertSame($column, $next->tables[$name][0]['COLUMN_NAME']);
+                self::assertSame($column, $next->schemaMetadata['tables'][$name]['primaryKey'][0]['column']);
+            }
+            $stage->close();
+            $this->store->publish($base, $next, $stage->path);
+            $saved = $this->store->load();
+            self::assertSame($next->tables, $saved->tables);
+            self::assertSame($next->schemaMetadata, $saved->schemaMetadata);
+            self::assertEquals($next, $saved);
+        } finally {
             $stage->close();
             $lock->release();
         }
@@ -222,7 +312,7 @@ final class SeekTest extends SubscriptionTestCase
     /** S214。首次 DDL 失败时建表也回滚，删空和未改动两种结果不可混淆。 */
     #[TestWith([false])]
     #[TestWith([true])]
-    public function testMaterializeOnlyOnFirstDdl(bool $drop): void
+    public function testRecordDeltaOnlyOnFirstTableChange(bool $drop): void
     {
         $this->session->subscribe($this->initial, [$this->query('CREATE TABLE t (id INT)')], $this->store);
         $base = $this->store->load();
@@ -247,7 +337,7 @@ final class SeekTest extends SubscriptionTestCase
             } catch (CheckpointException $e) {
                 self::assertSame(CheckpointError::STORAGE_ERROR, $e->reason);
             }
-            self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema'")->fetchColumn());
+            self::assertSame(0, $db->query("SELECT COUNT(*) FROM sqlite_master WHERE name='cdc_schema_delta'")->fetchColumn());
             self::assertEquals($base, $this->store->load());
             self::assertSame([], $this->store->pendingXa());
             $db->exec('DROP TRIGGER abort_first');
@@ -297,10 +387,11 @@ final class SeekTest extends SubscriptionTestCase
             $events = [$ddl, ...$prepare, $end, $this->query('BEGIN'), ...$this->insert('t', 2)];
             $last = $this->query('COMMIT');
             $events[] = (new EventDecoder(Checksum::NONE))->decode(pack('V', 456) . substr($last->raw, 4));
-            self::assertSame(456, $session->seek($base, $events, $stage)->timestamp());
+            $tracker = $session->seek($base, $events, $stage);
+            self::assertSame(456, $tracker->timestamp());
             self::assertSame([$ddl->nextPosition, $prepared, $end->nextPosition],
                 $db->query('SELECT pos FROM updates ORDER BY rowid')->fetchAll(PDO::FETCH_COLUMN));
-            self::assertArrayHasKey('u', $stage->load()->tables);
+            self::assertArrayHasKey('u', $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position))->tables);
             self::assertSame([], $stage->pendingXa());
             self::assertEquals($base, $this->store->load());
         } finally {
@@ -412,13 +503,13 @@ final class SeekTest extends SubscriptionTestCase
         try {
             $stage->stage($this->store->path);
             self::assertSame([], $stage->pendingXa());
-            (new SubscriptionSession())->seek($base, [
+            $tracker = (new SubscriptionSession())->seek($base, [
                 $this->query("XA COMMIT X'61',X'',1"), ...$this->prepare('a', 3),
                 $this->query("XA ROLLBACK X'61',X'',1"), ...$this->prepare('a', 4),
                 ...$this->prepare('c', 5), $this->query("XA COMMIT X'63',X'',1"),
                 $this->query('CREATE TABLE u (n INT)'),
             ], $stage);
-            $next = $stage->load();
+            $next = $stage->stagedCheckpoint($base, $tracker->freeze(self::FILE, $this->position));
             self::assertSame(["X'61',X'',1"], array_column($stage->pendingXa(), 'xid'));
             $stage->close();
             $db = new PDO('sqlite:' . $this->store->path);
@@ -466,8 +557,8 @@ final class SeekTest extends SubscriptionTestCase
         $work = $lock->createWorkFile();
         $stage = new CheckpointStore($work);
         $stage->stage($path);
-        (new SubscriptionSession())->seek($this->initial, [$this->query('CREATE TABLE t (id INT)')], $stage);
-        $published = $stage->load();
+        $tracker = (new SubscriptionSession())->seek($this->initial, [$this->query('CREATE TABLE t (id INT)')], $stage);
+        $published = $stage->stagedCheckpoint($this->initial, $tracker->freeze(self::FILE, $this->position));
         $stage->close();
         $this->store->publish($this->initial, $published, $work);
         // 用目录模拟无法删除的工作库附属文件，避免依赖测试进程的权限。

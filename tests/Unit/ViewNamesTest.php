@@ -7,6 +7,7 @@ namespace EasySwoole\MysqlCdc\Tests\Unit;
 use EasySwoole\MysqlCdc\Binlog\EventType;
 use EasySwoole\MysqlCdc\Binlog\TableFilter;
 use EasySwoole\MysqlCdc\Checkpoint;
+use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\BinlogException;
 use EasySwoole\MysqlCdc\Exception\BootstrapException;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
@@ -22,6 +23,33 @@ use RuntimeException;
 
 final class ViewNamesTest extends SubscriptionTestCase
 {
+    /** S421。断点中的数字名称不能被当作损坏的列表拒绝。 */
+    #[TestWith([null])]
+    #[TestWith(['report'])]
+    #[TestWith([['report']])]
+    #[TestWith([['report' => false]])]
+    public function testNumericViewAndMalformedMetadata(mixed $invalid): void
+    {
+        $this->consume([$this->query('CREATE VIEW `0` AS SELECT 1')]);
+        $checkpoint = $this->store->load();
+        self::assertSame([true], $checkpoint->schemaMetadata['views']);
+        $repository = SchemaRepository::fromCheckpoint($checkpoint);
+        $repository->apply('test', 'CREATE TABLE IF NOT EXISTS `0`(dummy INT)');
+        self::assertFalse($repository->hasTable('test', '0'));
+
+        $db = new PDO('sqlite:' . $this->store->path);
+        $header = json_decode($db->query('SELECT schema_json FROM cdc_checkpoint')->fetchColumn(), true);
+        $header['metadata']['views'] = $invalid;
+        $db->prepare('UPDATE cdc_checkpoint SET schema_json = ?')->execute([json_encode($header)]);
+        try {
+            $this->store->load();
+            self::fail('损坏的视图记录不能用于恢复');
+        } catch (CheckpointException $e) {
+            self::assertSame(CheckpointError::INVALID_SCHEMA, $e->reason);
+            self::assertSame($checkpoint->position, $this->store->loadPosition()->position);
+        }
+    }
+
     /** S411。两个同类型同列数的表映射，只有条件建表时的名称归属不同。 */
     #[TestWith([true])]
     #[TestWith([false])]

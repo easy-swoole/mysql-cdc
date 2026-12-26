@@ -363,7 +363,7 @@ ORDER BY TABLE_NAME, SEQ_IN_INDEX;
 
 不执行逐表 `SHOW CREATE TABLE`，不派生字典查询协程或辅助连接，不执行临时表探测。源身份、位点、可选级联检查、GTID 基线和采集窗口的验证照常执行。字典查询连接与窗口核验所用的复制流分别计数。普通续读、重连、换源和跳转沿用历史结构，不读取当前字典补历史。
 
-**演进。** 按日志顺序应用列和主键变更，覆盖内联定义、联合键、删键换键、改名、同名重建、重排及 `CREATE TABLE ... LIKE`。同一条 ALTER 中逐项识别二级索引子句，继续处理其余列、主键、表属性及外键操作。纯二级索引 DDL 仍按现有过滤和事务规则交付原文及操作对象，回调成功后立即合并确认进度，无需改写表定义或结构头。跳转时这类 DDL 不触发结构复制。见 [S364 至 S366](#evolution-cases)。无法可靠确定字段或主键时停止，不跳过后推进。
+**演进。** 按日志顺序应用列和主键变更，覆盖内联定义、联合键、删键换键、改名、同名重建、重排及 `CREATE TABLE ... LIKE`。同一条 ALTER 中逐项识别二级索引子句，继续处理其余列、主键、表属性及外键操作。纯二级索引 DDL 仍按现有过滤和事务规则交付原文及操作对象，回调成功后立即合并确认进度，无需改写表定义或结构头。跳转时这类 DDL 不触发结构复制。见 [S364 至 S366](#evolution-cases) 和 [S420 至 S429](#schema-deltas)。无法可靠确定字段或主键时停止，不跳过后推进。
 
 **恢复。** 断点、待决 XA 准备段及大事务文件使用一致的历史结构定义。DDL 确认时原子发布位点与结构，刷新不得改写待决 XA 的历史定义。结构格式发生不兼容变更时更新受影响的格式版本，拒绝旧格式，不迁移、不自动重置。调用方指定的 SQL 定位列不进快照。
 
@@ -536,7 +536,7 @@ $config->setCheckpointInterval(1000);  // 默认 1000，毫秒
 
 - 交付 DDL 或改变视图名称集合的事务、所有 XA 阶段、明确跳过的缺失 XA 结束段及已验证的轮转立即合并此前进度。结构变化和待决分支变化仍与对应位置原子提交。
 - 正常停止刷新已处理进度。异常直接停止，不在清理时补写。重启可能重复交付上次落盘后已处理的事务，应用应按结束段 GTID 或同一历史内的事务位置去重。源端必须保留从持久化位置起所需的日志。
-- `events()` 和 `rows()` 不确认消费进度。两种跳转均只演进目标组之前的前缀。普通 DML 和普通空组只在内存登记进度。DDL、XA、明确跳过的缺失结束段和轮转按规则更新工作库进度。纯二级索引 DDL 仍写进度，但不触发结构表复制或结构头重写。目标复核成功后才发布正式断点。
+- `events()` 和 `rows()` 不确认消费进度。两种跳转均只演进目标组之前的前缀。普通 DML 和普通空组只在内存登记进度。DDL、XA、明确跳过的缺失结束段和轮转按规则更新工作库进度。结构头与基表增量分别判断，在同一事务中确认。纯索引只写进度，视图名称变化只更新结构头和进度。基表变更只记录受影响名称的最终定义或删除标记。目标复核成功后才发布正式断点。
 
 ### 一次确认包含哪些变化
 
@@ -1035,6 +1035,7 @@ flowchart LR
 | 运行状态、过滤和资源 | [S131 至 S144](#runtime-cases) · [S145 至 S158](#buffer-cases) · [S219 至 S226](#access-cases) · [S227 至 S235](#metrics-cases) · [S378 至 S385](#source-state-cases) · [S386 至 S395](#source-notification-cases) |
 | 停止、确认和结构复用 | [S396 至 S409](#session-cases) |
 | 视图名称和 INSERT 列清单 | [S410 至 S419](#view-insert-cases) |
+| 结构判断与跳转增量发布 | [S420 至 S429](#schema-deltas) |
 
 <a id="verification"></a>
 
@@ -1111,7 +1112,8 @@ flowchart LR
 | [S378 至 S385](#source-state-cases) | [双版本主备及运行状态验证](docs/verification-history.md#source-state-results) | [运行中的源与确认次数](design.md#source-state) |
 | [S386 至 S395](#source-notification-cases) | [主备、回环与提交后异常](docs/verification-history.md#source-notification-results) | [通知与故障边界](design.md#source-notification) |
 | [S396 至 S409](#session-cases) | [停止、确认和结构复用](docs/verification-history.md#session-results) | [订阅边界](design.md#session-boundaries) |
-| [S410 至 S419](#view-insert-cases) | [本轮验证](#view-insert-results) | [名称演进](design.md#view-names) · [SQL 构造](design.md#sql-design) |
+| [S410 至 S419](#view-insert-cases) | [视图与列清单验证](#view-insert-results) | [名称演进](design.md#view-names) · [SQL 构造](design.md#sql-design) |
+| [S420 至 S429](#schema-deltas) | [增量发布验证](#schema-delta-results) | [工作库](design.md#seek-cost) · [跳转回归](tests/Unit/SeekTest.php) |
 
 <a id="basic-cases"></a>
 
@@ -1566,7 +1568,7 @@ UPDATE `shop`.`orders` SET `id` = 100, `amount` = CAST('100.00' AS DECIMAL(12,2)
 
 - `BIGINT UNSIGNED` 和 `BIT(64)` 最大值均绑定 `'18446744073709551615'`，回读无符号十进制相同。`DECIMAL(12,4)` 的 `'12.3000'` 保留四位。低精度 PHP 配置下复用 S47 的有限浮点样本，比较相应宽度的浮点值。
 - 使用[时区示例](#values)的行，按 UTC 恢复后时间戳与原行相同，DATETIME 的墙上时间不变。对 SQL NULL、JSON `null`、JSON 字符串 `"null"` 查询 `IS NULL` 和 `JSON_TYPE()`，结果依次为 `(1,NULL)`、`(0,'NULL')`、`(0,'STRING')`。
-- `ENUM('春','秋')` 的秋写入序号 2，`SET('甲','乙','丙')` 的甲和丙写入掩码 5。缺少原始数值且不能唯一确定序号的空成员报 `UNSUPPORTED_VALUE`。空间列按 MySQL 内部字节整体回放，SRID 与 WKB 均保持原值，见 [S351 至 S352](#final-boundaries)。
+- `ENUM('春','秋')` 的秋写入序号 2，`SET('甲','乙','丙')` 的甲和丙写入掩码 5。非 NULL 成员用于赋值或定位时缺少原始数值即报 `UNSUPPORTED_VALUE`。空间列按 MySQL 内部字节整体回放，SRID 与 WKB 均保持原值，见 [S351 至 S352](#final-boundaries)。
 
 #### S57　事务内逆序与失败范围
 
@@ -1739,7 +1741,7 @@ S55、S60 增加 utf8mb4 的 0900_ai_ci、general_ci、unicode_ci、bin 和 lati
 
 #### S85　空集合与自更新时间
 
-`SET('a','b')` 的空串绑定 `'0'`，a、b、a,b 依次为 `'1'`、`'2'`、`'3'`。缺少原始数值且当前值无法唯一反推掩码时拒绝生成。ENUM 的空字符串无法分辨 0 与合法空成员时同样拒绝。只有生成列不同、自动更新时间未变时先报 `NO_WRITABLE_CHANGE`，不凭自赋值生成空更新。
+`SET('a','b')` 的空串绑定 `'0'`，a、b、a,b 依次为 `'1'`、`'2'`、`'3'`。只使用日志原始掩码和序号。即使展示值唯一，缺少原值也拒绝生成。ENUM 错误编号 0 不可写回。只有生成列不同、自动更新时间未变时先报 `NO_WRITABLE_CHANGE`，不凭自赋值生成空更新。
 
 #### S86　操作分类
 
@@ -2377,7 +2379,7 @@ E 至 P0 遇到第一条 QUERY 时，范围判断只需订阅库、大小写模�
 
 #### S214　首次 DDL 与原子发布
 
-跳转中先准备 XA，再把 t.id 改为 n，随后增加 amount。首条需要持久化结构的 DDL 在工作库初始化一次原结构，第二条继续演进。正式库发布前仍为 id，发布后为 n、amount。另测删除最后一张表，空结构必须覆盖原结构。首次初始化、发布或目标复核失败时，重开正式库仍为旧结构、旧位点、旧分支。
+跳转中先准备 XA，再把 t.id 改为 n，随后增加 amount。首次改列在工作库写入 t 的增量，第二次覆盖该名称的定义。其他表不复制。正式库发布前仍为 id，发布后为 n、amount。另测删除最后一张表，空结构必须覆盖原结构。首次初始化、发布或目标复核失败时，重开正式库仍为旧结构、旧位点、旧分支。
 
 #### S215　XA 结束段只校验
 
@@ -2732,7 +2734,7 @@ ALTER TABLE t DROP INDEX a;
 | S363 停止与断线 | 未确认批次存在，读包时请求停止且收到明确断线。分别注册和不注册断线回调 | 两种均正常退出，决策次数和额外写入为零。未停止且无决策时重抛原异常。停止不能吞掉业务、存储、解码及决策回调异常 |
 | S364 只更新进度的 DDL | 依次增删改名二级索引、TRUNCATE、已存在的可选建表。先抛异常再重试 | 保留原文、操作和变化两端。复用原 Table，失败不确认，重试成功立即确认此前批次和本组。禁止写 cdc_schema 和更新 schema_json 仍能完成 |
 | S365 结构写入 | 混合 ADD INDEX 和 ADD COLUMN、删换 PRIMARY、改名、LIKE、修改默认排序规则、删除空库 | 新列和主键正确，改名不遗留旧表。共享 Table 也需保存新名字。零张表时库默认值及删除状态仍可发布、重开 |
-| S366 跳转工作库 | 从 C 越过纯索引 DDL 到目标组前。另在前缀中再添加一条改列语句 | 前者无业务回调，不创建工作库结构表，正式库不重写结构。后者首次改列才复制，成功发布新列，目标校验失败保留原状态 |
+| S366 跳转工作库 | 从 C 越过纯索引 DDL 到目标组前。另在前缀中再添加一条改列语句 | 前者无业务回调，不创建工作库结构表，正式库不重写结构。后者首次改列才记录受影响表的增量，成功发布新列，目标校验失败保留原状态 |
 | S367 换源进展 | 候选节点进入复制阶段、首个完整空组处理成功、首次批量落盘依次到达 | 分别只切换运行阶段、重置失败次数及访问记录、发布候选源位置。首组前中断仍累计故障。沿用 S260 至 S262 |
 | S368 视图组 | 按 S186 至 S189 的正常、重复、夹杂、截断样本分别送入完整消费流和采集窗口 | 心跳不参与组边界。完整独立组按空组处理，异常组拒绝确认。采集窗口保留原白名单和错误类别。原始事件、片段解码及纯定位不增加该检查 |
 | S369 组头限额 | 普通、匿名、标签及压缩组声明 N 字节，上限 N 或 N−1。缺失声明时逐事件读取 | N 正常检查组尾。N−1 在读取下一事件前报声明超限，actual=N。声明越过物理位置上界仍按 S356 拒绝。无声明按已读量拒绝。未提前超限时保留 S294。只检查跳转前缀，不对目标组施加组装限额 |
@@ -2838,6 +2840,25 @@ ALTER TABLE t DROP INDEX a;
 | S417 目标隔离 | CREATE TABLE LIKE 和 RENAME 复用同一 Table，交替生成新旧表 INSERT | 可写列顺序相同，库表名逐事件转义。ALTER 后使用新列清单，旧事件仍可生成原 SQL |
 | S418 值与位置 | 同一字符列交替 NULL 和非空，列名含反引号和问号，另含生成列 | 表达式依次为 `?` 和 `CONVERT(UNHEX(?) USING …)`。参数、纯文本和占位符位置正确，排除生成列 |
 | S419 宽表与逆向 | 重复生成宽表 INSERT，从 DELETE 生成逆向 INSERT，释放历史事件 | 两种路径参数顺序一致，缺列照常报错。旧 Table 能被回收，列清单不延长行或表的生命周期 |
+
+<a id="schema-deltas"></a>
+
+### S420 至 S429　结构判断与跳转增量发布
+
+DDL 按日志顺序演进。业务事件、立即确认、结构头和基表写入分别判断。结构头保存库状态、默认排序规则、视图集合及基表数量。保留每条 DDL 的原文、操作顺序和两端结构，只有跳转工作库按表名合并增量。见[设计](design.md#seek-cost)。
+
+| 编号 | 场景 | 预期结果 |
+|---|---|---|
+| S420 正整数 | 索引前缀 `code(08)`、`PARTITIONS 04` 和全零对照 | 前缀按十进制 8，分区数按 4。正整数位置拒绝 0、000，小数和指数不作整数 |
+| S421 断点视图名 | 重开包含数字视图名 `0` 的断点，另将 `views` 替换为 `null`、字符串、`["report"]` 或 `{"report":false}` | `[true]` 合法，同名条件建表仍受阻。异常格式报 INVALID_SCHEMA，原位置保持，不猜测历史字段 |
+| S422 成员原值 | SET 掩码 0、1、全 64 位，ENUM 编号 0、1。另测缺少原值但展示值唯一的写入和定位 | 保留 S302、S303 的正逆向、文件缓存及 XA 语义。SQL NULL 正常绑定，缺原值或 ENUM 0 报 UNSUPPORTED_VALUE |
+| S423 无效结构写入 | ADD INDEX 加 ALGORITHM、LOCK，改表注释、AUTO_INCREMENT，DROP TABLE IF EXISTS 遇缺表或视图 | 保留 DDL 交付和立即确认，不写结构头及表定义。混合 ADD COLUMN 必须保存新列，主键、引擎和排序规则仍演进 |
+| S424 独立变化 | 已有视图 v、w，v 经 tmp 改回，随后新建视图和修改库默认排序规则，再改列 | 名称仅重排不写结构。前两次实质变化只写头，改列只写该表。表纯改名复用定义并保存新名 |
+| S425 千表跳转 | 1,000 张基表，依次跳过纯视图、在线索引，再对同一表连续两次改列 | 前两种不创建增量表，连续改列只留一条最终定义。正式库仅该表被更新，其他 999 张表零写入 |
+| S426 名称复用 | 交换 a、b，经 tmp 中转，删除后同名重建，再删最后一张表或删库重建 | 中间名不残留。最终列顺序、主键、表数与视图名准确，空库与已删库可区分 |
+| S427 原子失败 | 准备 XA 后跳转，分别在首次增量、发布定义、合并 XA 或核验目标时失败 | 工作库可丢弃。重开后正式位点、GTID 集合、定义和 XA 均为旧值。重试成功后一次发布 |
+| S428 真实恢复 | MySQL 8.0、8.4 在文件和 GTID 跳转前改名及重排同类型列，目标组写入不同值 | 目标前停止。重开后首行按新列顺序和值解码，生成 SQL 与历史定义一致，未变表无写入 |
+| S429 仅结构头 | 只跳过创建或删除视图，后续同名条件建表，再跳过删除视图和实际建表 | 第一次零基表写入，重启不产生 dummy 列。第二次按 id 解码。各次返回断点与重开结果一致 |
 
 <a id="capacity"></a>
 
@@ -2970,6 +2991,11 @@ vendor/bin/phpunit tests/Workload/FieldVolumeTest.php
 # CDC_SUBSCRIBER_USER 和 CDC_SUBSCRIBER_PASSWORD 指定受限读账号
 vendor/bin/phpunit tests/Integration/GtidFailoverTest.php
 
+# S420 至 S429。结构变化、增量发布、重启续读
+vendor/bin/phpunit --testsuite unit --filter 'SchemaRepositoryTest|ViewNamesTest|SqlTest|MemberValueTest|DdlDeliveryTest|SeekTest'
+vendor/bin/phpunit tests/Integration/HistoryTest.php \
+  --filter 'SeekPublishesOnly|HeaderOnlySeek|ViewAndBaseTableSwap|SeekToPositionRetainsSchema'
+
 # S410 至 S419。名称集合、字段映射、历史重置和 INSERT 列清单
 vendor/bin/phpunit tests/Unit/ViewNamesTest.php tests/Unit/SchemaSnapshotReaderTest.php tests/Unit/SqlTest.php
 vendor/bin/phpunit tests/Integration/HistoryTest.php tests/Integration/SchemaDecoderTest.php \
@@ -3028,6 +3054,26 @@ vendor/bin/phpunit tests/Integration/XaTest.php --filter testPartialXaImagesAreC
 <a id="baseline"></a>
 
 ## 15. 当前验证基线
+
+<a id="schema-delta-results"></a>
+
+### 结构判断与跳转增量发布 · S420 至 S429
+
+基于 `f717670` 的工作区，PHP 8.5.11、PHPUnit 10.5.67、zstd 0.19.1。两版分别使用独立 Docker GTID 主备，兼容性套件含 gh-ost 和 pt-online-schema-change。恢复用例另建容器。
+
+| 环境与套件 | 测试数 | 断言数 |
+|---|---:|---:|
+| unit，运行一次 | 3,259 | 23,620 |
+| MySQL 8.0.46 integration | 1,723 | 52,281 |
+| MySQL 8.4.13 integration | 1,723 | 52,284 |
+| compatibility，两版合计 | 22 | 628 |
+| Docker 恢复，两版合计 | 4 | 354 |
+
+表内 **6,731 次测试执行、129,167 次断言**，全部通过，无跳过。以下 TLS 专项复跑单列。
+
+- S420 至 S424。两版 MySQL 字典均显示 `PARTITIONS 04` 对应 4 个分区、`code(08)` 前缀为 8，同名条件建表后数字视图 0 仍为 VIEW。离线验证损坏的视图记录拒绝恢复、原始成员值随逆向事件交换、未改结构的 DDL 按原规则确认。
+- S425 至 S427。[工作库测试](tests/Unit/SeekTest.php)用 SQLite 触发器计数，1,000 张表中连续两次修改 t9 只留一条增量，正式库仅 UPDATE t9 一次。交换、删空、同名重建和删库重建后重开结果一致。首次增量写入、目标组复核和合并 XA 失败时正式库仍保留旧状态。
+- S428、S429。两版各预建 998 张无关基表，以 TLS `verify_ca` 复跑[跳转与恢复](tests/Integration/HistoryTest.php)，每版 7 项、73 次断言通过。文件和 GTID 改列用例另建测试表及对照表，共 1,000 张。注入正式表更新失败后重开仍是旧断点，重试仅更新目标表。首行按顺序读到 `id=7, right_n=29, left_n=11, code=cdc`，SQL 参数为 `[7,29,11,'636463']`。只跳过视图创建时基表零写入，后续同名表首行为 `['id' => 7]`。
 
 <a id="view-insert-results"></a>
 

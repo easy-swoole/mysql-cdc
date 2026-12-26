@@ -32,7 +32,6 @@ final class CheckpointTracker
     private readonly ?array $address;
     private bool $sourceReported = false;
     private readonly ?GtidProgress $progress;
-    private readonly int $caseMode;
 
     public function __construct(
         StartupSnapshot $snapshot,
@@ -48,7 +47,6 @@ final class CheckpointTracker
         $this->address = $set === null ? null : ($address ?? $start->sourceAddress);
         $this->uuid = $start->serverUuid;
         $this->durable = BinlogPosition::from($durable ?? $start);
-        $this->caseMode = $start->lowerCaseTableNames;
         $this->file = $start->file;
         $this->processed = $start->position;
         $this->timestamp = $start->eventTimestamp;
@@ -110,7 +108,7 @@ final class CheckpointTracker
     public function record(Transaction $tx): ?SourceInfo
     {
         $this->confirm($tx);
-        if ($tx->isXa() || $tx->isDdl() || $tx->schemaMetadata !== null) {
+        if ($tx->isXa() || $tx->isDdl() || $tx->schemaHeader !== null) {
             return $this->savePosition($this->file, $this->processed, $tx);
         }
         // 跳转只发布验证过的目标边界，普通事务仅需保留末笔时间及标识。
@@ -157,7 +155,7 @@ final class CheckpointTracker
     {
         $next = $this->freeze($file, $position);
         $started = hrtime(true);
-        $this->store->advance($this->durable, $next, $transaction, $this->caseMode);
+        $this->store->advance($this->durable, $next, $transaction);
         $this->checkpointDuration = intdiv(hrtime(true) - $started, 1000);
         $this->durable = $next->position;
         $this->file = $file;

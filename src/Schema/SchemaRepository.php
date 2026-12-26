@@ -59,7 +59,14 @@ final class SchemaRepository
             $loaded[$name] = SnapshotCodec::decodeTable($columns, $definition);
         }
         $views = [];
-        foreach ($metadata['views'] ?? [] as $name => $_) {
+        if (array_key_exists('views', $metadata) && !is_array($metadata['views'])) {
+            throw new SchemaException("快照的视图名称集合无效：{$database}");
+        }
+        // 数字视图名可能在 PHP 中成为整数键，按成员值识别名称集合。
+        foreach ($metadata['views'] ?? [] as $name => $present) {
+            if ($present !== true) {
+                throw new SchemaException("快照的视图名称标记无效：{$database}.{$name}");
+            }
             $name = $this->normalize((string) $name);
             if (isset($loaded[$name])) {
                 throw new SchemaException("载入结构时表和视图重名：{$database}.{$name}");

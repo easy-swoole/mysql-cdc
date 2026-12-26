@@ -85,12 +85,14 @@ final class CheckpointStore
     public function stagedCheckpoint(Checkpoint $old, CheckpointProgress $progress): Checkpoint
     {
         try {
-            $schema = $this->workspace->hasSchema() ? $this->load() : $old;
+            [$tables, $metadata] = $this->workspace->stagedSchema($old);
         } catch (PDOException $error) {
             throw $this->storageError($error);
+        } catch (\JsonException | \TypeError $error) {
+            throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '无法解析工作库结构', $error);
         }
         return new Checkpoint($old->serverUuid, $old->database, $progress->position->file, $progress->position->position,
-            $schema->tables, $schema->schemaMetadata, $old->lowerCaseTableNames, $old->createdAt, time(),
+            $tables, $metadata, $old->lowerCaseTableNames, $old->createdAt, time(),
             $progress->timestamp, $progress->lastGtid, $progress->gtidSet, $progress->sourceAddress);
     }
 
@@ -104,7 +106,7 @@ final class CheckpointStore
                 $header = SeekWorkspace::header($db);
                 $this->updatePosition($db, BinlogPosition::from($old), CheckpointProgress::from($next),
                     $header, $next->updatedAt);
-                SeekWorkspace::merge($db, $header !== null);
+                SeekWorkspace::merge($db);
             });
         } catch (PDOException $error) {
             throw $this->storageError($error);
@@ -175,7 +177,8 @@ final class CheckpointStore
             if ($row === false) {
                 return null;
             }
-            [$tables, $metadata, $caseMode] = SchemaStore::load($db, $row['schema_json']);
+            [$tables, $metadata, $caseMode] = SchemaStore::load($row['schema_json'],
+                $db->query('SELECT table_name, definition FROM main.cdc_schema ORDER BY rowid'));
             $db->commit();
             if ((bool) $row['gtid_mode'] !== ($row['gtid_set'] !== null)) {
                 throw new CheckpointException(CheckpointError::INVALID_SCHEMA, '断点模式与 GTID 集合不匹配');
@@ -317,9 +320,9 @@ final class CheckpointStore
 
     /** 回调成功后调用。DML 只写位点，DDL 与受影响的表在同一事务内提交。 */
     public function advance(
-        BinlogPosition $previous, CheckpointProgress $next, ?Transaction $transaction = null, int $caseMode = 0,
+        BinlogPosition $previous, CheckpointProgress $next, ?Transaction $transaction = null,
     ): void {
-        $this->write(function (PDO $db) use ($previous, $next, $transaction, $caseMode): void {
+        $this->write(function (PDO $db) use ($previous, $next, $transaction): void {
             if ($transaction === null) {
                 $this->updatePosition($db, $previous, $next);
                 return;
@@ -330,11 +333,7 @@ final class CheckpointStore
             } elseif ($transaction->xaPhase?->usesPreparedBranch()) {
                 XaStore::forget($db, $transaction->getXaId(), $this->workspace);
             }
-            $metadata = null;
-            if ($transaction->schemaMetadata !== null) {
-                $this->workspace?->ensureSchema();
-                $metadata = SchemaStore::apply($db, $transaction->getDdlEvents(), $caseMode, $transaction->schemaMetadata);
-            }
+            $metadata = SchemaStore::apply($db, $transaction->getDdlEvents(), $transaction->schemaHeader, $this->workspace);
             $this->updatePosition($db, $previous, $next, $metadata);
         });
     }

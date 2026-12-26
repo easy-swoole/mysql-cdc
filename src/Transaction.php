@@ -27,8 +27,8 @@ final class Transaction
         private readonly ?string $xaId = null,
         private readonly ?string $prepareGtid = null,
         TransactionStatus $status = TransactionStatus::COMMITTED,
-        /** @internal 本组完成后需写入的库级元数据。null 表示保留旧结构。 */
-        public readonly ?array $schemaMetadata = null,
+        /** @internal 本组改变的结构头。基表定义独立按 DDL 事件演进。 */
+        public readonly ?array $schemaHeader = null,
     ) {
         $this->events = is_array($events) ? new EventCollection($events, count($events)) : $events;
         $this->status = match ($xaPhase) {

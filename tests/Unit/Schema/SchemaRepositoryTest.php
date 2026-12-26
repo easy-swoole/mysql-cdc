@@ -19,6 +19,25 @@ use PHPUnit\Framework\TestCase;
 #[Group('ddl')]
 final class SchemaRepositoryTest extends TestCase
 {
+    /** S420。前缀和分区数只按十进制数值判断。 */
+    public function testPositiveNumbersAllowLeadingZeroes(): void
+    {
+        $schema = new SchemaRepository();
+        $schema->apply('test', 'CREATE TABLE t(code VARCHAR(20) NOT NULL, PRIMARY KEY(code(08)))');
+        self::assertSame(8, $schema->getTable('test', 't')->primaryKey[0]->prefixLength);
+        $schema->apply('test', 'CREATE TABLE p(id INT) PARTITION BY HASH(id) PARTITIONS 04');
+        foreach (['0', '000', '1.5', '1e2'] as $invalid) {
+            foreach (["ALTER TABLE t ADD INDEX ix(code({$invalid}))", "ALTER TABLE p ADD PARTITION PARTITIONS {$invalid}"] as $sql) {
+                try {
+                    $schema->apply('test', $sql);
+                    self::fail($sql);
+                } catch (SchemaException $error) {
+                    self::assertStringContainsString('非法', $error->getMessage());
+                }
+            }
+        }
+    }
+
     public function testExplicitNameSessionNameAndNumberProduceIdenticalSnapshots(): void
     {
         $snapshots = [];

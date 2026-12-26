@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace EasySwoole\MysqlCdc\Storage;
 
+use EasySwoole\MysqlCdc\Checkpoint;
 use EasySwoole\MysqlCdc\CheckpointError;
 use EasySwoole\MysqlCdc\Exception\CheckpointException;
 use PDO;
+use PDOStatement;
 
 /** @internal 演进期间只写工作库，发布期间只写正式库。删除标记遮蔽已结束的旧 XID。 */
 final class SeekWorkspace
@@ -25,20 +27,29 @@ final class SeekWorkspace
         WHERE NOT EXISTS (SELECT 1 FROM main.removed WHERE xid = x.xid)');
     }
 
-    public function hasSchema(): bool
+    /** 与当前组同事务建表，失败回滚后下次仍可正常初始化。NULL 遮蔽起点中的旧定义。 */
+    public function tableWriter(): PDOStatement
     {
-        return (bool) $this->db->query("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'cdc_schema'")
+        $this->db->exec('CREATE TABLE IF NOT EXISTS main.cdc_schema_delta (
+            table_name TEXT PRIMARY KEY NOT NULL, definition TEXT
+        )');
+        return $this->db->prepare('INSERT INTO main.cdc_schema_delta (table_name, definition) VALUES (?, ?)
+            ON CONFLICT(table_name) DO UPDATE SET definition = excluded.definition');
+    }
+
+    private static function hasDelta(PDO $db, string $schema): bool
+    {
+        return (bool) $db->query("SELECT 1 FROM {$schema}.sqlite_master WHERE type = 'table' AND name = 'cdc_schema_delta'")
             ->fetchColumn();
     }
 
-    /** 首条需要写结构的 DDL 与复制在同一事务内，失败时连建表一起撤回。 */
-    public function ensureSchema(): void
+    /** 工作库不独立形成断点。只解码增量，表定义的顺序与发布时的 UPSERT 一致。 */
+    public function stagedSchema(Checkpoint $old): array
     {
-        if ($this->hasSchema()) {
-            return;
-        }
-        SchemaStore::create($this->db);
-        $this->db->exec('INSERT INTO main.cdc_schema SELECT * FROM original.cdc_schema ORDER BY rowid');
+        $rows = self::hasDelta($this->db, 'main')
+            ? $this->db->query('SELECT table_name, definition FROM main.cdc_schema_delta ORDER BY rowid') : [];
+        $header = $this->db->query('SELECT schema_json FROM main.cdc_checkpoint WHERE id = 1')->fetchColumn();
+        return SchemaStore::load($header, $rows, $old);
     }
 
     public function checkPrepare(string $xid): void
@@ -70,21 +81,23 @@ final class SeekWorkspace
         $db->prepare('ATTACH DATABASE ? AS candidate')->execute([$path]);
     }
 
-    /** 没有结构表表示未改动。已建表但零行表示已删空，仍需发布。 */
+    /** 结构头和基表独立变化，继承或最终恢复原值的头无需重写。 */
     public static function header(PDO $db): ?string
     {
-        if (!$db->query("SELECT 1 FROM candidate.sqlite_master WHERE type = 'table' AND name = 'cdc_schema'")->fetchColumn()) {
-            return null;
-        }
-        return $db->query('SELECT schema_json FROM candidate.cdc_checkpoint WHERE id = 1')->fetchColumn();
+        $header = $db->query('SELECT c.schema_json FROM candidate.cdc_checkpoint c
+            JOIN main.cdc_checkpoint m ON m.id = c.id WHERE c.schema_json <> m.schema_json')->fetchColumn();
+        return $header === false ? null : $header;
     }
 
     /** 只在正式库的旧位置校验通过后，在同一事务内合并结构和待决分支。 */
-    public static function merge(PDO $db, bool $replaceSchema): void
+    public static function merge(PDO $db): void
     {
-        if ($replaceSchema) {
-            $db->exec('DELETE FROM main.cdc_schema');
-            $db->exec('INSERT INTO main.cdc_schema SELECT * FROM candidate.cdc_schema ORDER BY rowid');
+        if (self::hasDelta($db, 'candidate')) {
+            $db->exec('DELETE FROM main.cdc_schema WHERE table_name IN
+                (SELECT table_name FROM candidate.cdc_schema_delta WHERE definition IS NULL)');
+            $db->exec('INSERT INTO main.cdc_schema (table_name, definition)
+                SELECT table_name, definition FROM candidate.cdc_schema_delta WHERE definition IS NOT NULL ORDER BY rowid
+                ON CONFLICT(table_name) DO UPDATE SET definition = excluded.definition');
         }
         $db->exec('DELETE FROM main.cdc_xa_transaction WHERE xid IN (SELECT xid FROM candidate.removed)');
         $db->exec('INSERT INTO main.cdc_xa_transaction SELECT * FROM candidate.cdc_xa_transaction ORDER BY rowid');

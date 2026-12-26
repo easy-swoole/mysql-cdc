@@ -15,6 +15,7 @@ use EasySwoole\MysqlCdc\Storage\SubscriptionLock;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
 use EasySwoole\MysqlCdc\TransactionLimits;
+use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
 
 final class TransactionLimitTest extends SubscriptionTestCase
@@ -143,7 +144,9 @@ final class TransactionLimitTest extends SubscriptionTestCase
         } catch (TransactionLimitException $error) {
             self::assertSame($this->start->position, $error->startPosition);
             self::assertSame(3, $error->actual);
-            self::assertArrayHasKey('u', $stage->load()->tables);
+            $db = new PDO('sqlite:' . $stage->path);
+            self::assertSame('u', $db->query('SELECT table_name FROM cdc_schema_delta')->fetchColumn());
+            unset($db);
             self::assertEquals($base, $this->store->load());
             self::assertSame($pending, $this->store->pendingXa());
         } finally {

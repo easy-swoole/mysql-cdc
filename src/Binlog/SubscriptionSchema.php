@@ -54,8 +54,11 @@ final class SubscriptionSchema
         return $this->repository->getTable($map->database, $map->table);
     }
 
-    public function apply(Query $query, ?int $version, int $timestamp): ChangeEvent|QueryKind|XaCommand
-    {
+    /** 仅在本条 DDL 改变库级状态或基表数量时输出新的结构头。 */
+    public function apply(
+        Query $query, ?int $version, int $timestamp, ?array &$header = null,
+    ): ChangeEvent|QueryKind|XaCommand {
+        $header = null;
         $statement = QueryClassifier::classify($query, $version);
         if ($statement === QueryKind::MAINTENANCE) {
             if ($this->scope->subscribed('mysql')) {
@@ -85,33 +88,29 @@ final class SubscriptionSchema
             $query->explicitDefaultsForTimestamp ?? true,
             $query->serverCollation,
         );
-        $views = $this->repository->views($db);
+        $before = $this->header($db);
         $changes = $this->repository->applyStatement($query->database, $statement, $defaults);
+        $after = $this->header($db);
+        // 视图集合的值恒为 true，同一批名称重新排序不构成变化。
+        if ($before != $after) {
+            $header = $after;
+        }
         if (!$changes && ($statement instanceof ViewNames || $statement instanceof RenameTable
             || $statement instanceof CreateTable)) {
-            return $views === $this->repository->views($db) ? QueryKind::IGNORED : QueryKind::VIEW_NAMES;
+            return $header === null ? QueryKind::IGNORED : QueryKind::VIEW_NAMES;
         }
         return ChangeEvent::ddl($db, $query->sql, $timestamp, $changes, $singleTable,
             DdlOperations::from($statement, $this->context, $changes));
     }
 
-    /** 结构提交与事件交付独立。纯索引等操作不改结构，纯视图改名则只改结构头。 */
-    public function checkpointMetadata(ChangeEvent|QueryKind|XaCommand $query): ?array
+    /** @return array{lowerCaseTableNames:int,tables:int,metadata:array} */
+    private function header(string $db): array
     {
-        if ($query === QueryKind::VIEW_NAMES) {
-            return $this->repository->databaseMetadata($this->context->database);
-        }
-        if (!$query instanceof ChangeEvent) {
-            return null;
-        }
-        $changes = $query->getSchemaChanges();
-        foreach ($changes as $change) {
-            if ($change->hasStructureChange()) {
-                return $this->repository->databaseMetadata($this->context->database);
-            }
-        }
-        // 库级语句即使没有表也会改变默认排序规则或删除标记。
-        return $changes ? null : $this->repository->databaseMetadata($this->context->database);
+        return [
+            'lowerCaseTableNames' => (int) $this->context->lowerCaseTableNames,
+            'tables' => count($this->repository->tables($db)),
+            'metadata' => $this->repository->databaseMetadata($db),
+        ];
     }
 
     private function checkForeignKeys(string $db, CreateTable|AlterTable $statement): void

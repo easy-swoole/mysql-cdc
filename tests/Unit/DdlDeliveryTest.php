@@ -12,11 +12,69 @@ use EasySwoole\MysqlCdc\Runtime\SubscriptionSession;
 use EasySwoole\MysqlCdc\Schema\SchemaRepository;
 use EasySwoole\MysqlCdc\Tests\Support\SubscriptionTestCase;
 use EasySwoole\MysqlCdc\Transaction;
+use PDO;
 use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 
 final class DdlDeliveryTest extends SubscriptionTestCase
 {
+    /** S423、S424。头和基表分开统计，交付的 DDL 即使零结构写入也立即确认。 */
+    public function testOnlyChangedDefinitionsAndHeadersAreWritten(): void
+    {
+        $this->session->subscribe($this->initial, [
+            $this->query('CREATE TABLE t (id INT PRIMARY KEY, code VARCHAR(20))'),
+            $this->query('CREATE VIEW v AS SELECT 1'), $this->query('CREATE VIEW w AS SELECT 2'),
+        ], $this->store);
+        $db = new PDO('sqlite:' . $this->store->path);
+        $db->exec("CREATE TABLE changes(kind TEXT);
+            CREATE TRIGGER header AFTER UPDATE OF schema_json ON cdc_checkpoint
+            BEGIN INSERT INTO changes VALUES('header'); END");
+        foreach (['INSERT', 'UPDATE', 'DELETE'] as $action) {
+            $db->exec("CREATE TRIGGER track_{$action} AFTER {$action} ON cdc_schema
+                BEGIN INSERT INTO changes VALUES('{$action}'); END");
+        }
+        $queries = [
+            'ALTER TABLE t ADD INDEX ix(code(08)), ALGORITHM=INPLACE, LOCK=NONE',
+            "ALTER TABLE t COMMENT='test', AUTO_INCREMENT=99",
+            'DROP TABLE IF EXISTS missing', 'DROP TABLE IF EXISTS v',
+            'ALTER DATABASE test COLLATE utf8mb4_0900_ai_ci',
+        ];
+        $events = array_map($this->query(...), $queries);
+        $received = [];
+        $this->session->subscribe($this->store->load(), $events, $this->store,
+            new SubscriptionOptions(static function (Transaction $tx) use (&$received): void {
+                $event = $tx->getEvents()[0];
+                $received[] = $event->getSql();
+                foreach ($event->getSchemaChanges() as $change) {
+                    self::assertSame($change->beforeSchema, $change->afterSchema);
+                    self::assertFalse($change->hasStructureChange());
+                }
+            }));
+        self::assertSame($queries, $received);
+        self::assertSame(array_column($events, 'nextPosition'), array_slice($this->writes(), -count($events)));
+        self::assertSame([], $db->query('SELECT kind FROM changes')->fetchAll(PDO::FETCH_COLUMN));
+
+        $this->session->subscribe($this->store->load(), [
+            $this->query('RENAME TABLE v TO tmp, tmp TO v'),
+            $this->query('CREATE VIEW extra AS SELECT 3'),
+            $this->query('ALTER DATABASE test COLLATE utf8mb4_bin'),
+            $this->query('ALTER TABLE t ADD INDEX ix2(id), ADD n INT, ALGORITHM=INPLACE'),
+            $this->query('ALTER TABLE t RENAME TO t2'),
+        ], $this->store, new SubscriptionOptions(static function (Transaction $tx): void {
+            $change = $tx->getEvents()[0]->getSchemaChanges()[0] ?? null;
+            if ($change?->afterTable === 't2') {
+                self::assertSame($change->beforeSchema, $change->afterSchema);
+                self::assertTrue($change->hasStructureChange());
+            }
+        }));
+        self::assertSame(['header', 'header', 'UPDATE', 'DELETE', 'INSERT'],
+            $db->query('SELECT kind FROM changes ORDER BY rowid')->fetchAll(PDO::FETCH_COLUMN));
+        $saved = $this->store->load();
+        self::assertSame(['id', 'code', 'n'], array_column($saved->tables['t2'], 'COLUMN_NAME'));
+        self::assertSame('utf8mb4_bin', $saved->schemaMetadata['collation']);
+        self::assertTrue($saved->schemaMetadata['views']['v']);
+    }
+
     #[TestWith(['ALTER TABLE test.orders ADD INDEX ix (id)', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders RENAME INDEX k TO k2', ['orders', 'staging']])]
     #[TestWith(['ALTER TABLE test.orders DROP INDEX k', ['orders', 'staging']])]

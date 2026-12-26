@@ -216,12 +216,13 @@ final class SqlTest extends SubscriptionTestCase
         self::assertSame([4, 3], $back->toSql()->parameters);
     }
 
-    private function row(string $columns, ?array $before, ?array $after): Event
-    {
+    private function row(
+        string $columns, ?array $before, ?array $after, array $beforeMembers = [], array $afterMembers = [],
+    ): Event {
         $schema = new SchemaRepository();
         $schema->apply('test', "CREATE TABLE t ({$columns})");
         $type = !$before ? EventType::INSERT : (!$after ? EventType::DELETE : EventType::UPDATE);
-        return Event::dml($type, 'test', 't', $schema->getTable('test', 't'), $before, $after, 123, 'source');
+        return Event::dml($type, 'test', 't', $schema->getTable('test', 't'), $before, $after, 123, 'source', $beforeMembers, $afterMembers);
     }
 
     #[TestWith([53, '`s?`'])]
@@ -231,7 +232,7 @@ final class SqlTest extends SubscriptionTestCase
     {
         $members = implode(',', array_map(static fn($i) => "'m{$i}'", range(1, $width)));
         $event = $this->row("tenant INT, `s?` SET({$members}), PRIMARY KEY (tenant, `s?`)",
-            ['tenant' => 4, 's?' => 'm1'], ['tenant' => 4, 's?' => 'm2']);
+            ['tenant' => 4, 's?' => 'm1'], ['tenant' => 4, 's?' => 'm2'], ['s?' => 1], ['s?' => 2]);
         $sql = $event->toSql();
         self::assertSame(['2', 4, '1'], $sql->parameters);
         $cast = $width === 64 ? "CAST(CAST('%s' AS DECIMAL(20,0)) AS UNSIGNED)" : "CAST('%s' AS UNSIGNED)";
@@ -369,10 +370,28 @@ final class SqlTest extends SubscriptionTestCase
         $inverse->toSql();
     }
 
+    /** S422。即使展示值唯一，也不能据此重建历史编号。 */
+    #[TestWith(['SET', true])]
+    #[TestWith(['SET', false])]
+    #[TestWith(['ENUM', true])]
+    #[TestWith(['ENUM', false])]
+    public function testMemberNumbersRequiredForAssignmentsAndPredicates(string $type, bool $insert): void
+    {
+        $row = ['m' => 'a'];
+        $event = $this->row("m {$type}('a','b') PRIMARY KEY", $insert ? null : $row, $insert ? $row : null);
+        try {
+            $event->toSql();
+            self::fail('缺少原始编号应停止');
+        } catch (SqlGenerationException $error) {
+            self::assertSame('UNSUPPORTED_VALUE', $error->reason);
+        }
+    }
+
     public function testBinarySlotsAndSets(): void
     {
         $event = $this->row("`a?``b` VARBINARY(10), n SET('a','b'), other SET('a','b'), m BIGINT UNSIGNED",
-            null, ['a?`b' => "?'\\\0", 'n' => '', 'other' => 'a,b', 'm' => '18446744073709551615']);
+            null, ['a?`b' => "?'\\\0", 'n' => '', 'other' => 'a,b', 'm' => '18446744073709551615'],
+            afterMembers: ['n' => 0, 'other' => 3]);
         $sql = $event->toSql();
         self::assertSame(['3F275C00', '0', '3', '18446744073709551615'], $sql->parameters);
         self::assertStringContainsString("`a?``b`", $sql->toPlainText());

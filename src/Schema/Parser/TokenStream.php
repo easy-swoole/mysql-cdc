@@ -93,12 +93,12 @@ final class TokenStream
         return true;
     }
 
-    /** NUMBER 也包含小数和指数。正整数位置沿用分区数量、索引前缀的非零首位限制。 */
+    /** NUMBER 也包含小数和指数。整数按十进制读取，正数允许前导零。 */
     public function uint(bool $positive = false, string $message = '非法无符号整数'): int
     {
         $token = $this->read();
         if ($token->type !== TokenType::NUMBER || !preg_match('/^[0-9]+$/D', $token->raw)
-            || ($positive && $token->raw[0] === '0')) {
+            || ($positive && (int) $token->raw === 0)) {
             throw new SchemaException($message, sqlOffset: $token->offset);
         }
         return (int) $token->raw;

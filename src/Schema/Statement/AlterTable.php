@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\MysqlCdc\Schema\Statement;
 
 use EasySwoole\MysqlCdc\AbstractInterface\DdlStatementInterface;
-use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType;
+use EasySwoole\MysqlCdc\Schema\Enum\AlterOperationType as Op;
 
 /** @param list<AlterOperation> $operations */
 final class AlterTable implements DdlStatementInterface
@@ -19,13 +19,17 @@ final class AlterTable implements DdlStatementInterface
     ) {
     }
 
-    /** 只有空操作列表和纯二级索引操作可以直接复用原表。 */
+    /** 仅改名、二级索引及不影响历史定义的选项复用原表。 */
     public function requiresDefinitionUpdate(): bool
     {
         foreach ($this->operations as $operation) {
-            if (!in_array($operation->type, [
-                AlterOperationType::ADD_INDEX, AlterOperationType::DROP_INDEX, AlterOperationType::RENAME_INDEX,
-            ], true) || $operation->altersPrimaryKey()) {
+            $rebuild = match ($operation->type) {
+                Op::ADD_INDEX, Op::DROP_INDEX, Op::DROP_CONSTRAINT => $operation->altersPrimaryKey(),
+                Op::RENAME_INDEX, Op::RENAME_TABLE, Op::ADD_FOREIGN_KEY => false,
+                Op::TABLE_OPTIONS => $operation->subject->affectsDefinition(),
+                default => true,
+            };
+            if ($rebuild) {
                 return true;
             }
         }
@@ -36,7 +40,7 @@ final class AlterTable implements DdlStatementInterface
     public function renameTarget(): ?TableName
     {
         for ($i = count($this->operations) - 1; $i >= 0; --$i) {
-            if ($this->operations[$i]->type === AlterOperationType::RENAME_TABLE) {
+            if ($this->operations[$i]->type === Op::RENAME_TABLE) {
                 return $this->operations[$i]->subject;
             }
         }

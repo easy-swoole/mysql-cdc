@@ -13,4 +13,9 @@ final class TableOptions extends CharsetOption
     ) {
         parent::__construct($charset, $collation);
     }
+
+    public function affectsDefinition(): bool
+    {
+        return $this->charset !== null || $this->collation !== null || $this->engine !== null;
+    }
 }
